@@ -92,21 +92,22 @@ The handler is a `fetch` function. Bind it with
 
 ### Options
 
-| Option                       | Purpose                                                                |
-| ---------------------------- | ---------------------------------------------------------------------- |
-| `resourceServerUrl`          | Public URL of the proxy (token audience)                               |
-| `oauthMetadata`              | RFC 8414 metadata for your authorization server                        |
-| `verifier` / `tokenVerifier` | Same verification options as `createMcpFetch`                          |
-| `policy`                     | Required — maps verified identity to permissions                       |
-| `permissions`                | Required flat map — same labels as `gate()` and `recordCapabilities`   |
-| `definitions`                | Required — the recorded `DEFINITIONS`, held to on listings and calls   |
-| `resourceUris`               | Each `resource:` label to the URI or template it answers on            |
-| `upstream`                   | Upstream base URL, service bearer (or one per person) and `timeoutMs`  |
-| `onAudit` / `onAuditError`   | `mcp_authz.audit.v1` events for each forwarded invocation              |
-| `onDecision`                 | `mcp_authz.decision.v1` events for each allow and deny                 |
-| `capabilityScopes`           | Optional per-capability OAuth step-up, same as embed mode              |
-| `requiredScopes`             | Baseline scopes every token must carry (default `['mcp']`)             |
-| `maxRequestBytes`            | Cap on a single message this buffers, either direction (default 1 MiB) |
+| Option                       | Purpose                                                                           |
+| ---------------------------- | --------------------------------------------------------------------------------- |
+| `resourceServerUrl`          | Public URL of the proxy (token audience)                                          |
+| `oauthMetadata`              | RFC 8414 metadata for your authorization server                                   |
+| `verifier` / `tokenVerifier` | Same verification options as `createMcpFetch`                                     |
+| `policy`                     | Required — maps verified identity to permissions                                  |
+| `permissions`                | Required flat map — same labels as `gate()` and `recordCapabilities`              |
+| `definitions`                | Required — the recorded `DEFINITIONS`, held to on listings and calls              |
+| `resourceUris`               | Each `resource:` label to the URI or template it answers on                       |
+| `upstream`                   | Upstream base URL, service bearer (or one per person) and `timeoutMs`             |
+| `onAudit` / `onAuditError`   | `mcp_authz.audit.v1` events for each forwarded invocation                         |
+| `onDecision`                 | `mcp_authz.decision.v1` events for each allow and deny                            |
+| `onSecurityEvent`            | `mcp_authz.security.v1` events for each hidden change, withheld or flagged answer |
+| `capabilityScopes`           | Optional per-capability OAuth step-up, same as embed mode                         |
+| `requiredScopes`             | Baseline scopes every token must carry (default `['mcp']`)                        |
+| `maxRequestBytes`            | Cap on a single message this buffers, either direction (default 1 MiB)            |
 
 At boot the proxy reconciles `permissions` against `policy.roles`, validates that
 every `capabilityScopes` key names a priced capability, and refuses to start if a
@@ -355,6 +356,25 @@ createMcpProxy({
 
 A resource read records the first registration covering its URI as `name`, and
 the URI as `resource`.
+
+## Security events
+
+`onSecurityEvent` receives an `mcp_authz.security.v1` event each time the proxy
+hides a capability whose definition changed since it was recorded, removes
+changed instructions, withholds a tool answer that breaks its `outputSchema`,
+or flags one as addressed to the model. A hidden change carries a SHA-256 hash
+of the recorded and of the live definition, and its drift severity. The proxy
+does not wait for the sink, and logs one that throws. See
+[the security record](/mcp-authz/concepts/audit/#the-security-record) for the fields.
+
+```ts
+import { createOtelSecuritySink } from 'mcp-authz/otel';
+
+createMcpProxy({
+  // …
+  onSecurityEvent: createOtelSecuritySink(),
+});
+```
 
 ## What the proxy forwards
 

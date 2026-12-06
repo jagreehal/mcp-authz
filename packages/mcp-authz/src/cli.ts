@@ -9,7 +9,7 @@ import type { Identity, MatchedRule, PolicySpec } from './policy';
 import { VERIFIED_CLAIMS } from './identity';
 import { changedFields, INSTRUCTIONS, missingDefinitions, reveal, suspicious } from './definitions';
 import type { Definition } from './definitions';
-import { formatTokens, wrap } from './wrap';
+import { formatTokens, startTelemetry, wrap } from './wrap';
 import type { WrapOptions } from './wrap';
 import { classify, failOnFrom, finding, report, worst } from './drift';
 import type { Finding, Severity } from './drift';
@@ -59,8 +59,8 @@ const USAGE = `mcp-authz — inspect a policy without running a server
   mcp-authz tools --refresh <name.jsonc>
   mcp-authz wrap <name.jsonc>
   mcp-authz wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]
-  mcp-authz init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--skills [--skills-dir <dir>]]
-  mcp-authz doctor [--from <mcp.json>] [--offline]
+  mcp-authz init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--trust-launch] [--skills [--skills-dir <dir>]]
+  mcp-authz doctor [--from <mcp.json>] [--offline] [--trust-launch]
 
 Files
   <policy.json>     the object you would hand definePolicy
@@ -76,16 +76,23 @@ wrap
   server, wrap the bridge: -- npx -y mcp-remote <url>
 
 init
-  Reads the servers your client already runs (.mcp.json, .cursor/mcp.json,
-  .vscode/mcp.json, then Claude Desktop's config, or --from) and saves a wrap
-  config for each stdio one in --out-dir (default mcp-authz/), running each to
-  list its tools. --apply rewrites the client config to run them through wrap.
-  --skills links the agent skills this package ships into .claude/skills.
+  Reads the servers your clients already run (.mcp.json, .cursor/mcp.json,
+  .vscode/mcp.json and Claude Desktop's config, each that exists, or only
+  --from) and saves a wrap config for each stdio one in --out-dir (default
+  mcp-authz/), running each to list its tools. --apply rewrites each client
+  config to run them through wrap. --skills links the agent skills this
+  package ships into .claude/skills.
 
 doctor
-  Checks each server in that client config: wrapped ones have a config and a
-  record, and (unless --offline) still match the live server. Exits 1 on a
+  Checks each server in those client configs: wrapped ones have a config and
+  a record, and (unless --offline) still match the live server. Exits 1 on a
   failure; a server run bare is a warning.
+
+--trust-launch
+  A project config can change what a server runs. init and doctor do not
+  start a project server whose launch command has a risk (a shell, inline
+  code, a preload, an unpinned package); they print it instead. Read the
+  command, then pass --trust-launch to start it.
 
 --check and --fail-on
   Each difference is dangerous (more can reach the server or the model:
@@ -121,6 +128,7 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
       skills: { type: 'boolean' },
       'skills-dir': { type: 'string' },
       offline: { type: 'boolean' },
+      'trust-launch': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -578,7 +586,7 @@ async function checkWrapConfig(
 }
 
 /** `init` and `doctor` drive the tools commands; this is the seam they use. */
-const TOOL_COMMANDS: ToolCommands = {
+export const TOOL_COMMANDS: ToolCommands = {
   save: (command, flags) => listTools(command, flags),
   check: (config, env) => checkWrapConfig(config, [], { failOn: 'additive', env }),
 };
@@ -609,18 +617,25 @@ function runWrap(
     process.once(signal, () => stopped.abort());
   }
 
-  return wrap(options, {
-    input: process.stdin,
-    output: process.stdout,
-    log: (line) => process.stderr.write(`${line}\n`),
-    signal: stopped.signal,
-  }).then((code) => {
+  return startTelemetry(process.env, logLine).then(async (flush) => {
+    const code = await wrap(options, {
+      input: process.stdin,
+      output: process.stdout,
+      log: logLine,
+      signal: stopped.signal,
+    });
+
     // The client can still hold stdin open after the server exits. Releasing it
     // lets this process exit, which tells the client the server has stopped.
     process.stdin.destroy();
+    await flush();
 
     return code;
   });
+}
+
+function logLine(line: string): void {
+  process.stderr.write(`${line}\n`);
 }
 
 function wrapProblem(

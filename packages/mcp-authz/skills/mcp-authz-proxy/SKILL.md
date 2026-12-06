@@ -43,3 +43,7 @@ the live server with the record, worst first:
 `--fail-on dangerous` (or `breaking`) sets what fails CI. Whatever passes, the
 proxy hides a changed capability until it is re-recorded, so re-record (step 1,
 keeping the prices) only after the user has read the diff.
+
+Pass `onSecurityEvent` (or `createOtelAuthzSinks().onSecurityEvent`) to
+`createMcpProxy` to record each hidden definition, with its recorded and live
+hashes, and each withheld or flagged answer.

@@ -130,14 +130,21 @@ refuse to start without the record `tools` writes beside the config. See
 ## `init` and `doctor`
 
 ```bash
-npx mcp-authz init [--from .mcp.json] [--out-dir mcp-authz] [--apply]
-npx mcp-authz doctor [--from .mcp.json] [--offline]
+npx mcp-authz init [--from .mcp.json] [--out-dir mcp-authz] [--apply] [--trust-launch]
+npx mcp-authz doctor [--from .mcp.json] [--offline] [--trust-launch]
 ```
 
-`init` saves a wrap config for each stdio server in your client's MCP config,
-and `--apply` switches the client config over. `doctor` checks Node, each
-wrapped server's config and record, and (unless `--offline`) the live server,
-and warns about servers that still run bare. See
+Both read every client config they find (`.mcp.json`, `.cursor/mcp.json`,
+`.vscode/mcp.json`, Claude Desktop), or only the file `--from` names. `init`
+saves a wrap config for each stdio server, and `--apply` switches each client
+config over to an entry pinned to this mcp-authz version. `doctor` checks
+Node, each wrapped server's config and record, and (unless `--offline`) the
+live server, and warns about servers that still run bare. In a project config,
+which a clone or pull request can change, both commands also warn about risky
+launch commands: `bash -c`, `node -e`, `node --import`, an unpinned `npx` or
+`npm exec` package, `NODE_OPTIONS` or `LD_PRELOAD` in `env`. They do not
+start such a server; `--trust-launch` starts it once you have read the
+command. See
 [Trim a server's tools](/mcp-authz/wrap/#every-server-your-client-already-runs).
 
 ## Agent skills

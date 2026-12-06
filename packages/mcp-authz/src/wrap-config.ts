@@ -11,7 +11,7 @@ import {
 } from './definitions';
 import type { Definition, Hint } from './definitions';
 import type { Json, JsonObject } from './schema-change';
-import { estimateTokens, formatTokens } from './wrap';
+import { estimateTokens, formatTokens, packageVersion } from './wrap';
 import type { Client as McpClient } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import type { WrapOptions } from './wrap';
@@ -521,7 +521,8 @@ function firstProblem(error: z.ZodError): string {
 function entryFor(configPath: string) {
   return {
     name: basename(configPath, extname(configPath)),
-    entry: { command: 'npx', args: ['-y', 'mcp-authz', 'wrap', resolve(configPath)] },
+    // Pinned, so a project config that runs it passes the unpinned-package check.
+    entry: { command: 'npx', args: ['-y', `mcp-authz@${packageVersion()}`, 'wrap', resolve(configPath)] },
   };
 }
 

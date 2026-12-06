@@ -11,9 +11,10 @@ since it was recorded, until a person approves the change.
 
 ## Set up
 
-- Servers already in a client config: `npx mcp-authz init` writes
-  `mcp-authz/<server>.jsonc` for each stdio server, then `init --apply`
-  switches the client config over. Remote (`url`) servers are listed, not
+- Servers already in a client config: `npx mcp-authz init` reads every client
+  config it finds and writes `mcp-authz/<server>.jsonc` for each stdio server,
+  then `init --apply` switches each client config over to
+  `npx -y mcp-authz@<version> wrap <config>`, pinned to the version that ran. Remote (`url`) servers are listed, not
   wrapped: they need `createMcpProxy` (see the mcp-authz-proxy skill) or
   `-- npx -y mcp-remote <url>`.
 - One server: `npx mcp-authz tools --out <name>.jsonc --client-out .mcp.json -- <command> [args...]`.
@@ -40,6 +41,20 @@ commit both.
 `npx mcp-authz doctor` checks Node, the client config, each wrapped server's
 record and (unless `--offline`) the live server. A server that runs bare is a
 warning: fix it with `init`.
+
+For a project config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`),
+`doctor` and `init` also warn about launch commands a clone or pull request
+could have added: `bash -c`, `node -e`, `node --import`/`--require`, an
+unpinned `npx`/`npm exec`/`uvx` package, code-loading `env` such as
+`NODE_OPTIONS=--require`. They check wrapped entries, and a wrap config inside
+the project, the same way, and do not start such a server. Show the command to
+the user; pass `--trust-launch` only after the user has read it and agrees.
+Wrapping does not make the command safe.
+
+To send what `wrap` hides to OpenTelemetry, set `OTEL_EXPORTER_OTLP_ENDPOINT`
+in the entry's `env` and run it as
+`npx -y -p mcp-authz@<version> -p autotel@<version> mcp-authz wrap <name>.jsonc`,
+with both versions pinned.
 
 If a server exits before listing tools, it usually wants credentials: export
 them in the shell, or put them in the client config's `env`, which `init`

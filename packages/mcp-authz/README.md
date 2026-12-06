@@ -971,7 +971,7 @@ with `--client-out .mcp.json`:
 ```json
 "cases": {
   "command": "npx",
-  "args": ["-y", "mcp-authz", "wrap", "/Users/you/mcp/cases.jsonc"],
+  "args": ["-y", "mcp-authz@0.9.0", "wrap", "/Users/you/mcp/cases.jsonc"],
   "env": { "CASES_API_KEY": "..." }
 }
 ```
@@ -996,9 +996,10 @@ a,b -- <command>` takes the list as arguments. For a remote server, wrap the
 bridge: `-- npx -y mcp-remote https://…`.
 
 `mcp-authz init` does this for every stdio server in `.mcp.json`,
-`.cursor/mcp.json`, `.vscode/mcp.json` or Claude Desktop's config (`--apply`
-switches the client config over), and `mcp-authz doctor` reports servers still
-running bare and wrapped ones that drifted. `init --skills` links the agent
+`.cursor/mcp.json`, `.vscode/mcp.json` and Claude Desktop's config (`--apply`
+switches each client config over), and `mcp-authz doctor` reports servers still
+running bare and wrapped ones that drifted. Both warn about risky launch
+commands in project configs and start those servers only with `--trust-launch`. `init --skills` links the agent
 skills the package ships into `.claude/skills`.
 
 `wrap` limits one session; scope the key itself where the service supports it.

@@ -2,10 +2,12 @@
  * OpenTelemetry sinks for mcp-authz. Depends on `@opentelemetry/api` only, so it
  * runs on Node and Workers. You initialise the SDK yourself.
  */
-import { context, propagation, trace } from '@opentelemetry/api';
-import type { Attributes, Span } from '@opentelemetry/api';
+import { context, metrics, propagation, trace } from '@opentelemetry/api';
+import type { Attributes, Counter, Span } from '@opentelemetry/api';
 import type { AuditEvent, AuditSink } from './tools.js';
 import type { AuthorizationDecisionSink } from './decision.js';
+import type { Severity } from './drift.js';
+import type { McpAuthzSecurityEvent, SecurityEventSink } from './security-event.js';
 
 /** Autotel tail-sampling attributes that keep authz spans through sampling. */
 const TAIL_KEEP = 'autotel.sampling.tail.keep';
@@ -205,14 +207,134 @@ export function createOtelDecisionSink(options?: OtelSinkOptions): Authorization
   };
 }
 
-export type OtelAuthzSinks = { onAudit: AuditSink; onDecision: AuthorizationDecisionSink };
+// autotel-audit's securityEvent() names: a dashboard or alert built on them
+// picks these events up with no mcp-authz-specific query.
+const SECURITY_NAMES = {
+  definition_changed: { name: 'llm.manifest.suspicious', outcome: 'blocked' },
+  instructions_changed: { name: 'llm.manifest.suspicious', outcome: 'blocked' },
+  output_withheld: { name: 'llm.output.blocked', outcome: 'blocked' },
+  // Flagged, not stopped: the answer reached the model with a notice in front.
+  output_flagged: { name: 'llm.prompt_injection.detected', outcome: 'success' },
+} as const;
 
-/** Both sinks for `onAudit` (server) and `onDecision` (fetch/proxy). */
+const SECURITY_SEVERITY: Record<Severity, string> = {
+  dangerous: 'critical',
+  breaking: 'warning',
+  additive: 'info',
+};
+
+/** Hashes and names only: a definition or an answer can carry what the upstream was told. */
+function securityAttrs(event: McpAuthzSecurityEvent): Attributes {
+  const { name, outcome } = SECURITY_NAMES[event.event];
+
+  const attrs: Attributes = {
+    'autotel.security': true,
+    'security.event': name,
+    'security.category': 'llm',
+    'security.outcome': outcome,
+    'security.severity': 'severity' in event ? SECURITY_SEVERITY[event.severity] : 'warning',
+    'security.reason': event.event,
+    'mcp_authz.event': event.type,
+  };
+
+  if ('name' in event) {
+    attrs['security.target_type'] = event.kind;
+    attrs['security.target_id'] = event.name;
+  }
+
+  if ('liveHash' in event) {
+    attrs['security.definition_hash'] = event.liveHash;
+    attrs['mcp_authz.drift.severity'] = event.severity;
+  }
+
+  if ('recordedHash' in event && present(event.recordedHash)) {
+    attrs['security.recorded_definition_hash'] = event.recordedHash;
+  }
+
+  if (present(event.emitter)) {
+    attrs['mcp_authz.emitter'] = event.emitter;
+  }
+
+  return attrs;
+}
+
+/** A short span for a finding that has no recording span to join, linked to the one it came from. */
+function securitySpan(origin: Span | undefined): Span {
+  if (origin === undefined) {
+    return trace.getTracer('mcp-authz').startSpan('mcp_authz.security');
+  }
+
+  // A child of the ended span, so the finding stays in the request's trace.
+  return trace
+    .getTracer('mcp-authz')
+    .startSpan(
+      'mcp_authz.security',
+      { links: [{ context: origin.spanContext() }] },
+      trace.setSpan(context.active(), origin),
+    );
+}
+
+/**
+ * Records `mcp_authz.security.v1` with autotel-audit's `security.*` names as an
+ * event on the active span while it records, or as the attributes of a short
+ * span of its own when there is none or it has ended, and counts it on
+ * `autotel.security.events` by event, category, outcome and severity.
+ */
+export function createOtelSecuritySink(options?: OtelSinkOptions): SecurityEventSink {
+  let counter: Counter | undefined;
+
+  return (event) => {
+    const attrs = securityAttrs(event);
+    const active = trace.getActiveSpan();
+    // Hashing finishes after the request, often after its span has ended, and an
+    // ended span drops what is added to it.
+    const joined = active?.isRecording() === true ? active : undefined;
+    const span = joined ?? securitySpan(active);
+
+    // An event per finding: one listing can hide several tools, and attributes on
+    // the shared span would overwrite each other. The keep flags stay on the span,
+    // where tail sampling reads them.
+    if (joined === undefined) {
+      span.setAttributes(attrs);
+    } else {
+      span.addEvent(SECURITY_NAMES[event.event].name, attrs);
+      span.setAttribute('autotel.security', true);
+    }
+
+    if (options?.forceKeep !== false) {
+      span.setAttributes({ [TAIL_EVALUATED]: true, [TAIL_KEEP]: true, 'autotel.security.force_keep': true });
+    }
+
+    if (joined === undefined) {
+      span.end();
+    }
+
+    // Created on first use, so a meter provider registered after this sink still counts.
+    counter ??= metrics.getMeter('mcp-authz').createCounter('autotel.security.events', {
+      description: 'Security events by name, category, outcome, and severity',
+    });
+    counter.add(1, {
+      event: attrs['security.event'],
+      category: attrs['security.category'],
+      outcome: attrs['security.outcome'],
+      severity: attrs['security.severity'],
+    });
+  };
+}
+
+export type OtelAuthzSinks = {
+  onAudit: AuditSink;
+  onDecision: AuthorizationDecisionSink;
+  onSecurityEvent: SecurityEventSink;
+};
+
+/** The sinks for `onAudit` (server), `onDecision` (fetch/proxy) and `onSecurityEvent` (proxy). */
 export function createOtelAuthzSinks(options?: OtelSinkOptions): OtelAuthzSinks {
   const onAudit = createOtelAuditSink(options);
   const onDecision = createOtelDecisionSink(options);
+  const onSecurityEvent = createOtelSecuritySink(options);
 
-  return { onAudit, onDecision };
+  return { onAudit, onDecision, onSecurityEvent };
 }
 
 /** A `fetch` that injects W3C trace context. Pass it as `upstream.fetch` to `createMcpProxy`. */

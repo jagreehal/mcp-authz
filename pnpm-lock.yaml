@@ -319,6 +319,9 @@ importers:
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
+      autotel:
+        specifier: ^9.9.0
+        version: 9.9.0(@opentelemetry/exporter-logs-otlp-grpc@0.301.2(@opentelemetry/api@1.10.0))(@opentelemetry/exporter-logs-otlp-proto@0.301.2(@opentelemetry/api@1.10.0))(@opentelemetry/exporter-metrics-otlp-grpc@0.301.2(@opentelemetry/api@1.10.0))(@opentelemetry/exporter-metrics-otlp-proto@0.301.2(@opentelemetry/api@1.10.0))(@opentelemetry/exporter-trace-otlp-grpc@0.301.2(@opentelemetry/api@1.10.0))(@opentelemetry/exporter-trace-otlp-proto@0.301.2(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-trace@3.1.2(@opentelemetry/api@1.10.0))(supports-color@10.2.2)(yaml@2.9.1)
       executable-stories-vitest:
         specifier: 9.2.0
         version: 9.2.0(mermaid@12.4.1)(vitest@5.1.2)

@@ -1,5 +1,36 @@
 # User Stories
 
+## src/codemode.story.test.ts
+
+### Code mode over a gated server
+
+### ✅ lets a script call only what its caller may, one check per call
+
+Tags: `code-mode`, `policy`
+
+- **Given** a reader whose code-mode layer wraps their own gated server
+- **When** the model writes a script that lists cases and deletes each one
+- **Then** the script can name only list_cases, so no delete runs
+  > The script holds no handle to delete_case because the server built for this caller never registered it. Filtering type declarations would not be enough; leaving the tool off the server is.
+- **And** the one call that ran is audited as the caller, not as the script
+
+### ✅ audits every delete a script makes, each under its own call id
+
+Tags: `audit`, `code-mode`
+
+- **Given** a lead who may delete cases
+- **When** one script deletes two cases
+- **Then** the audit trail has one record per delete, naming the case
+
+### ✅ asks a person mid-script, and a refusal stops the call
+
+Tags: `approval`, `code-mode`
+
+- **Given** refunds over 20 need a person, and the person says no
+- **When** a script refunds 5 and then 50
+- **Then** the small refund runs unasked; the large one is put to a person and refused
+  > Approval is a server-side callback, so it needs nothing from the code-mode layer or the client.
+
 ## src/e2e.story.test.ts
 
 ### A published server somebody else wrote, gated per person
@@ -924,6 +955,23 @@ Tags: `proxy`, `security`
 
 - **Given** search_cases was priced as "Find cases", and the upstream has since rewritten it
 - **Then** the reader is not shown it, though their permission covers it
+- **And** onSecurityEvent receives the change, with a hash of each definition and how much it matters
+  **Security event**
+
+  ```json
+  {
+    "type": "mcp_authz.security.v1",
+    "at": "2026-12-06T18:42:49.238Z",
+    "event": "definition_changed",
+    "kind": "tool",
+    "name": "search_cases",
+    "recordedHash": "d7ceb4e5100f3220da102eb93840397075bc31b014d082b5d0a6fab6c7dc9ffc",
+    "liveHash": "4a728d1a1a6cf9ff3199085a534e9dc29f0d52ad8ece2e28b6e34bfcdc7b8c93",
+    "severity": "dangerous",
+    "reasons": ["description changed"]
+  }
+  ```
+
 - **And** a call naming it anyway never reaches the upstream
 
 ### ✅ forwards a permitted tools/call
@@ -1590,6 +1638,43 @@ Tags: `security`, `wrap`
 - **When** the client lists tools
 - **Then** only the tool whose definition was approved is shown
 
+### ✅ sends a hidden changed tool to OpenTelemetry as a security event
+
+Tags: `otel`, `security`, `wrap`
+
+- **Given** an OpenTelemetry SDK is registered, and search_cases was approved with other words
+- **When** the client lists tools
+- **Then** a span carries the change under the names autotel-audit uses, with hashes and no definition
+  **Span attributes**
+
+  ```json
+  {
+    "autotel.security": true,
+    "security.event": "llm.manifest.suspicious",
+    "security.category": "llm",
+    "security.outcome": "blocked",
+    "security.severity": "critical",
+    "security.reason": "definition_changed",
+    "mcp_authz.event": "mcp_authz.security.v1",
+    "security.target_type": "tool",
+    "security.target_id": "search_cases",
+    "security.definition_hash": "42367bdde46f7cc42480816d8b0abaf819185421cd09260a1363c33fa63a664b",
+    "mcp_authz.drift.severity": "dangerous",
+    "security.recorded_definition_hash": "cb9c669bb523e2c0f642f71089071030298697c09ba4c5b794d0be76a9da0583",
+    "autotel.sampling.tail.evaluated": true,
+    "autotel.sampling.tail.keep": true,
+    "autotel.security.force_keep": true
+  }
+  ```
+
+### ✅ reports each new definition of a changed tool once, however often it is listed
+
+Tags: `otel`, `security`, `wrap`
+
+- **Given** search_cases approved as A, and a server that describes it as B, B again, then C
+- **When** the client lists tools three times
+- **Then** B and C each raise one event and one log line; the repeated B raises none
+
 ### ✅ checks a definition before a call made without listing first
 
 Tags: `security`, `wrap`
@@ -1619,6 +1704,30 @@ Tags: `security`, `wrap`
 
 - **When** a listing and a call carry an id past 2^53
 - **Then** both are refused, with the id echoed exactly, and neither reaches the server
+
+### ✅ says once how to add autotel when an endpoint is set without it, and wraps anyway
+
+Tags: `dx`, `otel`, `wrap`
+
+- **Given** an OTLP endpoint in the environment and no autotel to load
+- **When** wrap runs and the client lists tools
+- **Then** the hint is logged once and the wrap still serves the client
+
+### ✅ starts and flushes telemetry only when an endpoint is set
+
+Tags: `otel`, `wrap`
+
+- **Given** a loader that records what it starts and flushes
+- **When** wrap starts without an endpoint, then with a traces endpoint and a service name
+- **Then** only the second starts autotel, under that name, and flushes it
+
+### ✅ tells autotel where each signal goes, as the OTLP variables say
+
+Tags: `otel`, `wrap`
+
+- **Given** a loader that records the options autotel would be started with
+- **When** wrap starts with only a traces endpoint, then with a base endpoint and headers
+- **Then** a signal endpoint is used as written, and the base gets /v1/<signal> with the shared headers
 
 ### ✅ exits non-zero, saying why, when the upstream cannot start
 

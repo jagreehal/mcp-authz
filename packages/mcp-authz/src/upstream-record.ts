@@ -1,6 +1,8 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { changedFields, definitionOf, INSTRUCTIONS, listCatalogue } from './definitions';
+import { canonical, changedFields, definitionOf, INSTRUCTIONS, isJson, listCatalogue } from './definitions';
 import type { Definition, ListedItem } from './definitions';
+import { definitionChanged, instructionsChanged } from './security-event';
+import type { SecurityReport } from './security-event';
 import { bearerFor, deadlineAfter, upstreamSignal } from './upstream';
 import type { UpstreamConfig } from './upstream';
 import { warn } from './warn';
@@ -30,10 +32,16 @@ const FRESH_MS = 60_000;
 export function holdToRecord(
   definitions: ReadonlyMap<string, Definition>,
   upstream: UpstreamConfig,
-  list: () => Promise<Map<string, Definition>> = () => listUpstream(upstream),
+  {
+    report,
+    list = () => listUpstream(upstream),
+  }: { report: SecurityReport; list?: () => Promise<Map<string, Definition>> },
 ): UpstreamRecord {
   const checkedAt = new Map<string, number>();
   const changed = new Map<string, Array<string>>();
+  // Each live definition is reported once, so a listing repeated or alternated does not flood.
+  const announced = new Set<string>();
+  const MAX_ANNOUNCED = 1000;
   const fresh = (label: string) => Date.now() - (checkedAt.get(label) ?? -Infinity) < FRESH_MS;
 
   const matches = (label: string, item: ListedItem): boolean => {
@@ -43,7 +51,8 @@ export function holdToRecord(
       return true;
     }
 
-    const fields = changedFields(recorded, definitionOf(item));
+    const live = definitionOf(item);
+    const fields = changedFields(recorded, live);
 
     if (fields.length === 0) {
       changed.delete(label);
@@ -52,11 +61,20 @@ export function holdToRecord(
       return true;
     }
 
-    if (!changed.has(label)) {
+    const key = JSON.stringify([label, canonical(live)]);
+
+    if (!announced.has(key)) {
+      // An upstream that sends endless variants must not grow this without limit.
+      if (announced.size >= MAX_ANNOUNCED) {
+        announced.clear();
+      }
+
+      announced.add(key);
       warn(
         `mcp-authz proxy: hid ${label}: its ${fields.join(', ')} changed since it was recorded. ` +
           'Review with mcp-authz record --upstream <url> --check <permissions.ts>, then re-record to approve.',
       );
+      report(definitionChanged(label, { recorded, live }));
     }
 
     changed.set(label, fields);
@@ -120,6 +138,9 @@ export function holdToRecord(
         warn(
           "mcp-authz proxy: removed the upstream's instructions: they differ from the recorded ones. " +
             'Review with mcp-authz record --upstream <url> --check <permissions.ts>, then re-record to approve.',
+        );
+        report(
+          instructionsChanged(definitions.get(INSTRUCTIONS), { instructions: isJson(live) ? live : null }),
         );
       }
 
