@@ -46,7 +46,8 @@ const PERMISSIONS = {
 createMcpFetch({
   ...options,
   policy,
-  createServer: (principal) => buildServer(config, { wrap: (s) => gate(s, principal, PERMISSIONS) }),
+  createServer: (principal) =>
+    buildServer(config, { wrap: (s) => gate(s, principal, { permissions: PERMISSIONS }) }),
 });
 ```
 
@@ -77,7 +78,8 @@ error. Keep the map current with `record --check` in CI.
 The one thing worth adding to a destructive tool you do not own:
 
 ```ts
-gate(server, principal, PERMISSIONS, {
+gate(server, principal, {
+  permissions: PERMISSIONS,
   audit: { update_case: ({ id }) => `case:${id}` },
   approval: { close_run: true },
   onApproval: async (request) => askOnSlack(request),
@@ -96,13 +98,13 @@ Wrong:
 
 ```ts
 const server = buildServer(config);
-gate(server, principal, PERMISSIONS); // too late, nothing was wrapped
+gate(server, principal, { permissions: PERMISSIONS }); // too late, nothing was wrapped
 ```
 
 Correct:
 
 ```ts
-buildServer(config, { wrap: (server) => gate(server, principal, PERMISSIONS) });
+buildServer(config, { wrap: (server) => gate(server, principal, { permissions: PERMISSIONS }) });
 ```
 
 Registration has already happened by the time you hold the server, and the SDK

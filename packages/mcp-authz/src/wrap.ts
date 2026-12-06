@@ -2,9 +2,11 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Readable, Writable } from 'node:stream';
-import { changedFields, definitionOf, INSTRUCTIONS, type Definition } from './definitions';
+import { z } from 'zod';
+import { changedFields, definitionOf, INSTRUCTIONS } from './definitions';
+import type { Definition, ListedItem } from './definitions';
 import { checkArguments, screenResult, withNotice } from './screen';
-import { hasDuplicateKey, holdsInexactNumber, parseChecked } from './strict-json';
+import { hasDuplicateKey, holdsInexactNumber, parseChecked, PARSED_JSON, PARSED_OBJECT } from './strict-json';
 import { windowsJobCommand } from './windows-job';
 
 /**
@@ -29,9 +31,9 @@ import { windowsJobCommand } from './windows-job';
 
 export type WrapOptions = {
   command: string;
-  args: readonly string[];
-  allow?: readonly string[];
-  deny?: readonly string[];
+  args: ReadonlyArray<string>;
+  allow?: ReadonlyArray<string>;
+  deny?: ReadonlyArray<string>;
   /**
    * Each tool's definition when it was approved. A listed tool that differs is
    * hidden; with `allow`, so is one that was never recorded.
@@ -51,25 +53,86 @@ export type WrapIo = {
   signal?: AbortSignal;
 };
 
-type Message = {
-  id?: string | number;
-  method?: string;
-  params?: { name?: unknown; arguments?: unknown; _meta?: Record<string, unknown> };
-  result?: {
-    tools?: ({ name: string } & Record<string, unknown>)[];
-    content?: unknown;
-    structuredContent?: unknown;
-    nextCursor?: string;
-    instructions?: unknown;
-  };
-  error?: unknown;
-};
+/** Reads a field as `schema` says, or as absent when it holds anything else. */
+function orAbsent<T extends z.ZodType>(schema: T) {
+  return z.union([schema, z.unknown().transform(() => undefined)]).optional();
+}
+
+/** A request's `_meta`, whose protocol fields wrap copies onto its own listing. */
+const Meta = z.record(z.string(), z.unknown());
+
+type Meta = z.infer<typeof Meta>;
+
+/**
+ * A client message, read only as far as wrap routes it. It is forwarded as the
+ * line it came as, so a field read loosely here changes nothing downstream.
+ */
+const ClientRequest = z.object({
+  id: PARSED_JSON.optional(),
+  method: z.unknown().optional(),
+  params: orAbsent(
+    z.object({
+      name: orAbsent(z.string()),
+      arguments: PARSED_JSON.optional(),
+      _meta: orAbsent(Meta),
+    }),
+  ),
+});
+
+type ClientRequest = z.infer<typeof ClientRequest>;
+
+/** A JSON-RPC id past what JavaScript holds exactly, kept as the text it came as. */
+type ExactNumber = { readonly rawJSON: string };
+
+/** The id to answer a refused message with: its own when it has a usable one. */
+const ReplyTo = z.union([
+  z.string(),
+  z.number(),
+  z.custom<ExactNumber>((value) => {
+    const json = PARSED_JSON.safeParse(value);
+
+    return json.success && holdsInexactNumber(json.data);
+  }),
+  z.unknown().transform(() => null),
+]);
+
+type ReplyTo = z.infer<typeof ReplyTo>;
+
+/** A server message. Kept whole, since a rewritten answer is sent on re-serialized. */
+const ServerMessage = z.looseObject({
+  jsonrpc: z.unknown().optional(),
+  id: PARSED_JSON.optional(),
+  method: z.unknown().optional(),
+  result: z.unknown().optional(),
+});
+
+type ServerMessage = z.infer<typeof ServerMessage>;
+
+const ToolPage = z.looseObject({ tools: z.array(z.unknown()), nextCursor: z.unknown().optional() });
+
+const ListedTool = z.object({ name: z.string() }).catchall(z.json());
+
+type Tool = z.infer<typeof ListedTool>;
+
+/** Checked, not parsed: a tool is compared and forwarded as listed, and a parsed copy drops a key named `__proto__`. */
+function isTool(value: unknown): value is Tool {
+  return ListedTool.safeParse(value).success;
+}
+
+const Cursor = z.string().min(1);
+const Discovered = z.looseObject({ instructions: z.unknown().optional() });
+const CheckedAnswer = z.object({ result: PARSED_OBJECT });
+
+type ListParams = { cursor?: string; _meta?: Meta };
+
+type Admission =
+  { ok: true; request: ClientRequest } | { ok: false; id: ReplyTo; code: number; reason: string };
 
 /**
  * Roughly what a tool's definition costs in the model's context: its JSON, at
  * four characters a token. A guide for choosing what to hide, not a bill.
  */
-export function estimateTokens(tool: object): number {
+export function estimateTokens(tool: ListedItem): number {
   return Math.ceil(JSON.stringify(tool).length / 4);
 }
 
@@ -80,29 +143,45 @@ export function formatTokens(tokens: number): string {
 /** Resolves with the upstream's exit code. */
 export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
   const listed = (name: string) =>
-    options.allow ? options.allow.includes(name) : !options.deny?.includes(name);
+    options.allow === undefined ? options.deny?.includes(name) !== true : options.allow.includes(name);
+
   // Why a tool you listed is hidden anyway: its definition is not the one you
   // approved. Updated on every listing, so a change mid-session is caught too.
   const changed = new Map<string, string>();
-  const drift = (tool: { name: string } & Record<string, unknown>): string | undefined => {
-    if (!options.pinned) return undefined;
+
+  const drift = (tool: Tool): string | undefined => {
+    if (options.pinned === undefined) {
+      return undefined;
+    }
+
     const approved = options.pinned.get(tool.name);
-    if (!approved) return options.allow ? 'it was not offered when you approved this list' : undefined;
+
+    if (approved === undefined) {
+      return options.allow === undefined ? undefined : 'it was not offered when you approved this list';
+    }
+
     const fields = changedFields(approved, definitionOf(tool));
+
     return fields.length > 0 ? `its ${fields.join(', ')} changed since you approved it` : undefined;
   };
+
   const visible = (name: string) => listed(name) && !changed.has(name);
   // Tools whose live definition matched the record since the server last said
   // its list changed. Only these are called without checking first.
   const verified = new Set<string>();
-  const check = (tool: { name: string } & Record<string, unknown>) => {
+
+  const check = (tool: Tool) => {
     const reason = drift(tool);
+
     if (reason === undefined) {
       changed.delete(tool.name);
       verified.add(tool.name);
+
       return;
     }
+
     verified.delete(tool.name);
+
     if (listed(tool.name) && changed.get(tool.name) !== reason) {
       changed.set(tool.name, reason);
       io.log(
@@ -112,64 +191,80 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
     }
   };
 
-  // Unix uses a process group; Windows uses a supervisor owning a Job Object.
-  // Both keep descendants reachable after their launcher exits.
-  const windows = process.platform === 'win32';
-  const upstream = windows ? windowsJobCommand(options.command, options.args) : undefined;
-  const child = spawn(upstream?.command ?? options.command, [...(upstream?.args ?? options.args)], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    detached: !windows,
-    windowsHide: true,
-    ...(options.cwd ? { cwd: options.cwd } : {}),
-  });
+  const { windows, upstream, child } = spawnUpstream(options);
+
   // The server can exit with a message in flight; the write then fails with
   // EPIPE, and the exit handler below takes it from there.
   child.stdin.on('error', () => {});
   // Ids of the client's `tools/list` requests, so their answers can be filtered,
   // and of its `initialize` or `server/discover`, whose instructions are checked.
-  const listing = new Set<string | number>();
-  const discovering = new Set<string | number>();
+  const listing = new Set<ClientRequest['id']>();
+  const discovering = new Set<ClientRequest['id']>();
 
   // Calls waiting on wrap's own listing, which it sends when a call names a tool
   // it has not yet seen. Its pages are answered here and never reach the client.
-  const held: { line: string; message: Message }[] = [];
+  const held: Array<{ line: string; request: ClientRequest; name: string }> = [];
   let verifying: string | undefined;
   let verifications = 0;
   // Kept for every page: a 2026-07-28 server wants the protocol fields on each
   // request, the second page as much as the first.
-  let verifyMeta: Record<string, unknown> | undefined;
-  const requestList = (meta: Record<string, unknown> | undefined, cursor?: string) => {
+  let verifyMeta: Meta | undefined;
+
+  const requestList = (meta: Meta | undefined, cursor?: string) => {
     verifyMeta = meta;
     verifying = `mcp-authz-wrap/verify/${++verifications}`;
-    const params = { ...(cursor ? { cursor } : {}), ...(meta ? { _meta: meta } : {}) };
+    const params: ListParams = {};
+
+    if (cursor !== undefined && cursor !== '') {
+      params.cursor = cursor;
+    }
+
+    if (meta !== undefined) {
+      params._meta = meta;
+    }
+
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: verifying, method: 'tools/list', params })}\n`);
   };
+
   // Ids of calls in flight, so their answers can be screened.
-  const calls = new Map<string | number, string>();
-  const forward = (line: string, message: Message) => {
-    const name = message.params!.name as string;
+  const calls = new Map<ClientRequest['id'], string>();
+
+  const refuseCall = (request: ClientRequest, message: string) => {
+    send(JSON.stringify({ jsonrpc: '2.0', id: request.id ?? null, error: { code: -32_602, message } }));
+  };
+
+  const forward = (line: string, request: ClientRequest, name: string) => {
     const approved = options.pinned?.get(name);
-    const wrong = approved && checkArguments(name, approved, message.params!.arguments);
-    if (wrong) {
-      const error = { code: -32602, message: `Invalid params: ${wrong}` };
-      send(JSON.stringify({ jsonrpc: '2.0', id: message.id ?? null, error }));
+
+    const wrong =
+      approved === undefined ? undefined : checkArguments(name, approved, request.params?.arguments);
+
+    if (wrong !== undefined && wrong !== '') {
+      refuseCall(request, `Invalid params: ${wrong}`);
+
       return;
     }
-    if (message.id !== undefined) calls.set(message.id, name);
+
+    if (request.id !== undefined) {
+      calls.set(request.id, name);
+    }
+
     child.stdin.write(`${line}\n`);
   };
+
   const release = (failure?: string) => {
     verifying = undefined;
-    for (const { line, message } of held.splice(0)) {
-      const name = message.params!.name as string;
-      if (!failure && visible(name) && verified.has(name)) {
-        forward(line, message);
+
+    for (const { line, request, name } of held.splice(0)) {
+      if (failure === undefined && visible(name) && verified.has(name)) {
+        forward(line, request, name);
         continue;
       }
+
       const reason =
         failure ?? changed.get(name) ?? 'the server did not list it, so its definition could not be checked';
-      const error = { code: -32602, message: `Tool "${name}" is blocked by mcp-authz wrap: ${reason}` };
-      send(JSON.stringify({ jsonrpc: '2.0', id: message.id ?? null, error }));
+
+      refuseCall(request, `Tool "${name}" is blocked by mcp-authz wrap: ${reason}`);
     }
   };
 
@@ -178,135 +273,173 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
   // matched nothing.
   const seen = new Map<string, number>();
   let reported = false;
+
   const report = () => {
-    if (reported) return;
+    if (reported) {
+      return;
+    }
+
     reported = true;
-    const hidden = [...seen.keys()].filter((name) => !visible(name)).sort();
+    const hidden = [...seen.keys()].filter((name) => !visible(name)).toSorted();
     const total = [...seen.values()].reduce((sum, tokens) => sum + tokens, 0);
-    const shown = total - hidden.reduce((sum, name) => sum + seen.get(name)!, 0);
+    const shown = total - hidden.reduce((sum, name) => sum + (seen.get(name) ?? 0), 0);
     io.log(
       `mcp-authz wrap: ${seen.size - hidden.length}/${seen.size} tools exposed ` +
         `(${formatTokens(shown)} of ${formatTokens(total)} tokens)` +
         (hidden.length > 0 ? `, hidden: ${hidden.join(', ')}` : ''),
     );
+
     for (const name of options.allow ?? options.deny ?? []) {
-      if (!seen.has(name)) io.log(`mcp-authz wrap: no tool named ${name}`);
+      if (!seen.has(name)) {
+        io.log(`mcp-authz wrap: no tool named ${name}`);
+      }
     }
   };
 
-  // A line is forwarded byte for byte, so a large number in an argument keeps
-  // every digit, once wrap has read it exactly as the server will: one message,
-  // valid JSON, no repeated key. Parsers resolve a repeated key differently, so
-  // wrap answers those itself, along with batches, which MCP dropped in
-  // 2025-06-18.
-  onLines(io.input, (line) => {
-    if (stopping || line.trim() === '') return;
-    let value: unknown;
-    // Answer with the request's own id when there is one, so the client can
-    // match the error to its request instead of waiting on it.
-    const refuse = (code: number, reason: string) => {
-      const id = (value as Message | undefined)?.id;
-      // An id past what JavaScript holds exactly is echoed as the text it came as.
-      const replyTo = typeof id === 'string' || typeof id === 'number' || holdsInexactNumber(id) ? id : null;
-      send(JSON.stringify({ jsonrpc: '2.0', id: replyTo, error: { code, message: reason } }));
-    };
-    try {
-      // Exact, so an argument past 2^53 is checked as the server will read it.
-      value = parseChecked(line);
-    } catch {
-      refuse(-32700, 'Parse error: mcp-authz wrap forwards only messages it can read');
+  const blockedReason = (name: string | undefined) => {
+    if (name === undefined) {
+      return 'tools/call needs a tool name';
+    }
+
+    const reason = changed.get(name);
+
+    return reason === undefined
+      ? `Tool "${name}" is blocked by mcp-authz wrap`
+      : `Tool "${name}" is blocked by mcp-authz wrap: ${reason}`;
+  };
+
+  const track = (request: ClientRequest) => {
+    if (request.id === undefined) {
       return;
     }
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      refuse(-32600, 'Invalid request: mcp-authz wrap forwards single JSON-RPC messages, not batches');
+
+    if (request.method === 'tools/list') {
+      listing.add(request.id);
+    }
+
+    if (request.method === 'initialize' || request.method === 'server/discover') {
+      discovering.add(request.id);
+    }
+  };
+
+  const hold = (line: string, request: ClientRequest, name: string) => {
+    held.push({ line, request, name });
+
+    // The protocol fields this session's requests carry, so wrap's listing is
+    // one the server accepts. A progress token belongs to the call alone.
+    const meta = Object.fromEntries(
+      Object.entries(request.params?._meta ?? {}).filter(([key]) =>
+        key.startsWith('io.modelcontextprotocol/'),
+      ),
+    );
+
+    if (verifying === undefined) {
+      requestList(Object.keys(meta).length > 0 ? meta : undefined);
+    }
+  };
+
+  const route = (line: string, request: ClientRequest) => {
+    track(request);
+
+    if (request.method !== 'tools/call') {
+      child.stdin.write(`${line}\n`);
+
       return;
     }
-    if (hasDuplicateKey(line)) {
-      refuse(-32600, 'Invalid request: mcp-authz wrap refuses a message that repeats a key');
-      return;
-    }
-    const message = value as Message;
-    // wrap matches each answer to its request by id, to filter a listing or
-    // screen a result. An id it cannot hold exactly would never match the
-    // answer's, which would then pass unfiltered, so such a request is refused.
-    if (message.method !== undefined && holdsInexactNumber(message.id)) {
-      refuse(-32600, 'Invalid request: mcp-authz wrap cannot track an id it cannot hold exactly');
-      return;
-    }
-    if (message.method === 'tools/list' && message.id !== undefined) listing.add(message.id);
-    if (
-      (message.method === 'initialize' || message.method === 'server/discover') &&
-      message.id !== undefined
-    ) {
-      discovering.add(message.id);
-    }
+
     // Answered here, so the upstream never sees it. -32602 is the code the spec
     // gives a server for a tool it does not know.
-    const name = message.method === 'tools/call' ? message.params?.name : undefined;
-    if (message.method === 'tools/call' && (typeof name !== 'string' || !visible(name))) {
-      const error = {
-        code: -32602,
-        message:
-          typeof name !== 'string'
-            ? 'tools/call needs a tool name'
-            : changed.has(name)
-              ? `Tool "${name}" is blocked by mcp-authz wrap: ${changed.get(name)}`
-              : `Tool "${name}" is blocked by mcp-authz wrap`,
-      };
-      send(JSON.stringify({ jsonrpc: '2.0', id: message.id ?? null, error }));
+    const name = request.params?.name;
+
+    if (name === undefined || !visible(name)) {
+      refuseCall(request, blockedReason(name));
+
       return;
     }
-    if (message.method === 'tools/call' && options.pinned && !verified.has(name as string)) {
-      held.push({ line, message });
-      // The protocol fields this session's requests carry, so wrap's listing is
-      // one the server accepts. A progress token belongs to the call alone.
-      const meta = Object.fromEntries(
-        Object.entries(message.params?._meta ?? {}).filter(([key]) =>
-          key.startsWith('io.modelcontextprotocol/'),
-        ),
-      );
-      if (verifying === undefined) requestList(Object.keys(meta).length > 0 ? meta : undefined);
+
+    if (options.pinned !== undefined && !verified.has(name)) {
+      hold(line, request, name);
+
       return;
     }
-    if (message.method === 'tools/call') forward(line, message);
-    else child.stdin.write(`${line}\n`);
+
+    forward(line, request, name);
+  };
+
+  onLines(io.input, (line) => {
+    if (stopping !== undefined || line.trim() === '') {
+      return;
+    }
+
+    const admission = admit(line);
+
+    if (admission.ok) {
+      route(line, admission.request);
+
+      return;
+    }
+
+    // Answered with the request's own id when there is one, so the client can
+    // match the error to its request instead of waiting on it.
+    const { id, code, reason } = admission;
+    send(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message: reason } }));
   });
 
   // A disconnecting client closes its end first, so the server's last message
   // can meet a closed pipe. wrap stops writing and finishes the shutdown.
   io.output.on('error', () => void stop());
+
   const send = (line: string) => {
-    if (io.output.writable) io.output.write(`${line}\n`);
+    if (io.output.writable) {
+      io.output.write(`${line}\n`);
+    }
   };
 
   const treeAlive = (): boolean => {
-    if (child.pid === undefined) return false;
-    if (windows) return child.exitCode === null && child.signalCode === null;
+    if (child.pid === undefined) {
+      return false;
+    }
+
+    if (windows) {
+      return child.exitCode === null && child.signalCode === null;
+    }
+
     try {
       process.kill(-child.pid, 0);
+
       return true;
     } catch {
       return false;
     }
   };
+
   const signalTree = (signal: NodeJS.Signals) => {
-    if (child.pid === undefined) return;
+    if (child.pid === undefined) {
+      return;
+    }
+
     if (windows) {
       // Terminating the supervisor closes the last job handle, which kills
       // its entire tree. It also does this itself when the launcher exits.
       child.kill('SIGKILL');
+
       return;
     }
+
     try {
       process.kill(-child.pid, signal);
     } catch {
       // Gone between the check and the signal.
     }
   };
+
   const goneWithin = async (ms: number) => {
     for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(25)) {
-      if (!treeAlive()) return true;
+      if (!treeAlive()) {
+        return true;
+      }
     }
+
     return !treeAlive();
   };
 
@@ -316,74 +449,187 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
   // can leave behind the server that ignored it.
   const grace = options.graceMs ?? 2000;
   let stopping: Promise<void> | undefined;
+
   const stop = () =>
     (stopping ??= (async () => {
       child.stdin.end();
+
       for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-        if (await goneWithin(grace)) return;
+        if (await goneWithin(grace)) {
+          return;
+        }
+
         signalTree(signal);
       }
+
       await goneWithin(grace);
     })());
-  io.input.on('end', stop);
-  if (io.signal?.aborted) void stop();
-  else io.signal?.addEventListener('abort', stop, { once: true });
 
-  onLines(child.stdout, (line) => {
-    const message = parse(line);
-    // Only a response settles a request: the server numbers its own requests,
-    // and one of those can carry the id of a listing still in flight.
-    const response = message?.method === undefined && message?.id !== undefined;
-    if (response && message.id === verifying) {
-      if (!message.result?.tools) return release('the server would not list its tools to check it');
-      for (const tool of message.result.tools) check(tool);
-      if (message.result.nextCursor) requestList(verifyMeta, message.result.nextCursor);
-      else release();
+  io.input.on('end', () => void stop());
+
+  if (io.signal?.aborted === true) {
+    void stop();
+  } else {
+    io.signal?.addEventListener('abort', () => void stop(), { once: true });
+  }
+
+  const onVerifyPage = (message: ServerMessage) => {
+    const page = ToolPage.safeParse(message.result);
+
+    if (!page.success) {
+      release('the server would not list its tools to check it');
+
       return;
     }
+
+    for (const tool of page.data.tools.filter((listed) => isTool(listed))) {
+      check(tool);
+    }
+
+    const cursor = Cursor.safeParse(page.data.nextCursor);
+
+    if (cursor.success) {
+      requestList(verifyMeta, cursor.data);
+    } else {
+      release();
+    }
+  };
+
+  const filterListing = (message: ServerMessage): ServerMessage | undefined => {
+    const page = ToolPage.safeParse(message.result);
+
+    if (!page.success) {
+      return undefined;
+    }
+
+    // A tool without a name can be neither checked nor chosen, so it is not shown.
+    const tools = page.data.tools.filter((listed) => isTool(listed));
+
+    for (const tool of tools) {
+      seen.set(tool.name, estimateTokens(tool));
+      check(tool);
+    }
+
+    if (!Cursor.safeParse(page.data.nextCursor).success) {
+      report();
+    }
+
+    const shown = tools.filter((tool) => visible(tool.name));
+
+    return { ...message, result: { ...page.data, tools: shown } };
+  };
+
+  // Instructions reach the model like a description does, so with a record
+  // they are held to it: changed, or never recorded, they are removed.
+  const withoutChangedInstructions = (
+    message: ServerMessage,
+    pinned: ReadonlyMap<string, Definition>,
+  ): ServerMessage | undefined => {
+    const discovered = Discovered.safeParse(message.result);
+
+    if (!discovered.success) {
+      return undefined;
+    }
+
+    const { instructions, ...rest } = discovered.data;
+
+    if (instructions === undefined || instructions === pinned.get(INSTRUCTIONS)?.instructions) {
+      return undefined;
+    }
+
+    io.log(
+      "mcp-authz wrap: removed the server's instructions: they changed since you approved them. " +
+        'Review with mcp-authz tools --check <config>, then --refresh to approve.',
+    );
+
+    return { ...message, result: rest };
+  };
+
+  const screenAnswer = (line: string, message: ServerMessage): string => {
+    const tool = calls.get(message.id);
+
+    if (
+      tool === undefined ||
+      !calls.delete(message.id) ||
+      message.result === undefined ||
+      message.result === null
+    ) {
+      return line;
+    }
+
+    // Checked as written: a number the plain parse rounded would pass a
+    // bound the server's own number breaks.
+    const checked = CheckedAnswer.safeParse(parseChecked(line));
+
+    const screened = screenResult(
+      tool,
+      options.pinned?.get(tool) ?? {},
+      checked.success ? checked.data.result : {},
+    );
+
+    // A passing answer goes on as the line that arrived, every digit intact.
+    if (screened.verdict === 'pass') {
+      return line;
+    }
+
+    io.log(`mcp-authz wrap: ${screened.warning}`);
+
+    return JSON.stringify(
+      screened.verdict === 'withhold'
+        ? { ...message, result: screened.result }
+        : withNotice(line, screened.notice),
+    );
+  };
+
+  const answered = (line: string, message: ServerMessage): string => {
+    let current = message;
+    let out = line;
+
+    if (listing.delete(message.id)) {
+      const filtered = filterListing(current);
+
+      if (filtered !== undefined) {
+        current = filtered;
+        out = JSON.stringify(current);
+      }
+    }
+
+    if (discovering.delete(message.id) && options.pinned !== undefined) {
+      const stripped = withoutChangedInstructions(current, options.pinned);
+
+      if (stripped !== undefined) {
+        current = stripped;
+        out = JSON.stringify(current);
+      }
+    }
+
+    return screenAnswer(out, current);
+  };
+
+  onLines(child.stdout, (line) => {
+    const message = readServerMessage(line);
+
     // A changed list may hold changed definitions, so every tool is checked
     // again before its next call.
-    if (message?.method === 'notifications/tools/list_changed') verified.clear();
-    if (response && listing.delete(message.id!) && message.result?.tools) {
-      for (const tool of message.result.tools) {
-        seen.set(tool.name, estimateTokens(tool));
-        check(tool);
-      }
-      if (!message.result.nextCursor) report();
-      message.result.tools = message.result.tools.filter((tool) => visible(tool.name));
-      line = JSON.stringify(message);
+    if (message?.method === 'notifications/tools/list_changed') {
+      verified.clear();
     }
-    // Instructions reach the model like a description does, so with a record
-    // they are held to it: changed, or never recorded, they are removed.
-    if (response && discovering.delete(message.id!) && options.pinned && message.result) {
-      const live = message.result.instructions;
-      const approved = options.pinned.get(INSTRUCTIONS)?.instructions;
-      if (live !== undefined && live !== approved) {
-        delete message.result.instructions;
-        line = JSON.stringify(message);
-        io.log(
-          "mcp-authz wrap: removed the server's instructions: they changed since you approved them. " +
-            'Review with mcp-authz tools --check <config>, then --refresh to approve.',
-        );
-      }
+
+    // Only a response settles a request: the server numbers its own requests,
+    // and one of those can carry the id of a listing still in flight.
+    if (message === undefined || message.method !== undefined || message.id === undefined) {
+      send(line);
+
+      return;
     }
-    const tool = response ? calls.get(message.id!) : undefined;
-    if (message && tool !== undefined && calls.delete(message.id!) && message.result) {
-      // Checked as written: a number the plain parse rounded would pass a
-      // bound the server's own number breaks.
-      const checked = (parseChecked(line) as { result: Record<string, unknown> }).result;
-      const screened = screenResult(tool, options.pinned?.get(tool) ?? {}, checked);
-      // A passing answer goes on as the line that arrived, every digit intact.
-      if (screened.verdict !== 'pass') {
-        line = JSON.stringify(
-          screened.verdict === 'withhold'
-            ? { ...message, result: screened.result }
-            : withNotice(line, screened.notice),
-        );
-        io.log(`mcp-authz wrap: ${screened.warning}`);
-      }
+
+    if (message.id === verifying) {
+      onVerifyPage(message);
+
+      return;
     }
-    send(line);
+
+    send(answered(line, message));
   });
 
   createInterface({ input: child.stderr }).on('line', io.log);
@@ -399,13 +645,91 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
       resolve(1);
     });
   });
+
   // Stopping after any exit also reaps whatever the server left in its group.
   return exited.then(async (code) => {
     await stop();
     // The launcher deletes the spec once read; this covers a launcher that never ran.
     upstream?.cleanup();
+
     return code;
   });
+}
+
+function spawnUpstream(options: WrapOptions) {
+  // Unix uses a process group; Windows uses a supervisor owning a Job Object.
+  // Both keep descendants reachable after their launcher exits.
+  const windows = process.platform === 'win32';
+  const upstream = windows ? windowsJobCommand(options.command, options.args) : undefined;
+
+  const child = spawn(upstream?.command ?? options.command, [...(upstream?.args ?? options.args)], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: !windows,
+    windowsHide: true,
+    cwd: options.cwd === '' ? undefined : options.cwd,
+  });
+
+  return { windows, upstream, child };
+}
+
+/**
+ * A line is forwarded byte for byte, so a large number in an argument keeps
+ * every digit, once wrap has read it exactly as the server will: one message,
+ * valid JSON, no repeated key. Parsers resolve a repeated key differently, so
+ * wrap answers those itself, along with batches, which MCP dropped in
+ * 2025-06-18.
+ */
+function admit(line: string): Admission {
+  let value: unknown;
+
+  try {
+    // Exact, so an argument past 2^53 is checked as the server will read it.
+    value = parseChecked(line);
+  } catch {
+    return {
+      ok: false,
+      id: null,
+      code: -32_700,
+      reason: 'Parse error: mcp-authz wrap forwards only messages it can read',
+    };
+  }
+
+  const parsed = ClientRequest.safeParse(value);
+
+  if (!parsed.success) {
+    return {
+      ok: false,
+      id: null,
+      code: -32_600,
+      reason: 'Invalid request: mcp-authz wrap forwards single JSON-RPC messages, not batches',
+    };
+  }
+
+  const request = parsed.data;
+  const id = ReplyTo.parse(request.id);
+
+  if (hasDuplicateKey(line)) {
+    return {
+      ok: false,
+      id,
+      code: -32_600,
+      reason: 'Invalid request: mcp-authz wrap refuses a message that repeats a key',
+    };
+  }
+
+  // wrap matches each answer to its request by id, to filter a listing or
+  // screen a result. An id it cannot hold exactly would never match the
+  // answer's, which would then pass unfiltered, so such a request is refused.
+  if (request.method !== undefined && holdsInexactNumber(request.id)) {
+    return {
+      ok: false,
+      id,
+      code: -32_600,
+      reason: 'Invalid request: mcp-authz wrap cannot track an id it cannot hold exactly',
+    };
+  }
+
+  return { ok: true, request };
 }
 
 /**
@@ -420,21 +744,24 @@ function onLines(stream: Readable, onLine: (line: string) => void): void {
   stream.on('data', (chunk: string) => {
     buffered += chunk;
     let newline;
+
     while ((newline = buffered.indexOf('\n')) !== -1) {
       onLine(buffered.slice(0, newline).replace(/\r$/, ''));
       buffered = buffered.slice(newline + 1);
     }
   });
   stream.on('end', () => {
-    if (buffered !== '') onLine(buffered.replace(/\r$/, ''));
+    if (buffered !== '') {
+      onLine(buffered.replace(/\r$/, ''));
+    }
+
     buffered = '';
   });
 }
 
-function parse(line: string): Message | undefined {
+function readServerMessage(line: string): ServerMessage | undefined {
   try {
-    const value: unknown = JSON.parse(line);
-    return typeof value === 'object' && value !== null ? (value as Message) : undefined;
+    return ServerMessage.safeParse(JSON.parse(line)).data;
   } catch {
     return undefined;
   }

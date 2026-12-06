@@ -16,16 +16,21 @@ const META = {
 };
 
 async function list(fetch: ReturnType<typeof mcpFromEnv>, bearer?: string) {
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'MCP-Protocol-Version': '2026-07-28',
+    'Mcp-Method': 'tools/list',
+  });
+
+  if (bearer !== undefined) {
+    headers.set('Authorization', `Bearer ${bearer}`);
+  }
+
   return fetch(
     new Request(env.MCP_PUBLIC_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        'MCP-Protocol-Version': '2026-07-28',
-        'Mcp-Method': 'tools/list',
-        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-      },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: META } }),
     }),
   );
@@ -62,5 +67,5 @@ describe('helpscout example', () => {
 });
 
 async function names(response: Response) {
-  return [...(await response.text()).matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  return [...(await response.text()).matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1] ?? '').toSorted();
 }

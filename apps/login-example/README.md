@@ -11,6 +11,77 @@ MCP client ──provider's access token──▶ this proxy ──UPSTREAM_TOKE
                                             └─ "issued for me?" + "whose is it?" ──▶ provider
 ```
 
+## Demo: Claude with Google sign-in
+
+Add this as a connector in Claude, sign in with Google, and two people get
+different tools. `pnpm demo` runs everything in one process: the fake
+[test-server](../test-server) as the upstream, and this proxy in front of it.
+
+| Who      | Role   | Sees in Claude                                                         |
+| -------- | ------ | ---------------------------------------------------------------------- |
+| `USER_A` | reader | `search_cases`, `get_case`, `count_cases`, `get_account`               |
+| `USER_B` | editor | the reader's tools plus `update_case` and `transfer_credit`            |
+| Anyone   | none   | a 403: they can sign in with Google, but the policy gives them nothing |
+
+The admin tools (`delete_case`, `run_query`, payroll) are granted to no one, so
+neither user ever sees them. The rules are in `demoPolicy` in `src/demo.ts`.
+
+1. **Run it once to get your URL and the values for Google.**
+
+   ```bash
+   pnpm --filter mcp-authz-login-example demo
+   ```
+
+   It runs `opentunnel route add 8500 --name mcp` (safe to repeat) to get a
+   public HTTPS URL from [OpenTunnel](https://github.com/anomalyco/opentunnel),
+   then prints what to enter in Google Cloud Console and in Claude. Set
+   `MCP_PUBLIC_URL` to use another host instead.
+
+2. **Create the Google OAuth client** with the printed values. The tunnel URL
+   goes nowhere in Google: Google sends the browser back to Claude, and this
+   server only checks tokens.
+
+3. **Put the client ID and the two people in `apps/login-example/.env`**, then
+   run `pnpm demo` again:
+
+   ```bash
+   GOOGLE_CLIENT_ID=….apps.googleusercontent.com
+   USER_A=you@company.com
+   USER_B=colleague@company.com
+   ```
+
+   The server only needs the client ID. It checks that each token was issued
+   to that client. The secret goes into Claude.
+
+4. **Add the connector in Claude.** Go to **Settings → Connectors → Add custom
+   connector**. Enter the URL the demo printed, and under **Advanced settings**
+   enter the Google client ID and secret. Click **Connect** and sign in with
+   Google.
+
+5. **Show it.** As User A, ask Claude to "transfer 50 credit". It
+   has no tool that can do that. Sign in as User B (in another browser
+   profile, or disconnect and reconnect) and ask again. The tool is there and
+   the call goes through.
+
+**Without Claude.** `pnpm demo:client` signs in the way any MCP client would,
+here with the [AI SDK](https://ai-sdk.dev/docs/ai-sdk-core/mcp-tools), and
+prints the tools that person gets. Add
+`http://localhost:8765/oauth/callback` to the Google client's redirect URIs and
+`GOOGLE_CLIENT_SECRET` to `.env`, then run it once as each user:
+
+```bash
+pnpm --filter mcp-authz-login-example demo:client              # lists the tools
+pnpm --filter mcp-authz-login-example demo:client --transfer   # User B: calls transfer_credit
+```
+
+It is the quickest way to check the Google sign-in before showing it in
+Claude. In your own app, the redirect URI is your app's callback, and each
+signed-in user needs their own token store; see `src/client.ts`.
+
+Google gives Claude an opaque access token. For every new token, the proxy
+asks Google's `tokeninfo` whether it was issued to your client, then asks
+`userinfo` whose token it is.
+
 ## Run the test
 
 ```bash

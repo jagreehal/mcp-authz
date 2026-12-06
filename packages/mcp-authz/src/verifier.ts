@@ -1,11 +1,9 @@
-import {
-  OAuthError,
-  OAuthErrorCode,
-  type AuthInfo,
-  type OAuthMetadata,
-  type OAuthTokenVerifier,
-} from '@modelcontextprotocol/server';
+import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
+import type { AuthInfo, OAuthMetadata, OAuthTokenVerifier } from '@modelcontextprotocol/server';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
+import type { JWTPayload } from 'jose';
+import { z } from 'zod';
+import { VERIFIED_CLAIMS } from './identity';
 import type { Identity } from './identity';
 
 /**
@@ -54,6 +52,57 @@ export type VerifierOptions = {
 
 const invalidToken = (message: string) => new OAuthError(OAuthErrorCode.InvalidToken, message);
 
+const text = z.string();
+const nonEmpty = z.string().min(1);
+
+/** OAuth scope is a space-delimited string; some servers send an array anyway. */
+const scopesSchema = z.union([
+  z.array(z.unknown()).transform((scopes) => scopes.flatMap((s) => text.safeParse(s).data ?? [])),
+  text.transform((scope) => scope.split(' ').filter(Boolean)),
+]);
+
+type ClaimRules = {
+  emailClaim: string;
+  emailVerifiedClaim: string;
+  requireEmail: boolean;
+  requireEmailVerified: boolean;
+};
+
+function emailOf(payload: JWTPayload, rules: ClaimRules) {
+  const email = nonEmpty.safeParse(payload[rules.emailClaim]).data;
+
+  if (email === undefined) {
+    if (rules.requireEmail) {
+      throw invalidToken(`Token carries no '${rules.emailClaim}' claim, so there is no identity to map.`);
+    }
+
+    return { email, emailVerified: false };
+  }
+
+  if (rules.requireEmailVerified && payload[rules.emailVerifiedClaim] !== true) {
+    throw invalidToken(
+      `Token does not prove '${rules.emailClaim}' with '${rules.emailVerifiedClaim}: true'.`,
+    );
+  }
+
+  // Past the check above, either verification is not required or it was proven.
+  return { email, emailVerified: true };
+}
+
+function domainOf(payload: JWTPayload, allowedDomain: string | undefined): string | undefined {
+  const domain = text.safeParse(payload.hd).data;
+
+  if (
+    allowedDomain !== undefined &&
+    allowedDomain !== '' &&
+    domain?.toLowerCase() !== allowedDomain.toLowerCase()
+  ) {
+    throw invalidToken(`Token is for ${domain ?? 'an unknown domain'}, not ${allowedDomain}.`);
+  }
+
+  return domain;
+}
+
 /**
  * A JWKS-backed verifier. Keys are fetched once and cached by `jose`, which
  * also handles rotation, so a key roll at the AS does not need a redeploy.
@@ -62,78 +111,73 @@ export function jwksVerifier(options: VerifierOptions): OAuthTokenVerifier & {
   identityOf: (auth: AuthInfo) => Identity;
 } {
   const jwks = createRemoteJWKSet(new URL(options.jwksUri));
-  const emailClaim = options.emailClaim ?? 'email';
-  const emailVerifiedClaim = options.emailVerifiedClaim ?? 'email_verified';
+
+  const rules: ClaimRules = {
+    emailClaim: options.emailClaim ?? 'email',
+    emailVerifiedClaim: options.emailVerifiedClaim ?? 'email_verified',
+    requireEmail: options.requireEmail ?? true,
+    requireEmailVerified: options.requireEmailVerified ?? true,
+  };
+
   // Compared without the hash fragment, per the AuthInfo.resource contract.
-  const expectedResource = new URL(options.resource.href).href.split('#')[0]!;
+  const resourceUrl = new URL(options.resource.href);
+  resourceUrl.hash = '';
+  const expectedResource = resourceUrl.href;
+
+  async function verifiedPayload(token: string): Promise<JWTPayload> {
+    try {
+      // `audience` is the resource-indicator check. Without it, a token
+      // minted for another service could be replayed here.
+      const verified = await jwtVerify(token, jwks, {
+        issuer: options.issuer,
+        audience: expectedResource,
+      });
+
+      return verified.payload;
+    } catch (error) {
+      throw invalidToken(`Token rejected: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   return {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
-      let payload: Record<string, unknown>;
-      try {
-        // `audience` is the resource-indicator check. Skipping it is the bug
-        // that lets a token minted for another service be replayed here.
-        const verified = await jwtVerify(token, jwks, {
-          issuer: options.issuer,
-          audience: expectedResource,
-        });
-        payload = verified.payload as Record<string, unknown>;
-      } catch (error) {
-        throw invalidToken(`Token rejected: ${error instanceof Error ? error.message : String(error)}`);
-      }
+      const payload = await verifiedPayload(token);
+      const expiresAt = z.number().safeParse(payload.exp).data;
 
-      if (typeof payload.exp !== 'number') {
+      if (expiresAt === undefined) {
         throw invalidToken('Token has no `exp` claim.');
       }
 
-      const claimed = payload[emailClaim];
-      const email = typeof claimed === 'string' && claimed ? claimed : undefined;
-      if (!email && (options.requireEmail ?? true)) {
-        throw invalidToken(`Token carries no '${emailClaim}' claim, so there is no identity to map.`);
-      }
-      if (email && (options.requireEmailVerified ?? true) && payload[emailVerifiedClaim] !== true) {
-        throw invalidToken(`Token does not prove '${emailClaim}' with '${emailVerifiedClaim}: true'.`);
-      }
+      const { email, emailVerified } = emailOf(payload, rules);
+      const sub = nonEmpty.safeParse(payload.sub).data;
 
-      const sub = payload.sub;
-      if (typeof sub !== 'string' || !sub) {
+      if (sub === undefined) {
         throw invalidToken('Token has no `sub` claim, so there is no stable subject to bind to.');
       }
 
-      const domain = typeof payload.hd === 'string' ? payload.hd : undefined;
-      if (options.allowedDomain && domain?.toLowerCase() !== options.allowedDomain.toLowerCase()) {
-        throw invalidToken(`Token is for ${domain ?? 'an unknown domain'}, not ${options.allowedDomain}.`);
-      }
+      const domain = domainOf(payload, options.allowedDomain);
 
       return {
         token,
-        clientId:
-          typeof payload.client_id === 'string'
-            ? payload.client_id
-            : typeof payload.azp === 'string'
-              ? payload.azp
-              : sub,
-        scopes: scopesOf(payload.scope),
-        expiresAt: payload.exp,
+        clientId: text.safeParse(payload.client_id).data ?? text.safeParse(payload.azp).data ?? sub,
+        scopes: scopesSchema.safeParse(payload.scope).data ?? [],
+        expiresAt,
         resource: options.resource,
         // The whole payload rides along so policy can match on IdP group claims
         // without this file having to know which claim an IdP puts them in.
-        extra: {
-          issuer: options.issuer,
-          sub,
-          email,
-          emailVerified:
-            email !== undefined &&
-            (options.requireEmailVerified === false || payload[emailVerifiedClaim] === true),
-          domain,
-          claims: payload,
-        },
+        extra: { issuer: options.issuer, sub, email, emailVerified, domain, claims: payload },
       };
     },
 
     identityOf: identityFromAuth,
   };
 }
+
+/** The token verifier a resource server uses, and how it maps a verified token to an identity. */
+export type ResolvedVerifier = {
+  tokenVerifier: OAuthTokenVerifier;
+  mapIdentity: (auth: AuthInfo) => Identity;
+};
 
 /**
  * The verifier a resource server ends up with, however it was configured.
@@ -150,61 +194,70 @@ export function verifierFor(options: {
   verifier?: Partial<VerifierOptions>;
   tokenVerifier?: OAuthTokenVerifier;
   identityFromAuth?: (auth: AuthInfo) => Identity;
-}): { tokenVerifier: OAuthTokenVerifier; mapIdentity: (auth: AuthInfo) => Identity } {
-  if (options.tokenVerifier && options.verifier) {
+}): ResolvedVerifier {
+  if (options.tokenVerifier !== undefined && options.verifier !== undefined) {
     throw new Error('Pass either `tokenVerifier` or built-in `verifier` options, not both.');
   }
-  if (options.tokenVerifier) {
+
+  if (options.tokenVerifier !== undefined) {
     return {
       tokenVerifier: options.tokenVerifier,
       mapIdentity: options.identityFromAuth ?? identityFromAuth,
     };
   }
-  // The SDK types `jwks_uri` loosely, so narrow it rather than trust it.
-  const published =
-    typeof options.oauthMetadata.jwks_uri === 'string' ? options.oauthMetadata.jwks_uri : undefined;
+
+  const builtIn = builtInVerifier(options);
+
+  return { tokenVerifier: builtIn, mapIdentity: options.identityFromAuth ?? builtIn.identityOf };
+}
+
+function builtInVerifier(options: {
+  oauthMetadata: OAuthMetadata;
+  resourceServerUrl: URL;
+  verifier?: Partial<VerifierOptions>;
+}) {
+  // The SDK types `jwks_uri` loosely, so parse it rather than trust it.
+  const published = text.safeParse(options.oauthMetadata.jwks_uri).data;
   const jwksUri = options.verifier?.jwksUri ?? published;
-  if (!jwksUri) {
+
+  if (jwksUri === undefined || jwksUri === '') {
     throw new Error(
       'No JWKS to verify tokens against. Set `verifier.jwksUri`, use a custom ' +
         '`tokenVerifier`, or use `discoverOAuth(issuer)`, whose metadata carries `jwks_uri`.',
     );
   }
-  const builtIn = jwksVerifier({
+
+  return jwksVerifier({
     ...options.verifier,
     jwksUri,
     issuer: options.verifier?.issuer ?? options.oauthMetadata.issuer,
     resource: options.verifier?.resource ?? options.resourceServerUrl,
   });
-  return { tokenVerifier: builtIn, mapIdentity: options.identityFromAuth ?? builtIn.identityOf };
 }
+
+const subjectSchema = z.object({ issuer: nonEmpty, sub: nonEmpty });
 
 /** Default identity mapper for custom verifiers using `AuthInfo.extra`. */
 export function identityFromAuth(auth: AuthInfo): Identity {
-  const { issuer, sub, email, emailVerified, domain, claims } = auth.extra ?? {};
-  if (typeof issuer !== 'string' || !issuer || typeof sub !== 'string' || !sub) {
+  const extra = auth.extra ?? {};
+  const subject = subjectSchema.safeParse(extra);
+
+  if (!subject.success) {
     throw invalidToken('Verified token carried no issuer or subject.');
   }
-  if (email !== undefined && (typeof email !== 'string' || !email)) {
+
+  const email = nonEmpty.optional().safeParse(extra.email);
+
+  if (!email.success) {
     throw invalidToken('Verified token carried an invalid email.');
   }
+
   return {
-    issuer,
-    sub,
-    email: typeof email === 'string' ? email : undefined,
-    emailVerified: emailVerified === true,
-    domain: typeof domain === 'string' ? domain : undefined,
-    claims: isRecord(claims) ? claims : {},
+    issuer: subject.data.issuer,
+    sub: subject.data.sub,
+    email: email.data,
+    emailVerified: extra.emailVerified === true,
+    domain: text.safeParse(extra.domain).data,
+    claims: VERIFIED_CLAIMS.parse(extra.claims),
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** OAuth scope is a space-delimited string; some servers send an array anyway. */
-function scopesOf(scope: unknown): string[] {
-  if (Array.isArray(scope)) return scope.filter((s): s is string => typeof s === 'string');
-  if (typeof scope === 'string') return scope.split(' ').filter(Boolean);
-  return [];
 }

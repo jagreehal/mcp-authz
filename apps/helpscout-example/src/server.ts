@@ -1,17 +1,20 @@
-import { authz, type AuditEvent } from 'mcp-authz';
+import { authz } from 'mcp-authz';
+import type { AuditEvent } from 'mcp-authz';
 import { z } from 'zod';
-import { docsClient, mailboxClient } from './helpscout';
+import type { HelpScoutClient, Json } from './helpscout';
 import { policy } from './policy';
 
 const { tool, server } = authz(policy);
 
-const json = (value: unknown) => ({
+const json = (value: Json) => ({
   content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }],
 });
+
 const readOnly = { readOnlyHint: true, idempotentHint: true };
 
-type Docs = ReturnType<typeof docsClient>;
-type Mailbox = ReturnType<typeof mailboxClient>;
+type Docs = HelpScoutClient;
+
+type Mailbox = HelpScoutClient;
 
 function docsTools(docs: Docs) {
   return [
@@ -90,7 +93,7 @@ function mailboxTools(mailbox: Mailbox) {
       {
         permission: 'helpscout:read',
         description: 'Look up a customer profile by email address.',
-        inputSchema: z.object({ email: z.string().email() }),
+        inputSchema: z.object({ email: z.email() }),
         annotations: readOnly,
         audit: ({ email }) => `customer:${email}`,
       },
@@ -110,10 +113,12 @@ function mailboxTools(mailbox: Mailbox) {
 }
 
 /** Mailbox tools exist only when their credential does: a tool that cannot work is not listed. */
-export function buildServer(docs: Docs, mailbox?: Mailbox) {
+export function buildServer(docs: Docs, mailbox?: Mailbox): ReturnType<typeof server> {
   return server([...docsTools(docs), ...(mailbox ? mailboxTools(mailbox) : [])], {
     name: 'mcp-authz-helpscout-example',
     version: '0.1.0',
-    onAudit: (event: AuditEvent) => console.log(JSON.stringify(event)),
+    onAudit: (event: AuditEvent) => {
+      process.stdout.write(`${JSON.stringify(event)}\n`);
+    },
   });
 }

@@ -185,7 +185,7 @@ Tags: `compatibility`, `e2e`
   **What the client is told**
 
   ```text
-  Error POSTing to endpoint: {"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version: 2025-11-25. No MCP client currently ships without the initialize handshake, so this refuses every client available today. Set legacy: 'stateless' to serve them.","data":{"supported":["2026-07-28"],"requested":"2025-11-25"}},"id":0}
+  Error POSTing to endpoint: {"error":{"message":"Unsupported protocol version: 2025-11-25. No MCP client currently ships without the initialize handshake, so this refuses every client available today. Set legacy: 'stateless' to serve them.","code":-32022,"data":{"supported":["2026-07-28"],"requested":"2025-11-25"}},"jsonrpc":"2.0","id":0}
   ```
 
 - **Then** it is turned away, because `legacy: 'reject'` is the default
@@ -774,11 +774,11 @@ Tags: `audit`, `openapi`
       "callId": "<call id>",
       "issuer": "https://auth.acme.com",
       "sub": "auth0|alice@acme.com",
-      "email": "alice@acme.com",
       "kind": "operation",
       "name": "createCase",
       "permission": "cases:write",
       "resource": "/cases",
+      "email": "alice@acme.com",
       "decision": "allow",
       "phase": "attempt",
       "at": "<timestamp>"
@@ -788,11 +788,11 @@ Tags: `audit`, `openapi`
       "callId": "<call id>",
       "issuer": "https://auth.acme.com",
       "sub": "auth0|alice@acme.com",
-      "email": "alice@acme.com",
       "kind": "operation",
       "name": "createCase",
       "permission": "cases:write",
       "resource": "/cases",
+      "email": "alice@acme.com",
       "decision": "allow",
       "phase": "success",
       "at": "<timestamp>",
@@ -1282,8 +1282,8 @@ Tags: `proxy`, `streaming`
 
   ```json
   {
-    "jsonrpc": "2.0",
     "id": 1,
+    "jsonrpc": "2.0",
     "error": {
       "code": -32010,
       "message": "Bad Gateway: this catalogue could not be filtered — tools/list carried an unreadable event."
@@ -1359,9 +1359,9 @@ Tags: `operations`, `proxy`
 
   ```json
   {
-    "jsonrpc": "2.0",
     "id": 1,
-    "error": { "code": -32000, "message": "The upstream did not answer within 50ms." }
+    "error": { "message": "The upstream did not answer within 50ms.", "code": -32000 },
+    "jsonrpc": "2.0"
   }
   ```
 
@@ -1389,12 +1389,12 @@ Tags: `audit`, `proxy`
       "callId": "<call id>",
       "issuer": "https://auth.acme.com",
       "sub": "auth0|dana@acme.com",
-      "email": "dana@acme.com",
-      "domain": "acme.com",
       "kind": "tool",
       "name": "get_case",
       "permission": "cases:read",
       "decision": "allow",
+      "email": "dana@acme.com",
+      "domain": "acme.com",
       "phase": "attempt",
       "at": "<timestamp>"
     },
@@ -1403,12 +1403,12 @@ Tags: `audit`, `proxy`
       "callId": "<call id>",
       "issuer": "https://auth.acme.com",
       "sub": "auth0|dana@acme.com",
-      "email": "dana@acme.com",
-      "domain": "acme.com",
       "kind": "tool",
       "name": "get_case",
       "permission": "cases:read",
       "decision": "allow",
+      "email": "dana@acme.com",
+      "domain": "acme.com",
       "phase": "success",
       "at": "<timestamp>",
       "durationMs": "<ms>"
@@ -1418,13 +1418,13 @@ Tags: `audit`, `proxy`
       "callId": "<call id>",
       "issuer": "https://auth.acme.com",
       "sub": "auth0|dana@acme.com",
-      "email": "dana@acme.com",
-      "domain": "acme.com",
       "kind": "resource",
       "name": "case",
       "permission": "cases:read",
-      "resource": "cases://case/C1",
       "decision": "allow",
+      "email": "dana@acme.com",
+      "domain": "acme.com",
+      "resource": "cases://case/C1",
       "phase": "attempt",
       "at": "<timestamp>"
     },
@@ -1433,13 +1433,13 @@ Tags: `audit`, `proxy`
       "callId": "<call id>",
       "issuer": "https://auth.acme.com",
       "sub": "auth0|dana@acme.com",
-      "email": "dana@acme.com",
-      "domain": "acme.com",
       "kind": "resource",
       "name": "case",
       "permission": "cases:read",
-      "resource": "cases://case/C1",
       "decision": "allow",
+      "email": "dana@acme.com",
+      "domain": "acme.com",
+      "resource": "cases://case/C1",
       "phase": "success",
       "at": "<timestamp>",
       "durationMs": "<ms>"

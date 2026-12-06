@@ -1,4 +1,6 @@
-import { createServer, type Server } from 'node:http';
+import { createServer } from 'node:http';
+import { inspect } from 'node:util';
+import type { Server } from 'node:http';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 
 export type ListenMcpOptions = {
@@ -24,12 +26,17 @@ export async function listenMcp(
   }
 
   const nodeHandler = toNodeHandler({ fetch });
+
   const server = createServer((request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
     Promise.resolve(nodeHandler(request, response)).catch((error: unknown) => {
-      console.error(`[${name}]`, error);
-      if (!response.headersSent) response.writeHead(500);
+      process.stderr.write(`[${name}] ${inspect(error)}\n`);
+
+      if (!response.headersSent) {
+        response.writeHead(500);
+      }
+
       response.end('Internal Server Error');
     });
   });
@@ -42,18 +49,28 @@ export async function listenMcp(
     });
   });
 
-  console.log(`${name} on :${port}`);
+  process.stdout.write(`${name} on :${port}\n`);
+
   for (const [key, value] of Object.entries(info)) {
-    if (value) console.log(`  ${key.padEnd(10)} ${value}`);
+    if (value !== undefined && value !== '') {
+      process.stdout.write(`  ${key.padEnd(10)} ${value}\n`);
+    }
   }
 
   let stopping = false;
+
   function shutdown(signal: NodeJS.Signals): void {
-    if (stopping) return;
+    if (stopping) {
+      return;
+    }
+
     stopping = true;
-    console.error(`[${name}] ${signal}; draining connections`);
+    process.stderr.write(`[${name}] ${signal}; draining connections\n`);
     server.close((error) => {
-      if (error) console.error(`[${name}] shutdown failed`, error);
+      if (error) {
+        process.stderr.write(`[${name}] shutdown failed ${inspect(error)}\n`);
+      }
+
       process.exitCode = error ? 1 : 0;
     });
     setTimeout(() => server.closeAllConnections(), 10_000).unref();

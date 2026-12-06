@@ -7,7 +7,11 @@ import { buildServer } from './server';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name];
-  if (!value) throw new Error(`${name} is required.`);
+
+  if (value === undefined || value === '') {
+    throw new Error(`${name} is required.`);
+  }
+
   return value;
 }
 
@@ -17,9 +21,11 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
  * constant-time compare, and the identity it yields is the one the policy
  * names. Help Scout credentials never leave this process.
  */
-export function mcpFromEnv(env: NodeJS.ProcessEnv = process.env) {
+export function mcpFromEnv(env: NodeJS.ProcessEnv = process.env): (request: Request) => Promise<Response> {
   const resourceServerUrl = new URL(required(env, 'MCP_PUBLIC_URL'));
   const key = Buffer.from(required(env, 'MCP_BEARER'));
+  const appId = env.HELPSCOUT_APP_ID ?? '';
+  const appSecret = env.HELPSCOUT_APP_SECRET ?? '';
 
   return createMcpFetch({
     resourceServerUrl,
@@ -31,18 +37,20 @@ export function mcpFromEnv(env: NodeJS.ProcessEnv = process.env) {
       response_types_supported: [],
     },
     tokenVerifier: {
-      async verifyAccessToken(token) {
+      verifyAccessToken(token) {
         const presented = Buffer.from(token);
+
         if (presented.length !== key.length || !timingSafeEqual(presented, key)) {
-          throw new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid bearer token');
+          return Promise.reject(new OAuthError(OAuthErrorCode.InvalidToken, 'Invalid bearer token'));
         }
+
         // A static key has no expiry; the SDK insists on one, so give it a rolling hour.
-        return {
+        return Promise.resolve({
           token,
           clientId: 'claude-tag',
           scopes: ['mcp'],
           expiresAt: Math.floor(Date.now() / 1000) + 3600,
-        };
+        });
       },
     },
     identityFromAuth: () => ({
@@ -54,9 +62,7 @@ export function mcpFromEnv(env: NodeJS.ProcessEnv = process.env) {
     policy,
     createServer: buildServer(
       docsClient(required(env, 'HELPSCOUT_DOCS_API_KEY')),
-      env.HELPSCOUT_APP_ID && env.HELPSCOUT_APP_SECRET
-        ? mailboxClient(env.HELPSCOUT_APP_ID, env.HELPSCOUT_APP_SECRET)
-        : undefined,
+      appId !== '' && appSecret !== '' ? mailboxClient(appId, appSecret) : undefined,
     ),
   });
 }

@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { Principal } from './policy';
 
 export type UpstreamConfig<P extends string = string> = {
@@ -18,6 +19,21 @@ export type UpstreamConfig<P extends string = string> = {
   timeoutMs?: number;
 };
 
+const FIXED_BEARER = z.string();
+
+/** Whether the bearer is one key for every call, rather than a function choosing one. */
+function isFixedBearer<P extends string>(bearer: UpstreamConfig<P>['bearer']): bearer is string {
+  return FIXED_BEARER.safeParse(bearer).success;
+}
+
+/** The upstream credential for a call made for `principal`, or for the proxy itself without one. */
+export async function bearerFor<P extends string>(
+  config: UpstreamConfig<P>,
+  principal?: Principal<P>,
+): Promise<string> {
+  return isFixedBearer(config.bearer) ? config.bearer : config.bearer(principal);
+}
+
 /** A signal that aborts `timeoutMs` from now, or `undefined` for no deadline. */
 export function deadlineAfter(timeoutMs: number | undefined): AbortSignal | undefined {
   return timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
@@ -32,6 +48,7 @@ export function upstreamSignal(
   deadline: AbortSignal | undefined,
 ): AbortSignal | undefined {
   const signals = [...(caller ? [caller] : []), ...(deadline ? [deadline] : [])];
+
   return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 }
 
@@ -61,39 +78,50 @@ const DROPPED_ON_FORWARD = new Set([
 export async function forwardToUpstream<P extends string>(
   request: Request,
   config: UpstreamConfig<P>,
-  deadline?: AbortSignal,
-  principal?: Principal<P>,
+  { deadline, principal }: { deadline?: AbortSignal; principal?: Principal<P> } = {},
 ): Promise<Response> {
   const fetchFn = config.fetch ?? fetch;
-  const bearer = typeof config.bearer === 'function' ? await config.bearer(principal) : config.bearer;
+  const bearer = await bearerFor(config, principal);
   const target = new URL(config.url);
 
   const dropped = new Set(DROPPED_ON_FORWARD);
+
   // RFC 9110 §7.6.1: `Connection` names further fields that belong to this hop
   // only. They are named at run time, so a fixed list cannot know them, and
   // forwarding one sends the previous hop's private state to the next.
   for (const named of request.headers.get('connection')?.split(',') ?? []) {
     const field = named.trim().toLowerCase();
-    if (field) dropped.add(field);
+
+    if (field) {
+      dropped.add(field);
+    }
   }
 
   const headers = new Headers();
+
   for (const [name, value] of request.headers) {
-    if (!dropped.has(name.toLowerCase())) headers.set(name, value);
+    if (!dropped.has(name.toLowerCase())) {
+      headers.set(name, value);
+    }
   }
+
   headers.set('authorization', `Bearer ${bearer}`);
 
   const signal = upstreamSignal(request.signal, deadline);
-  const upstreamRequest = new Request(target, {
+
+  const init: RequestInit = {
     method: request.method,
     headers,
     body: request.body,
-    ...(signal ? { signal } : {}),
     // Streaming bodies need half-duplex on Node 18+ fetch.
     duplex: 'half',
-  } as RequestInit);
+  };
 
-  return fetchFn(upstreamRequest);
+  if (signal !== undefined) {
+    init.signal = signal;
+  }
+
+  return fetchFn(new Request(target, init));
 }
 
 /**
@@ -108,16 +136,19 @@ export function headersForRewrittenBody(response: Response): Headers {
   const headers = new Headers(response.headers);
   headers.delete('content-length');
   headers.delete('content-encoding');
+
   return headers;
 }
 
 export function isEventStream(response: Response): boolean {
   const type = response.headers.get('content-type') ?? '';
+
   return type.includes('text/event-stream');
 }
 
 export function isJsonResponse(response: Response): boolean {
   const type = response.headers.get('content-type') ?? '';
+
   return type.includes('application/json') || type.includes('+json');
 }
 
@@ -133,19 +164,30 @@ export async function readCappedBody(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
 ): Promise<string | undefined> {
-  if (!body) return '';
+  if (!body) {
+    return '';
+  }
+
   const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
+  const chunks: Array<Uint8Array> = [];
   let total = 0;
+
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+
+      if (done) {
+        break;
+      }
+
       total += value.byteLength;
+
       if (total > maxBytes) {
         void reader.cancel().catch(() => {});
+
         return undefined;
       }
+
       chunks.push(value);
     }
   } finally {
@@ -154,9 +196,11 @@ export async function readCappedBody(
 
   const joined = new Uint8Array(total);
   let at = 0;
+
   for (const chunk of chunks) {
     joined.set(chunk, at);
     at += chunk.byteLength;
   }
+
   return new TextDecoder().decode(joined);
 }

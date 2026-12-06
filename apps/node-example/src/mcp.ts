@@ -5,7 +5,11 @@ import { buildExampleServer } from './server';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name];
-  if (!value) throw new Error(`${name} is required.`);
+
+  if (value === undefined || value === '') {
+    throw new Error(`${name} is required.`);
+  }
+
   return value;
 }
 
@@ -15,14 +19,14 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
  * person may do. A scope gap is a 403 the client can fix by re-authorising; a
  * permission gap is an administrator's job.
  */
-const TOOL_SCOPES: Record<string, string> = {
+const TOOL_SCOPES = {
   whoami: 'mcp',
   get_case: 'mcp',
   update_case: 'write',
-};
+} satisfies Record<string, string>;
 
 /** Build the example deployment from an explicit environment. */
-export function mcpFromEnv(env: NodeJS.ProcessEnv = process.env) {
+export function mcpFromEnv(env: NodeJS.ProcessEnv = process.env): (request: Request) => Promise<Response> {
   const resourceServerUrl = new URL(required(env, 'MCP_PUBLIC_URL'));
   const issuer = required(env, 'OAUTH_ISSUER');
 

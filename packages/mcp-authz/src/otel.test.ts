@@ -1,22 +1,25 @@
-import { trace, type Span } from '@opentelemetry/api';
+import { INVALID_SPAN_CONTEXT, trace } from '@opentelemetry/api';
+import type { Attributes } from '@opentelemetry/api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createIdentifierHasher, createOtelAuditSink, createOtelDecisionSink } from './otel.js';
 import type { AuditEvent } from './tools.js';
 import type { AuthorizationDecisionEvent } from './decision.js';
 
 function mockSpan() {
-  const attributes: Record<string, unknown> = {};
-  const span = {
-    setAttribute(key: string, value: unknown) {
-      attributes[key] = value;
-      return span as Span;
-    },
-    setAttributes(attrs: Record<string, unknown>) {
-      Object.assign(attributes, attrs);
-      return span as Span;
-    },
-    isRecording: () => true,
-  } as unknown as Span;
+  const attributes: Attributes = {};
+  const span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+  vi.spyOn(span, 'isRecording').mockReturnValue(true);
+  vi.spyOn(span, 'setAttribute').mockImplementation((key, value) => {
+    attributes[key] = value;
+
+    return span;
+  });
+  vi.spyOn(span, 'setAttributes').mockImplementation((attrs) => {
+    Object.assign(attributes, attrs);
+
+    return span;
+  });
+
   return { span, attributes };
 }
 
@@ -137,6 +140,7 @@ describe('mcp-authz/otel', () => {
       at: new Date().toISOString(),
       error: 'row for alice@acme.com not found',
     };
+
     const quiet = mockSpan();
     vi.spyOn(trace, 'getActiveSpan').mockReturnValue(quiet.span);
     await createOtelAuditSink()(event);

@@ -1,6 +1,10 @@
 import { fromJsonSchema } from '@modelcontextprotocol/server';
-import { suspicious, type Definition } from './definitions';
+import type { JsonSchemaType } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { suspiciousText } from './definitions';
+import type { Definition, Json } from './definitions';
 import { holdsInexactNumber, parseVerbatim } from './strict-json';
+import type { ParsedJson } from './strict-json';
 
 /**
  * A call and its answer, held to the definition you approved.
@@ -17,6 +21,7 @@ import { holdsInexactNumber, parseVerbatim } from './strict-json';
  */
 
 type Checker = ReturnType<typeof fromJsonSchema>;
+
 const compiled = new WeakMap<object, Checker>();
 
 /**
@@ -26,34 +31,61 @@ const compiled = new WeakMap<object, Checker>();
  * and an exception here would take `wrap` down with the request unanswered.
  * Neither validator fetches a remote `$ref`, which the spec forbids by default.
  */
-function problem(schema: unknown, value: unknown): string | undefined {
-  if (typeof schema !== 'object' || schema === null) return undefined;
+function problem(schema: Json | undefined, value: ParsedJson): string | undefined {
+  if (!isSchema(schema)) {
+    return undefined;
+  }
+
   let result: ReturnType<Checker['~standard']['validate']>;
+
   try {
     let checker = compiled.get(schema);
+
     if (!checker) {
-      checker = fromJsonSchema(schema as never);
+      checker = fromJsonSchema(schema);
       compiled.set(schema, checker);
     }
+
     result = checker['~standard'].validate(value);
   } catch (error) {
     return `the recorded schema could not be checked (${error instanceof Error ? error.message : String(error)})`;
   }
+
   // The SDK's validators answer synchronously; a promise would be a different
   // validator, and an unchecked call is not one to let through.
-  if (result instanceof Promise) return 'the schema could not be checked synchronously';
+  if (result instanceof Promise) {
+    return 'the schema could not be checked synchronously';
+  }
+
   return result.issues?.[0]?.message;
 }
 
+// Only the outer shape: anything else in a schema is the validator's to judge.
+const SCHEMA_OBJECT = z.record(z.string(), z.unknown());
+
+/** Whether a recorded schema is an object, the one shape a validator takes. */
+function isSchema(schema: Json | undefined): schema is JsonSchemaType & Json {
+  return SCHEMA_OBJECT.safeParse(schema).success;
+}
+
 /** Why these arguments fall outside the approved inputSchema, or nothing when they fit. */
-export function checkArguments(tool: string, definition: Definition, args: unknown): string | undefined {
+export function checkArguments(
+  tool: string,
+  definition: Definition,
+  args: ParsedJson | undefined,
+): string | undefined {
   const refuse = (why: string) => `the arguments do not match the inputSchema recorded for '${tool}': ${why}`;
+
   // Checked as JavaScript would round it, run as the server reads it: where the
   // two differ, the number cannot be checked and is not let through. Arguments
   // must come from `parseChecked` for this to see them.
-  if (holdsInexactNumber(args)) return refuse('a number cannot be checked exactly as written');
+  if (holdsInexactNumber(args)) {
+    return refuse('a number cannot be checked exactly as written');
+  }
+
   const found = problem(definition.inputSchema, args ?? {});
-  return found && refuse(found);
+
+  return found === undefined ? undefined : refuse(found);
 }
 
 /**
@@ -66,27 +98,27 @@ export function checkArguments(tool: string, definition: Definition, args: unkno
  */
 export type Screened =
   | { verdict: 'pass' }
-  | { verdict: 'withhold'; result: Record<string, unknown>; warning: string }
-  | { verdict: 'notice'; notice: { type: 'text'; text: string }; warning: string };
+  | { verdict: 'withhold'; result: WithheldResult; warning: string }
+  | { verdict: 'notice'; notice: Notice; warning: string };
+
+type Notice = { type: 'text'; text: string };
+
+/** The answer sent in place of output that was withheld. */
+export type WithheldResult = { content: Array<Notice>; isError: true };
+
+/** A tool's answer as it arrived: only these fields are read before it is screened. */
+export type ToolResult = { content?: ParsedJson; isError?: ParsedJson; structuredContent?: ParsedJson };
 
 /** `result` must come from `parseChecked`, so a number that would check rounded is seen as one. */
-export function screenResult(
-  tool: string,
-  definition: Definition,
-  result: Record<string, unknown>,
-): Screened {
+export function screenResult(tool: string, definition: Definition, result: ToolResult): Screened {
   // An error result describes the failure, not the success the outputSchema
   // describes, so its diagnostics pass through; they are still screened below.
   if (definition.outputSchema !== undefined && result.isError !== true) {
     // The spec has a tool with an outputSchema return structured results that
     // conform to it, so leaving them out is no way around the schema.
-    const found =
-      result.structuredContent === undefined
-        ? 'it declares an outputSchema but returned no structuredContent'
-        : holdsInexactNumber(result.structuredContent)
-          ? 'a number in its structuredContent cannot be checked exactly as written'
-          : problem(definition.outputSchema, result.structuredContent);
-    if (found) {
+    const found = outputProblem(definition.outputSchema, result.structuredContent);
+
+    if (found !== undefined) {
       return {
         verdict: 'withhold',
         result: {
@@ -102,10 +134,15 @@ export function screenResult(
       };
     }
   }
+
   // Every string in the answer, wherever it sits: an embedded resource's text
   // reaches the model as surely as a text block does.
-  const reasons = suspicious(result);
-  if (reasons.length === 0) return { verdict: 'pass' };
+  const reasons = suspiciousText(JSON.stringify(result));
+
+  if (reasons.length === 0) {
+    return { verdict: 'pass' };
+  }
+
   return {
     verdict: 'notice',
     notice: {
@@ -116,12 +153,32 @@ export function screenResult(
   };
 }
 
+/** Why structured output breaks the outputSchema it promised, or nothing when it fits. */
+function outputProblem(schema: Json | undefined, structured: ParsedJson | undefined): string | undefined {
+  if (structured === undefined) {
+    return 'it declares an outputSchema but returned no structuredContent';
+  }
+
+  if (holdsInexactNumber(structured)) {
+    return 'a number in its structuredContent cannot be checked exactly as written';
+  }
+
+  return problem(schema, structured);
+}
+
+// Loose, so every other field passes through as the verbatim parse left it.
+const ANSWER = z.looseObject({ result: z.looseObject({ content: z.unknown() }) });
+const CONTENT = z.array(z.unknown());
+
+export type NoticedAnswer = z.infer<typeof ANSWER>;
+
 /**
  * The JSON-RPC answer in `raw`, with the notice in front of its content. Built
  * on a verbatim parse, so every number in the original keeps its exact text.
  */
-export function withNotice(raw: string, notice: { type: 'text'; text: string }): unknown {
-  const message = parseVerbatim(raw) as { result: { content?: unknown } };
-  const content = Array.isArray(message.result.content) ? message.result.content : [];
+export function withNotice(raw: string, notice: Notice): NoticedAnswer {
+  const message = ANSWER.parse(parseVerbatim(raw));
+  const content = CONTENT.safeParse(message.result.content).data ?? [];
+
   return { ...message, result: { ...message.result, content: [notice, ...content] } };
 }

@@ -1,4 +1,6 @@
-import { definePolicy, type PermissionOf, type PolicySpec } from 'mcp-authz';
+import { definePolicy } from 'mcp-authz';
+import type { PermissionOf, Policy } from 'mcp-authz';
+import { z } from 'zod';
 
 /**
  * Written as a literal so the permission names become a type. `cases:wrtie` in
@@ -20,6 +22,21 @@ const typedPolicy = definePolicy({
   ],
 });
 
+// Only the outline definePolicy needs to type-check. Unknown fields pass
+// through so definePolicy reports them with its own messages.
+const policySpec = z.looseObject({
+  permissions: z.array(z.string()).optional(),
+  roles: z.record(z.string(), z.array(z.string())),
+  rules: z.array(z.looseObject({})),
+});
+
+const typedPermissions = new Set<string>(typedPolicy.permissions);
+
+// Policy is invariant in its permission type, so the parameter names both sides.
+function speaksTypedVocabulary(candidate: Policy | typeof typedPolicy): candidate is typeof typedPolicy {
+  return candidate.permissions.every((permission) => typedPermissions.has(permission));
+}
+
 /**
  * The no-backend path: the whole policy in one environment variable, edited by
  * an administrator without a rebuild.
@@ -28,13 +45,24 @@ const typedPolicy = definePolicy({
  *                "rules":[{"match":{"domain":"acme.com"},"role":"reader"}]}'
  *
  * Same shape validation and the same boot-time reconciliation against the
- * tools. Only the compile-time name check is gone, because there was never a
- * literal for TypeScript to look at — hence the cast, which asserts the
- * deployment uses the same permission vocabulary. Get that wrong and the
- * startup reconciliation says so rather than the first caller.
+ * tools. The compile-time name check becomes a boot-time one, because there
+ * was never a literal for TypeScript to look at: a permission the typed
+ * policy does not name stops the server rather than reaching the first caller.
  */
-export const policy = process.env.MCP_POLICY
-  ? (definePolicy(JSON.parse(process.env.MCP_POLICY) as PolicySpec) as typeof typedPolicy)
-  : typedPolicy;
+function policyFromJson(json: string): typeof typedPolicy {
+  const loaded = definePolicy(policySpec.parse(JSON.parse(json)));
+
+  if (!speaksTypedVocabulary(loaded)) {
+    const unknown = loaded.permissions.filter((permission) => !typedPermissions.has(permission));
+    throw new Error(`MCP_POLICY grants permissions this server does not define: ${unknown.join(', ')}.`);
+  }
+
+  return loaded;
+}
+
+const policyJson = process.env.MCP_POLICY;
+
+export const policy =
+  policyJson === undefined || policyJson === '' ? typedPolicy : policyFromJson(policyJson);
 
 export type Permission = PermissionOf<typeof policy>;

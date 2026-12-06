@@ -1,4 +1,5 @@
-import { definePolicy, type PermissionOf } from 'mcp-authz';
+import { definePolicy } from 'mcp-authz';
+import type { PermissionOf } from 'mcp-authz';
 
 /**
  * One caller: the org agent. A tool priced `helpscout:write` stays unreachable

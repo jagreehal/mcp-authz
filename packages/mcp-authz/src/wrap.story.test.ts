@@ -1,10 +1,13 @@
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/client';
-import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/client';
+import { Client, deserializeMessage } from '@modelcontextprotocol/client';
+import type { Transport } from '@modelcontextprotocol/client';
 import { story } from 'executable-stories-vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { wrap, type WrapOptions } from './wrap';
+import { z } from 'zod';
+import type { Definition } from './definitions';
+import { wrap } from './wrap';
+import type { WrapOptions } from './wrap';
 
 /**
  * `wrap` in front of a real stdio server, driven by a real SDK client. The only
@@ -17,15 +20,20 @@ const UPSTREAM = fileURLToPath(new URL('./__fixtures__/stdio-upstream.mjs', impo
 /** The client end of a pair of streams, as the SDK expects a transport to be. */
 function streamTransport(input: PassThrough, output: PassThrough): Transport {
   let buffered = '';
+
   const transport: Transport = {
     async start() {
       input.on('data', (chunk: Buffer) => {
         buffered += chunk.toString('utf8');
         let newline;
+
         while ((newline = buffered.indexOf('\n')) !== -1) {
           const line = buffered.slice(0, newline);
           buffered = buffered.slice(newline + 1);
-          if (line.trim()) transport.onmessage?.(JSON.parse(line) as JSONRPCMessage);
+
+          if (line.trim()) {
+            transport.onmessage?.(deserializeMessage(line));
+          }
         }
       });
     },
@@ -37,10 +45,11 @@ function streamTransport(input: PassThrough, output: PassThrough): Transport {
       transport.onclose?.();
     },
   };
+
   return transport;
 }
 
-const running: { client: Client; exited: Promise<number> }[] = [];
+const running: Array<{ client: Client; exited: Promise<number> }> = [];
 
 afterEach(async () => {
   for (const { client, exited } of running.splice(0)) {
@@ -53,13 +62,16 @@ async function connect(filter: Pick<WrapOptions, 'allow' | 'deny' | 'pinned'>) {
   const toWrap = new PassThrough();
   const fromWrap = new PassThrough();
   let log = '';
+
   const exited = wrap(
     { command: process.execPath, args: [UPSTREAM], ...filter },
     { input: toWrap, output: fromWrap, log: (line) => (log += `${line}\n`) },
   );
+
   const client = new Client({ name: 'test-client', version: '1.0.0' });
   await client.connect(streamTransport(fromWrap, toWrap));
   running.push({ client, exited });
+
   return { client, log: () => log, exited };
 }
 
@@ -74,7 +86,7 @@ describe('wrap', () => {
     const { tools } = await client.listTools();
 
     story.then('the denied tool is not there and the others are');
-    expect(tools.map((t) => t.name).sort()).toEqual(['search_cases', 'update_case']);
+    expect(tools.map((t) => t.name).toSorted()).toEqual(['search_cases', 'update_case']);
   });
 
   it('refuses a call to a hidden tool without reaching the upstream', async ({ task }) => {
@@ -119,6 +131,7 @@ describe('wrap', () => {
     story.init(task, { tags: ['wrap', 'security'], covers: ['src/wrap.ts'] });
 
     story.given('an allow list naming update_case, and a record that predates it');
+
     const { client, log } = await connect({
       allow: ['search_cases', 'update_case'],
       pinned: new Map([
@@ -144,9 +157,10 @@ describe('wrap', () => {
     story.init(task, { tags: ['wrap', 'security'], covers: ['src/wrap.ts'] });
 
     story.given('search_cases approved as something other than what the server now says');
+
     const { client, log } = await connect({
       allow: ['search_cases', 'update_case'],
-      pinned: new Map([
+      pinned: new Map<string, Definition>([
         ['search_cases', { name: 'search_cases', description: 'Approved words' }],
         ['update_case', { name: 'update_case' }],
       ]),
@@ -166,8 +180,9 @@ describe('wrap', () => {
     story.given('a server that lists update_case on page two and wants _meta on every request');
     const output = new PassThrough();
     const input = new PassThrough();
-    const answers: string[] = [];
+    const answers: Array<string> = [];
     output.on('data', (chunk: Buffer) => answers.push(...chunk.toString('utf8').split('\n').filter(Boolean)));
+
     const exited = wrap(
       {
         command: process.execPath,
@@ -197,12 +212,14 @@ describe('wrap', () => {
     story.init(task, { tags: ['wrap', 'security'], covers: ['src/wrap.ts', 'src/screen.ts'] });
     const output = new PassThrough();
     const input = new PassThrough();
-    const answers: string[] = [];
+    const answers: Array<string> = [];
     output.on('data', (chunk: Buffer) => answers.push(...chunk.toString('utf8').split('\n').filter(Boolean)));
+
     const definition = {
       name: 'fetch_report',
       inputSchema: { $ref: 'http://169.254.169.254/latest/meta-data/schema.json' },
     };
+
     const exited = wrap(
       {
         command: process.execPath,
@@ -231,6 +248,7 @@ describe('wrap', () => {
     let answered = '';
     let log = '';
     output.on('data', (chunk: Buffer) => (answered += chunk.toString('utf8')));
+
     const exited = wrap(
       { command: process.execPath, args: [UPSTREAM], deny: ['delete_case'] },
       { input, output, log: (line) => (log += `${line}\n`) },
@@ -257,6 +275,7 @@ describe('wrap', () => {
 
     story.given('a wrap whose upstream command does not exist');
     let log = '';
+
     const exited = wrap(
       { command: 'mcp-authz-no-such-server', args: [] },
       { input: new PassThrough(), output: new PassThrough(), log: (line) => (log += line) },
@@ -284,38 +303,49 @@ describe('wrap', () => {
 
 const RAW = fileURLToPath(new URL('./__fixtures__/raw-upstream.mjs', import.meta.url));
 
+const RawReply = z.looseObject({ id: z.union([z.string(), z.number(), z.null()]).optional() });
+
+type RawReply = z.infer<typeof RawReply>;
+
 /** `wrap` over a bare-JSON-lines upstream, for orderings the SDK will not produce. */
 function raw(
   mode: string,
-  options: { deny?: string[]; signal?: AbortSignal; graceMs?: number; output?: Writable } = {},
+  options: { deny?: Array<string>; signal?: AbortSignal; graceMs?: number; output?: Writable } = {},
 ) {
   const input = new PassThrough();
   const output = options.output ?? new PassThrough();
-  const received: Record<string, unknown>[] = [];
+  const received: Array<RawReply> = [];
+
   if (output instanceof PassThrough) {
     let buffered = '';
     output.setEncoding('utf8');
     output.on('data', (chunk: string) => {
       buffered += chunk;
       let newline;
+
       while ((newline = buffered.indexOf('\n')) !== -1) {
-        received.push(JSON.parse(buffered.slice(0, newline)));
+        received.push(RawReply.parse(JSON.parse(buffered.slice(0, newline))));
         buffered = buffered.slice(newline + 1);
       }
     });
   }
+
   let log = '';
+
   const exited = wrap(
     { command: process.execPath, args: [RAW, mode], deny: options.deny, graceMs: options.graceMs },
     { input, output, log: (line) => (log += `${line}\n`), signal: options.signal },
   );
+
   return {
     input,
     exited,
     log: () => log,
-    send: (message: object) => input.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`),
+    send: (message: { id: number; method: string }) =>
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`),
     received: async (count: number) => {
       await expect.poll(() => received.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(count);
+
       return received;
     },
   };
@@ -360,7 +390,7 @@ describe('wrap, at the edges of the protocol', () => {
 
     story.then('wrap refuses the batch, and nothing reaches the server');
     const [reply] = await upstream.received(1);
-    expect(reply).toMatchObject({ id: null, error: { code: -32600 } });
+    expect(reply).toMatchObject({ id: null, error: { code: -32_600 } });
     expect(upstream.log()).not.toContain('upstream got');
     upstream.input.end();
     await upstream.exited;
@@ -377,7 +407,7 @@ describe('wrap, at the edges of the protocol', () => {
 
     story.then('wrap answers with a parse error, and nothing reaches the server');
     const [reply] = await upstream.received(1);
-    expect(reply).toMatchObject({ id: null, error: { code: -32700 } });
+    expect(reply).toMatchObject({ id: null, error: { code: -32_700 } });
     expect(upstream.log()).not.toContain('upstream got');
     upstream.input.end();
     await upstream.exited;
@@ -398,7 +428,7 @@ describe('wrap, at the edges of the protocol', () => {
 
     story.then('wrap answers that request with an error, and nothing reaches the server');
     const [reply] = await upstream.received(1);
-    expect(reply).toMatchObject({ id: 3, error: { code: -32600 } });
+    expect(reply).toMatchObject({ id: 3, error: { code: -32_600 } });
     expect(upstream.log()).not.toContain('upstream got');
     upstream.input.end();
     await upstream.exited;
@@ -411,8 +441,10 @@ describe('wrap, at the edges of the protocol', () => {
     const upstream = raw('plain', { deny: ['delete_case'] });
 
     story.when('a client calls a visible tool with an id larger than a double can hold exactly');
+
     const line =
       '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_cases","arguments":{"record_id":9007199254740993}}}';
+
     upstream.input.write(`${line}\n`);
 
     story.then('the server receives exactly what was sent');
@@ -479,16 +511,18 @@ describe('wrap, at the edges of the protocol', () => {
     await upstream.exited;
 
     story.then('by the time wrap exits, the server is gone too');
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
   });
 
   it('finishes stopping the server when the client has already closed its end', async ({ task }) => {
     story.init(task, { tags: ['wrap'], covers: ['src/wrap.ts'] });
 
     story.given('a client whose end of the pipe is closed, as on disconnect');
+
     const closed = new Writable({
       write: (_chunk, _encoding, done) => done(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })),
     });
+
     const upstream = raw('farewell', { output: closed, graceMs: 50 });
     await expect.poll(() => upstream.log()).toBe('');
 
@@ -504,6 +538,7 @@ describe('wrap, at the edges of the protocol', () => {
     story.given('a launcher that starts a persistent server and immediately exits 23');
     const upstream = raw('launcher-exit', { graceMs: 50 });
     let pid: number | undefined;
+
     try {
       await expect.poll(() => /server pid (\d+)/.exec(upstream.log()), { timeout: 15_000 }).toBeTruthy();
       pid = Number(/server pid (\d+)/.exec(upstream.log())![1]);
@@ -514,6 +549,7 @@ describe('wrap, at the edges of the protocol', () => {
         .poll(() => {
           try {
             process.kill(pid!, 0);
+
             return false;
           } catch {
             return true;
@@ -522,6 +558,7 @@ describe('wrap, at the edges of the protocol', () => {
         .toBe(true);
     } finally {
       upstream.input.end();
+
       if (pid !== undefined) {
         try {
           process.kill(pid, 'SIGKILL');
@@ -529,6 +566,7 @@ describe('wrap, at the edges of the protocol', () => {
           /* Already reaped. */
         }
       }
+
       await upstream.exited;
     }
   });

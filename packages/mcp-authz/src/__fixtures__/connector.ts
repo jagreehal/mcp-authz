@@ -11,12 +11,14 @@ export default function buildServer(): McpServer {
     { name: 'fixture-connector', version: '1.0.0' },
     { capabilities: { tools: {}, prompts: {} } },
   );
+
   server.registerTool(
     'get_case',
-    { description: 'Read one case', inputSchema: { id: z.string() } },
-    async () => ({ content: [] }),
+    { description: 'Read one case', inputSchema: z.object({ id: z.string() }) },
+    () => ({ content: [] }),
   );
-  server.registerTool('update_case', { description: 'Change one case' }, async () => ({ content: [] }));
+  server.registerTool('update_case', { description: 'Change one case' }, () => ({ content: [] }));
   server.registerPrompt('triage', { description: 'Walk a failure' }, () => ({ messages: [] }));
+
   return server;
 }

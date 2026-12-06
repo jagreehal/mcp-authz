@@ -1,4 +1,6 @@
-import { INSTRUCTIONS } from './definitions';
+import { hintOf, INSTRUCTIONS } from './definitions';
+import type { Definition } from './definitions';
+import { z } from 'zod';
 
 /**
  * Rendering a permission map as source, shared by everything that records a
@@ -11,9 +13,9 @@ import { INSTRUCTIONS } from './definitions';
 
 export type PermissionMapRecord = {
   /** Every capability, sorted, labelled the way the gate labels it. */
-  names: string[];
+  names: Array<string>;
   /** What each capability says to the model, when the source can record it. */
-  definitions?: Record<string, unknown>;
+  definitions?: Record<string, Definition>;
   /** `resource:` labels to the URI or template each answers on. */
   resourceUris?: Record<string, string>;
 };
@@ -31,7 +33,10 @@ export type PermissionMapRecord = {
 export const UNASSIGNED = 'TODO:unassigned';
 
 export function toPermissionsModule(record: PermissionMapRecord): string {
-  const entries = record.names.map((label) => `  ${quote(label)}: ${literal(UNASSIGNED)},`);
+  const entries = record.names.map(
+    (label) => `  ${quote(label)}: ${literal(UNASSIGNED)},${claim(record, label)}`,
+  );
+
   return [
     '// Generated from a recorded catalogue. Replace every TODO with a real permission.',
     '',
@@ -47,6 +52,21 @@ export function toPermissionsModule(record: PermissionMapRecord): string {
 }
 
 /**
+ * The tool's own claim beside its line, to help whoever prices it. Only a
+ * comment: annotations are hints, and the specification says not to decide
+ * tool use from them.
+ */
+// Only the outer shapes: hintOf reads the two hints and compares them with true.
+const CLAIMS = z.object({ annotations: z.record(z.string(), z.unknown()) });
+
+function claim(record: PermissionMapRecord, label: string): string {
+  const claims = CLAIMS.safeParse(record.definitions?.[label]);
+  const hint = hintOf(claims.data?.annotations);
+
+  return hint === 'unknown' ? '' : ` // the server claims: ${hint}`;
+}
+
+/**
  * Only emitted when the recorder could read definitions. An OpenAPI document is
  * already a file in the repository, diffed on the pull request by whoever
  * changed it, so there is nothing for a second record to catch.
@@ -55,9 +75,13 @@ export function toPermissionsModule(record: PermissionMapRecord): string {
  * the exact words a server changed, and so `createMcpProxy` can compare without
  * hashing on every listing.
  */
-function definitionLines(record: PermissionMapRecord): string[] {
+function definitionLines(record: PermissionMapRecord): Array<string> {
   const definitions = record.definitions ?? {};
-  if (Object.keys(definitions).length === 0) return [];
+
+  if (Object.keys(definitions).length === 0) {
+    return [];
+  }
+
   return [
     '',
     '// What each capability said to the model when this was recorded. createMcpProxy()',
@@ -66,9 +90,13 @@ function definitionLines(record: PermissionMapRecord): string[] {
     'export const DEFINITIONS = {',
     ...record.names.map((label) => `  ${quote(label)}: ${value(definitions[label] ?? {})},`),
     // The server's own instructions, when it gives any: they reach the model too.
-    ...(definitions[INSTRUCTIONS] ? [`  ${quote(INSTRUCTIONS)}: ${value(definitions[INSTRUCTIONS])},`] : []),
+    ...instructionLines(definitions[INSTRUCTIONS]),
     '};',
   ];
+}
+
+function instructionLines(instructions: Definition | undefined): Array<string> {
+  return instructions === undefined ? [] : [`  ${quote(INSTRUCTIONS)}: ${value(instructions)},`];
 }
 
 /**
@@ -76,8 +104,9 @@ function definitionLines(record: PermissionMapRecord): string[] {
  * prototype there, dropping that part of a schema. A definition carrying one is
  * written as a parse of its JSON instead, which keeps it.
  */
-function value(definition: unknown): string {
-  const json = JSON.stringify(definition, null, 2).replace(/\n/g, '\n  ');
+function value(definition: Definition): string {
+  const json = JSON.stringify(definition, null, 2).replaceAll('\n', '\n  ');
+
   return json.includes('"__proto__"') ? `JSON.parse(${literal(JSON.stringify(definition))})` : json;
 }
 
@@ -86,9 +115,13 @@ function value(definition: unknown): string {
  * `createMcpProxy` needs this to price a read, which names a URI and never a
  * label; `gate()` never sees it.
  */
-function resourceUriLines(resourceUris: Record<string, string>): string[] {
-  const labels = Object.keys(resourceUris).sort();
-  if (labels.length === 0) return [];
+function resourceUriLines(resourceUris: Record<string, string>): Array<string> {
+  const labels = Object.keys(resourceUris).toSorted();
+
+  if (labels.length === 0) {
+    return [];
+  }
+
   return [
     '',
     '// Where each resource answers. createMcpProxy() matches a read against these,',
@@ -108,7 +141,10 @@ function resourceUriLines(resourceUris: Record<string, string>): string[] {
  * Only a computed key makes an own property.
  */
 function quote(label: string): string {
-  if (label === '__proto__') return `[${literal(label)}]`;
+  if (label === '__proto__') {
+    return `[${literal(label)}]`;
+  }
+
   return /^[A-Za-z_$][\w$]*$/.test(label) ? label : literal(label);
 }
 

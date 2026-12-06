@@ -19,6 +19,7 @@ export default wrapModule(
   {
     fetch(request: Request, env: Record<string, string | undefined>): Promise<Response> {
       proxy ??= proxyFromEnv(env);
+
       return proxy(request);
     },
   },

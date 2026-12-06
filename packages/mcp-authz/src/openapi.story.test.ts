@@ -1,7 +1,10 @@
 import { story } from 'executable-stories-vitest';
-import { exportJWK, generateKeyPair, SignJWT, type JWK, type KeyObject } from 'jose';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import type { JWK, KeyObject } from 'jose';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createOpenApiFetch, recordOperations, type OpenApiDocument } from './openapi';
+import { z } from 'zod';
+import { createOpenApiFetch, recordOperations } from './openapi';
+import type { OpenApiDocument, OpenApiFetchOptions } from './openapi';
 import { toPermissionsModule } from './permissions-module';
 import { definePolicy } from './policy';
 import type { AuditEvent } from './tools';
@@ -52,6 +55,8 @@ const PERMISSIONS = {
   deleteCase: 'cases:delete',
 } as const;
 
+type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
+
 const policy = definePolicy({
   roles: {
     reader: ['cases:read'],
@@ -69,7 +74,7 @@ let restoreFetch: (() => void) | undefined;
 
 beforeAll(async () => {
   const pair = await generateKeyPair('RS256', { extractable: true });
-  privateKey = pair.privateKey as KeyObject;
+  privateKey = pair.privateKey;
   publicJwk = await exportJWK(pair.publicKey);
   publicJwk.kid = 'openapi-key';
   publicJwk.alg = 'RS256';
@@ -82,15 +87,17 @@ afterEach(() => {
 
 function stubJwks() {
   const real = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    if (String(input).includes('/jwks')) {
+  globalThis.fetch = async (input: string | URL | Request) => {
+    if ((input instanceof Request ? input.url : input.toString()).includes('/jwks')) {
       return new Response(JSON.stringify({ keys: [publicJwk] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
+
     return new Response('unexpected', { status: 502 });
-  }) as typeof fetch;
+  };
+
   restoreFetch = () => {
     globalThis.fetch = real;
   };
@@ -111,34 +118,47 @@ const upstream = (request: Request) =>
   Response.json({ served: `${request.method} ${new URL(request.url).pathname}` });
 
 function gatedApi(onAudit?: (event: AuditEvent) => void) {
-  return createOpenApiFetch({
+  const options: OpenApiFetchOptions<Permission> = {
     spec: SPEC,
     permissions: PERMISSIONS,
     resourceServerUrl: RESOURCE,
     oauthMetadata: AS_METADATA,
     policy,
     upstream,
-    ...(onAudit ? { onAudit } : {}),
-  });
+  };
+
+  if (onAudit) {
+    options.onAudit = onAudit;
+  }
+
+  return createOpenApiFetch(options);
 }
 
 async function call(
   fetchApi: (request: Request) => Promise<Response>,
-  method: string,
-  path: string,
-  bearer: string,
+  request: { method: string; path: string; bearer: string },
 ) {
   return fetchApi(
-    new Request(new URL(path, RESOURCE), { method, headers: { Authorization: `Bearer ${bearer}` } }),
+    new Request(new URL(request.path, RESOURCE), {
+      method: request.method,
+      headers: { Authorization: `Bearer ${request.bearer}` },
+    }),
   );
 }
 
+const PublishedDocument = z.object({
+  paths: z.record(z.string(), z.record(z.string(), z.unknown())).default({}),
+});
+
+const Operation = z.object({ operationId: z.string().min(1) });
+
 async function documentFor(fetchApi: (request: Request) => Promise<Response>, bearer: string) {
-  const response = await call(fetchApi, 'GET', '/openapi.json', bearer);
-  const document = (await response.json()) as OpenApiDocument;
-  return Object.entries(document.paths ?? {}).flatMap(([path, item]) =>
-    Object.entries(item ?? {})
-      .filter(([, value]) => (value as { operationId?: string })?.operationId)
+  const response = await call(fetchApi, { method: 'GET', path: '/openapi.json', bearer });
+  const document = PublishedDocument.parse(await response.json());
+
+  return Object.entries(document.paths).flatMap(([path, item]) =>
+    Object.entries(item)
+      .filter(([, value]) => Operation.safeParse(value).success)
       .map(([method]) => `${method.toUpperCase()} ${path}`),
   );
 }
@@ -181,7 +201,13 @@ describe('An API you already have, gated per person', () => {
     expect(alice).toContain('DELETE /cases/{id}');
 
     story.and('what the document offers, the API actually serves');
-    const read = await call(api, 'GET', '/cases/C1234', await token('dana@acme.com'));
+
+    const read = await call(api, {
+      method: 'GET',
+      path: '/cases/C1234',
+      bearer: await token('dana@acme.com'),
+    });
+
     story.state({ label: 'GET /cases/C1234', value: await read.json() });
     expect(read.status).toBe(200);
   });
@@ -198,7 +224,13 @@ describe('An API you already have, gated per person', () => {
     const api = gatedApi();
 
     story.when('she deletes a case anyway');
-    const response = await call(api, 'DELETE', '/cases/C1234', await token('dana@acme.com'));
+
+    const response = await call(api, {
+      method: 'DELETE',
+      path: '/cases/C1234',
+      bearer: await token('dana@acme.com'),
+    });
+
     story.state({ label: 'What she got back', value: await response.clone().json() });
 
     story.then('the request is refused, naming the permission she lacks');
@@ -218,7 +250,13 @@ describe('An API you already have, gated per person', () => {
     const api = gatedApi();
 
     story.when('the lead, who may do everything, calls it');
-    const response = await call(api, 'POST', '/cases/C1234/export', await token('alice@acme.com'));
+
+    const response = await call(api, {
+      method: 'POST',
+      path: '/cases/C1234/export',
+      bearer: await token('alice@acme.com'),
+    });
+
     story.state({ label: 'What she got back', value: await response.clone().json() });
 
     story.then('it is refused even for her, and the refusal says what to do about it');
@@ -232,12 +270,14 @@ describe('An API you already have, gated per person', () => {
     story.given('a document that grew an operation, and a map that did not', {
       note: 'The everyday drift: somebody adds a route, and the map that prices it is a separate file.',
     });
+
     const grown: OpenApiDocument = {
       ...SPEC,
       paths: { ...SPEC.paths, '/cases/{id}/close': { post: { operationId: 'closeCase' } } },
     };
 
     story.when('the server is built');
+
     const boot = () =>
       createOpenApiFetch({
         spec: grown,
@@ -266,11 +306,17 @@ describe('An API you already have, gated per person', () => {
         'gateway, with the gateway`s credential.',
     });
     stubJwks();
-    const events: AuditEvent[] = [];
+    const events: Array<AuditEvent> = [];
     const api = gatedApi((event) => events.push(event));
 
     story.when('Alice opens a case');
-    const response = await call(api, 'POST', '/cases', await token('alice@acme.com'));
+
+    const response = await call(api, {
+      method: 'POST',
+      path: '/cases',
+      bearer: await token('alice@acme.com'),
+    });
+
     expect(response.status).toBe(200);
     // callId, at and durationMs differ on every run; fixed values keep docs/stories.md stable.
     story.state({

@@ -8,21 +8,23 @@ import { expect, it } from 'vitest';
 import { wrap } from './wrap';
 import { quoteWindowsArgument, windowsJobCommand } from './windows-job';
 
+function lineFor(args: Array<string>) {
+  const job = windowsJobCommand(process.execPath, args);
+
+  try {
+    return {
+      length: [job.command, ...job.args].map((arg) => quoteWindowsArgument(arg)).join(' ').length,
+      spec: JSON.parse(readFileSync(job.specPath, 'utf8')),
+    };
+  } finally {
+    job.cleanup();
+    expect(existsSync(job.specPath)).toBe(false);
+  }
+}
+
 // Runs everywhere: it measures the command line, it does not start one.
 it("keeps a server's long arguments off the supervisor's command line", () => {
   const long = 'x'.repeat(30_000);
-  const lineFor = (args: string[]) => {
-    const job = windowsJobCommand(process.execPath, args);
-    try {
-      return {
-        length: [job.command, ...job.args].map(quoteWindowsArgument).join(' ').length,
-        spec: JSON.parse(readFileSync(job.specPath, 'utf8')),
-      };
-    } finally {
-      job.cleanup();
-      expect(existsSync(job.specPath)).toBe(false);
-    }
-  };
 
   const short = lineFor([]);
   const withLong = lineFor(['--config', long]);
@@ -42,19 +44,23 @@ it.skipIf(process.platform !== 'win32')(
     const output = new PassThrough();
     let received = '';
     let log = '';
-    output.on('data', (chunk) => (received += chunk.toString()));
+    output.on('data', (chunk: Buffer) => (received += chunk.toString()));
     const args = ['space value', 'a"b', 'C:\\path\\', '$env:USERPROFILE', '$(Get-Process)', ''];
+
     const source = `process.stdin.once('data', data => {
     console.log(JSON.stringify({ args: process.argv.slice(1), input: data.toString(), env: process.env.SystemRoot }));
     process.exit(7);
   });`;
+
     const exited = wrap(
       { command: process.execPath, args: ['-e', source, ...args] },
       { input, output, log: (line) => (log += line) },
     );
+
     // wrap forwards JSON-RPC only, and forwards it byte for byte.
     const message = '{"jsonrpc":"2.0","method":"notifications/initialized"}';
     input.write(`${message}\n`);
+
     try {
       await expect(exited).resolves.toBe(7);
       await expect.poll(() => received.trim()).not.toBe('');
@@ -79,7 +85,8 @@ it.skipIf(process.platform !== 'win32')(
     const input = new PassThrough();
     const output = new PassThrough();
     let received = '';
-    output.on('data', (chunk) => (received += chunk.toString()));
+    output.on('data', (chunk: Buffer) => (received += chunk.toString()));
+
     try {
       const exited = wrap({ command, args: [] }, { input, output, log: () => {} });
       await expect(exited).resolves.toBe(9);
@@ -97,18 +104,22 @@ it.skipIf(process.platform !== 'win32')(
   async () => {
     const fixture = fileURLToPath(new URL('./__fixtures__/raw-upstream.mjs', import.meta.url));
     const command = windowsJobCommand(process.execPath, [fixture, 'launcher']);
+
     const supervisor = spawn(command.command, command.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+
     let log = '';
     let pid: number | undefined;
     supervisor.stdout.resume();
-    supervisor.stderr.on('data', (chunk) => (log += chunk.toString()));
+    supervisor.stderr.on('data', (chunk: Buffer) => (log += chunk.toString()));
+
     const exited = new Promise((resolve, reject) => {
       supervisor.once('exit', resolve);
       supervisor.once('error', reject);
     });
+
     try {
       await expect.poll(() => /server pid (\d+)/.exec(log), { timeout: 15_000 }).toBeTruthy();
       pid = Number(/server pid (\d+)/.exec(log)![1]);
@@ -118,6 +129,7 @@ it.skipIf(process.platform !== 'win32')(
         .poll(() => {
           try {
             process.kill(pid!, 0);
+
             return false;
           } catch {
             return true;
@@ -127,6 +139,7 @@ it.skipIf(process.platform !== 'win32')(
     } finally {
       supervisor.kill('SIGKILL');
       supervisor.stdin.end();
+
       if (pid !== undefined) {
         try {
           process.kill(pid, 'SIGKILL');
@@ -134,6 +147,7 @@ it.skipIf(process.platform !== 'win32')(
           /* Already reaped. */
         }
       }
+
       await exited;
     }
   },

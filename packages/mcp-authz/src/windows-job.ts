@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 /** Quote one argument for CreateProcessW's command line (not a shell). */
 export function quoteWindowsArgument(value: string): string {
-  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+  return `"${value.replaceAll(/(\\*)"/g, String.raw`$1$1\"`).replace(/(\\+)$/, '$1$1')}"`;
 }
 
 /**
@@ -15,7 +15,15 @@ export function quoteWindowsArgument(value: string): string {
  * every remaining descendant, even after their immediate parent has exited.
  * Only the supervisor owns the handle, so terminating it also kills the job.
  */
-export function windowsJobCommand(command: string, args: readonly string[]) {
+export type WindowsJobCommand = {
+  specPath: string;
+  /** Remove the spec if the launcher never got to; safe to call twice. */
+  cleanup: () => void;
+  command: string;
+  args: Array<string>;
+};
+
+export function windowsJobCommand(command: string, args: ReadonlyArray<string>): WindowsJobCommand {
   const crossSpawn = createRequire(import.meta.url).resolve('cross-spawn');
   // The server's command and arguments travel in a file, not on a command
   // line: wrapped twice in Base64 they grow about sevenfold, and CreateProcessW
@@ -26,20 +34,24 @@ export function windowsJobCommand(command: string, args: readonly string[]) {
   const specPath = join(directory, 'spec.json');
   writeFileSync(specPath, JSON.stringify({ command, args }), { mode: 0o600 });
   const cleanup = () => rmSync(directory, { recursive: true, force: true });
+
   const launcher = [
     `const fs = require('fs');`,
-    `const spawn = require(${JSON.stringify(crossSpawn)});`,
+    `const { spawn } = require(${JSON.stringify(crossSpawn)});`,
     `const spec = JSON.parse(fs.readFileSync(${JSON.stringify(specPath)}, 'utf8'));`,
     `fs.rmSync(${JSON.stringify(directory)}, { recursive: true, force: true });`,
     `const child = spawn(spec.command, spec.args, { stdio: 'inherit' });`,
     `child.on('error', error => { console.error(error.message); process.exit(1); });`,
     `child.on('exit', code => process.exit(code ?? 1));`,
   ].join('\n');
+
   const commandLine = [process.execPath, '--input-type=commonjs', '-e', launcher]
-    .map(quoteWindowsArgument)
+    .map((argument) => quoteWindowsArgument(argument))
     .join(' ');
+
   // Neither a user command nor an argument becomes PowerShell source.
   const encoded = Buffer.from(commandLine, 'utf8').toString('base64');
+
   const script = [
     '$ErrorActionPreference = "Stop"',
     // Add-Type reports compile progress, and with stderr redirected PowerShell
@@ -52,12 +64,12 @@ export function windowsJobCommand(command: string, args: readonly string[]) {
     'try { exit ([McpAuthzJob]::Run($line)) }',
     'catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }',
   ].join('\n');
+
   return {
     specPath,
-    /** Remove the spec if the launcher never got to; safe to call twice. */
     cleanup,
     command: join(
-      process.env.SystemRoot ?? 'C:\\Windows',
+      process.env.SystemRoot ?? String.raw`C:\Windows`,
       'System32',
       'WindowsPowerShell',
       'v1.0',

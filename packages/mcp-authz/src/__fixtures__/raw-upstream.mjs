@@ -15,7 +15,6 @@
 import process from 'node:process';
 import { setInterval } from 'node:timers';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
 const mode = process.argv[2];
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
@@ -30,63 +29,85 @@ if (mode === 'stubborn' || mode === 'farewell') {
 }
 
 if (mode === 'launcher' || mode === 'launcher-exit') {
-  const server = spawn(process.execPath, [fileURLToPath(import.meta.url), 'stubborn'], { stdio: 'inherit' });
+  const server = spawn(process.execPath, [import.meta.filename, 'stubborn'], { stdio: 'inherit' });
   process.stderr.write(`server pid ${server.pid}\n`, () => {
-    if (mode === 'launcher-exit') process.exit(23);
+    if (mode === 'launcher-exit') {
+      process.exit(23);
+    }
   });
-} else
+} else {
   // Lines end at \n alone, as in the MCP SDKs; U+2028 inside a string stays put.
   onLines(process.stdin, (line) => {
     // Every line that arrives, verbatim, so a test can see what got through.
     process.stderr.write(`upstream got ${line}\n`);
     let message;
+
     try {
       message = JSON.parse(line);
     } catch {
       return;
     }
-    const { id, method } = message;
-    if (mode === 'ref') {
-      // A tool whose schema points at a URL: a validator that followed it would
-      // fetch from the network, and one that cannot must still answer.
-      const tool = {
-        name: 'fetch_report',
-        inputSchema: { $ref: 'http://169.254.169.254/latest/meta-data/schema.json' },
-      };
-      if (method === 'tools/list') send({ id, result: { tools: [tool] } });
-      if (method === 'tools/call') send({ id, result: { content: [{ type: 'text', text: 'ran' }] } });
-      return;
-    }
-    if (mode === 'paged') {
-      // A 2026-07-28 server: every request carries its protocol version, the
-      // second page of a listing as much as the first.
-      if (!message.params?._meta?.['io.modelcontextprotocol/protocolVersion']) {
-        send({ id, error: { code: -32602, message: 'missing protocol _meta' } });
-      } else if (method === 'tools/list') {
-        const tool = message.params.cursor ? 'update_case' : 'search_cases';
-        send({
-          id,
-          result: { tools: [{ name: tool }], ...(message.params.cursor ? {} : { nextCursor: 'two' }) },
-        });
-      } else if (method === 'tools/call') {
-        send({ id, result: { content: [{ type: 'text', text: `${message.params.name} done` }] } });
-      }
-      return;
-    }
-    if (method === 'tools/list') {
-      if (mode === 'collide') send({ id, method: 'roots/list' });
-      // A description may carry U+2028, which JSON.stringify leaves unescaped.
-      send({
-        id,
-        result: {
-          tools: [
-            { name: 'search_cases', description: 'Find cases\u2028by text' },
-            { name: 'delete_case', description: 'Remove a case\u2028for good' },
-          ],
-        },
-      });
-    }
+
+    const answer = { ref: answerRef, paged: answerPaged }[mode] ?? answerPlain;
+    answer(message);
   });
+}
+
+function answerRef({ id, method }) {
+  // A tool whose schema points at a URL: a validator that followed it would
+  // fetch from the network, and one that cannot must still answer.
+  const tool = {
+    name: 'fetch_report',
+    inputSchema: { $ref: 'http://169.254.169.254/latest/meta-data/schema.json' },
+  };
+
+  if (method === 'tools/list') {
+    send({ id, result: { tools: [tool] } });
+  }
+
+  if (method === 'tools/call') {
+    send({ id, result: { content: [{ type: 'text', text: 'ran' }] } });
+  }
+}
+
+// A 2026-07-28 server: every request carries its protocol version, the second
+// page of a listing as much as the first.
+function answerPaged({ id, method, params }) {
+  if (!params?._meta?.['io.modelcontextprotocol/protocolVersion']) {
+    send({ id, error: { code: -32_602, message: 'missing protocol _meta' } });
+  } else if (method === 'tools/list') {
+    const result = { tools: [{ name: params.cursor ? 'update_case' : 'search_cases' }] };
+
+    if (!params.cursor) {
+      result.nextCursor = 'two';
+    }
+
+    send({ id, result });
+  } else if (method === 'tools/call') {
+    send({ id, result: { content: [{ type: 'text', text: `${params.name} done` }] } });
+  }
+}
+
+function answerPlain({ id, method }) {
+  if (method !== 'tools/list') {
+    return;
+  }
+
+  if (mode === 'collide') {
+    send({ id, method: 'roots/list' });
+  }
+
+  // A description may carry U+2028, which JSON.stringify leaves unescaped.
+  send({
+    id,
+    result: {
+      tools: [
+        { name: 'search_cases', description: 'Find cases\u2028by text' },
+        { name: 'delete_case', description: 'Remove a case\u2028for good' },
+      ],
+    },
+  });
+}
 
 function onLines(stream, onLine) {
   let buffered = '';
@@ -94,6 +115,7 @@ function onLines(stream, onLine) {
   stream.on('data', (chunk) => {
     buffered += chunk;
     let newline;
+
     while ((newline = buffered.indexOf('\n')) !== -1) {
       onLine(buffered.slice(0, newline));
       buffered = buffered.slice(newline + 1);

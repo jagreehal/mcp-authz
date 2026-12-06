@@ -15,22 +15,27 @@ const RESOURCE = new URL('https://mcp.acme.com/mcp');
 const ISSUER = 'https://auth.acme.com';
 
 const ORDERS = ['broad first', 'exact first'] as const;
+
 type Order = (typeof ORDERS)[number];
 
-function serve(options: { order: Order; grants: ('read' | 'admin')[]; scopes: string[] }) {
+function serve(options: { order: Order; grants: Array<'read' | 'admin'>; scopes: Array<string> }) {
   const policy = definePolicy({
     roles: { reader: ['read'], admin: ['read', 'admin'] },
     rules: [{ role: options.grants.includes('admin') ? 'admin' : 'reader' }],
   });
+
   const { resource, server } = authz(policy);
+
   const broad = resource(
     'broad',
     { uri: new ResourceTemplate('secret://{+rest}', { list: undefined }), permission: 'read' },
     async (uri) => ({ contents: [{ uri: uri.href, text: 'broad' }] }),
   );
+
   const payroll = resource('payroll', { uri: 'secret://payroll', permission: 'admin' }, async (uri) => ({
     contents: [{ uri: uri.href, text: 'payroll-secret' }],
   }));
+
   const definitions = options.order === 'broad first' ? [broad, payroll] : [payroll, broad];
 
   return createMcpFetch({

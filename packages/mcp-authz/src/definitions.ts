@@ -10,7 +10,8 @@
  * No SDK and no `node:` imports, so the proxy can use it on any runtime.
  */
 
-import type { Client, Transport } from '@modelcontextprotocol/client';
+import type { Client, JSONRPCMessage, Transport } from '@modelcontextprotocol/client';
+import { z } from 'zod';
 
 /**
  * Left out of a definition: servers stamp these per build, the model does not
@@ -19,7 +20,81 @@ import type { Client, Transport } from '@modelcontextprotocol/client';
  */
 const UNRECORDED = new Set(['_meta', 'icons']);
 
-export type Definition = Record<string, unknown>;
+/**
+ * A JSON value as TypeScript writes one: an object's field may be undefined,
+ * so an optional field fits, and JSON leaves such a field out.
+ */
+export type Json = string | number | boolean | null | Array<Json> | { [key: string]: Json | undefined };
+
+export type Definition = { [field: string]: Json | undefined };
+
+const SCALAR = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+
+/**
+ * Whether a value is JSON. A check, not a parse, so the value is used as it
+ * is: z.json() would hand back a copy without a key named `__proto__`, and a
+ * definition compared or pinned without it would hide what is forwarded.
+ */
+export function isJson(value: unknown): value is Json {
+  if (SCALAR.safeParse(value).success) {
+    return true;
+  }
+
+  if (Array.isArray(value)) {
+    return value.every((inner) => isJson(inner));
+  }
+
+  return isMapping(value) && Object.values(value).every((inner) => isJson(inner));
+}
+
+/** Whether a value is a JSON object, checked as it is rather than copied. */
+export function isDefinition(value: unknown): value is Definition {
+  return isMapping(value) && isJson(value);
+}
+
+// Only the outer shape: an object, not null and not an array.
+const RECORDED_OBJECT = z.record(z.string(), z.unknown());
+
+function isMapping(value: unknown): value is object {
+  return RECORDED_OBJECT.safeParse(value).success;
+}
+
+/** JSON.parse builds only JSON values, and keeps every key, `__proto__` included. */
+const PARSED = z.custom<Json>();
+
+/**
+ * A value as JSON would carry it: a field set to undefined is no field. Records
+ * are compared as JSON, and an in-memory transport never serialises at all.
+ */
+const THROUGH_JSON = z.transform((value): Json => {
+  const text = JSON.stringify(value);
+
+  return PARSED.parse(JSON.parse(text));
+});
+
+const DEFINITION = THROUGH_JSON.pipe(z.custom<Definition>((value) => isDefinition(value)));
+
+const NAMED = z.object({ name: z.string() });
+
+/** A listed tool, prompt or resource: an object with a name. */
+const LISTED_ITEM = THROUGH_JSON.pipe(
+  z.custom<Definition & { name: string }>((value) => isDefinition(value) && NAMED.safeParse(value).success),
+);
+
+/** What a tool's annotations claim about it. A claim, not a fact. */
+export type Hint = 'read-only' | 'destructive' | 'unknown';
+
+/**
+ * Destructive wins when a tool claims both, so a tool cannot talk its way into
+ * looking safe. Shown to help a person choose; never used to decide.
+ */
+export function hintOf(claims: { readOnlyHint?: unknown; destructiveHint?: unknown } = {}): Hint {
+  if (claims.destructiveHint === true) {
+    return 'destructive';
+  }
+
+  return claims.readOnlyHint === true ? 'read-only' : 'unknown';
+}
 
 /**
  * Where a server's own `instructions` are recorded: beside its capabilities,
@@ -33,25 +108,29 @@ export const INSTRUCTIONS = 'server:instructions';
 export function missingDefinitions(
   labels: Iterable<string>,
   definitions: ReadonlyMap<string, unknown>,
-): string[] {
-  return [...labels].filter((label) => {
-    const definition = definitions.get(label);
-    return typeof definition !== 'object' || definition === null || Array.isArray(definition);
-  });
+): Array<string> {
+  return [...labels].filter((label) => !isMapping(definitions.get(label)));
 }
 
 /** The parts of a listed tool, prompt or resource that are held to the record. */
-export function definitionOf(item: Record<string, unknown>): Definition {
-  return canonical(
-    Object.fromEntries(Object.entries(item).filter(([field]) => !UNRECORDED.has(field))),
-  ) as Definition;
+export function definitionOf(item: ListedItem): Definition {
+  const kept = Object.fromEntries(Object.entries(item).filter(([field]) => !UNRECORDED.has(field)));
+
+  return canonicalObject(DEFINITION.parse(kept));
 }
 
+/** A tool, prompt or resource as listed, by the server or by the SDK's parse of it. */
+export type ListedItem = Definition | { name?: Json };
+
 /** The fields that differ, compared regardless of key order. */
-export function changedFields(recorded: Definition, live: Definition): string[] {
+export function changedFields(recorded: Definition, live: Definition): Array<string> {
   const fields = new Set([...Object.keys(recorded), ...Object.keys(live)].filter((f) => !UNRECORDED.has(f)));
-  const same = (a: unknown, b: unknown) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
-  return [...fields].sort().filter((field) => !same(recorded[field], live[field]));
+
+  return [...fields].toSorted().filter((field) => !same(recorded[field], live[field]));
+}
+
+function same(a: Json | undefined, b: Json | undefined): boolean {
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 }
 
 /**
@@ -59,16 +138,37 @@ export function changedFields(recorded: Definition, live: Definition): string[] 
  * this an SDK that emitted the same definition in a different order would churn
  * every record, and teach people to ignore the diff.
  */
-export function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([key, inner]) => [key, canonical(inner)]),
-    );
+export function canonical<T extends Json | undefined>(value: T): T;
+export function canonical(value: Json | undefined): Json | undefined {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonical(item));
   }
+
+  if (isJsonObject(value)) {
+    return canonicalObject(value);
+  }
+
   return value;
+}
+
+function canonicalObject(value: Definition): Definition {
+  return Object.fromEntries(
+    Object.entries(value)
+      .toSorted(([a], [b]) => byCodeUnit(a, b))
+      .map(([key, inner]) => [key, canonical(inner)]),
+  );
+}
+
+function isJsonObject(value: Json | undefined): value is Definition {
+  return value !== null && value !== undefined && !Array.isArray(value) && Object(value) === value;
+}
+
+function byCodeUnit(a: string, b: string): number {
+  if (a < b) {
+    return -1;
+  }
+
+  return a > b ? 1 : 0;
 }
 
 /**
@@ -100,19 +200,28 @@ const ADDRESSED_TO_MODEL = [
  * reading a listing or a diff sees what the model will read.
  */
 export function reveal(text: string): string {
-  return text.replace(new RegExp(INVISIBLE.source, 'gu'), (char) => {
-    return `\\u{${char.codePointAt(0)!.toString(16).toUpperCase()}}`;
+  return text.replaceAll(new RegExp(INVISIBLE.source, 'gu'), (char) => {
+    return `\\u{${(char.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`;
   });
 }
 
 /** Why a definition deserves a closer read before it is approved, if it does. */
-export function suspicious(definition: Definition): string[] {
-  const text = JSON.stringify(definition);
-  const reasons: string[] = [];
-  if (INVISIBLE.test(text)) reasons.push('contains invisible characters');
+export function suspicious(definition: Definition): Array<string> {
+  return suspiciousText(JSON.stringify(definition));
+}
+
+/** Why serialized text deserves a closer read, as `suspicious` judges a definition. */
+export function suspiciousText(text: string): Array<string> {
+  const reasons: Array<string> = [];
+
+  if (INVISIBLE.test(text)) {
+    reasons.push('contains invisible characters');
+  }
+
   if (ADDRESSED_TO_MODEL.some((pattern) => pattern.test(text))) {
     reasons.push('contains text addressed to the model');
   }
+
   return reasons;
 }
 
@@ -130,20 +239,45 @@ const LISTED = [
  * what the SDK parsed it into. Install after `client.connect`, which sets the
  * handler this wraps.
  */
-export function captureListings(transport: Transport): Map<string, Record<string, unknown>> {
-  const listed = new Map<string, Record<string, unknown>>();
+export function captureListings(transport: Transport): Map<string, Definition> {
+  const listed = new Map<string, Definition>();
   const deliver = transport.onmessage;
-  transport.onmessage = (message, ...rest) => {
-    const result = (message as { result?: Record<string, unknown> }).result;
-    for (const [field, prefix] of LISTED) {
-      const items = result?.[field];
-      if (!Array.isArray(items)) continue;
-      for (const item of items as Record<string, unknown>[])
-        listed.set(`${prefix}${String(item.name)}`, item);
+
+  // Transport exposes one handler property and no addEventListener, so this
+  // replaces the handler and calls the one it replaced.
+  const onmessage: Transport['onmessage'] = (message, extra) => {
+    for (const [label, item] of listingsIn(message)) {
+      listed.set(label, item);
     }
-    deliver?.(message, ...rest);
+
+    deliver?.(message, extra);
   };
+
+  Object.assign(transport, { onmessage });
+
   return listed;
+}
+
+const LISTING_RESULT = z.object({ result: z.record(z.string(), z.unknown()) });
+
+/** Each listed item in a message, keyed by label; nothing for any other message. */
+function listingsIn(message: JSONRPCMessage): Array<[string, Definition]> {
+  const result = LISTING_RESULT.safeParse(message).data?.result;
+  const out: Array<[string, Definition]> = [];
+
+  for (const [field, prefix] of LISTED) {
+    const items = z.array(z.unknown()).safeParse(result?.[field]).data ?? [];
+
+    for (const raw of items) {
+      const item = LISTED_ITEM.safeParse(raw).data;
+
+      if (item !== undefined) {
+        out.push([`${prefix}${item.name}`, item]);
+      }
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -156,17 +290,18 @@ export function captureListings(transport: Transport): Map<string, Record<string
  * unadvertised list with a warning on stdout, which is the generated module
  * when a caller redirects it. The SDK follows `nextCursor` itself.
  */
-export async function listCatalogue(
-  client: Client,
-  transport: Transport,
-): Promise<Map<string, Record<string, unknown>>> {
+export async function listCatalogue(client: Client, transport: Transport): Promise<Map<string, Definition>> {
   const listed = captureListings(transport);
   await client.connect(transport);
   // Read from the client rather than the wire: version negotiation can answer
   // `server/discover` before the transport hands anything on. A string comes
   // through parsing unchanged, so this is what the server said.
   const instructions = client.getInstructions();
-  if (instructions !== undefined) listed.set(INSTRUCTIONS, { instructions });
+
+  if (instructions !== undefined) {
+    listed.set(INSTRUCTIONS, { instructions });
+  }
+
   const advertised = client.getServerCapabilities() ?? {};
   await Promise.all([
     advertised.tools && client.listTools(),
@@ -174,5 +309,6 @@ export async function listCatalogue(
     advertised.resources && client.listResources(),
     advertised.resources && client.listResourceTemplates(),
   ]);
+
   return listed;
 }

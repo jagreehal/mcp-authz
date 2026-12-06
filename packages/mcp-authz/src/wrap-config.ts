@@ -4,12 +4,17 @@ import {
   captureListings,
   changedFields,
   definitionOf,
+  hintOf,
   INSTRUCTIONS,
   reveal,
   suspicious,
-  type Definition,
 } from './definitions';
-import { estimateTokens, formatTokens, type WrapOptions } from './wrap';
+import type { Definition, Hint } from './definitions';
+import type { Json, JsonObject } from './schema-change';
+import { estimateTokens, formatTokens } from './wrap';
+import type { Client as McpClient } from '@modelcontextprotocol/client';
+import { z } from 'zod';
+import type { WrapOptions } from './wrap';
 
 /**
  * The file `mcp-authz tools --out` writes and `mcp-authz wrap <file>` runs.
@@ -22,86 +27,113 @@ import { estimateTokens, formatTokens, type WrapOptions } from './wrap';
  * tool's definition, which is what `wrap` holds the server to.
  */
 
-export type Hint = 'read-only' | 'destructive' | 'unknown';
+export type { Hint } from './definitions';
+
 export type DiscoveredTool = {
   name: string;
   hint: Hint;
   description: string;
   /** Argument names, required ones marked: `id (required)`. */
-  params: string[];
+  params: Array<string>;
   /** What the definition costs in the model's context, roughly. */
   tokens: number;
   /** The definition as the server sent it, the parts `wrap` holds it to. */
   pin: Definition;
   /** Why it deserves a closer read before you switch it on, if it does. */
-  warnings: string[];
+  warnings: Array<string>;
 };
 
 /** Where the schema keeps the definitions; editors ignore an `x-` keyword. */
 const RECORDED = 'x-mcp-authz-tools';
 
 /** What a server offers: its tools, and the instructions it gives the model, if any. */
-export type Discovered = { tools: DiscoveredTool[]; instructions?: string };
+export type Discovered = { tools: Array<DiscoveredTool>; instructions?: string };
 
 /** Ask a stdio server for its tools, the way a client would. */
-export async function discover(command: string, args: readonly string[], cwd?: string): Promise<Discovered> {
+export async function discover(
+  command: string,
+  args: ReadonlyArray<string>,
+  {
+    cwd,
+    env: extraEnv = {},
+  }: { cwd?: string | undefined; env?: Readonly<Record<string, string>> | undefined } = {},
+): Promise<Discovered> {
   // Imported here so check and explain do not load an MCP client to read JSON.
   const { Client } = await import('@modelcontextprotocol/client');
   const { StdioClientTransport } = await import('@modelcontextprotocol/client/stdio');
+
   // Either era: wrap forwards whichever version the client and server agree,
   // so discovery has to reach a modern server and a 2025 one alike.
   const client = new Client(
     { name: 'mcp-authz-tools', version: '1.0.0' },
     { versionNegotiation: { mode: 'auto' } },
   );
-  // The SDK passes a child only PATH, HOME and a few others unless told
-  // otherwise, and a server that reads its API key from the shell would then
-  // start without one. `wrap` inherits everything; discovery has to match it.
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  );
-  const transport = new StdioClientTransport({ command, args: [...args], env, ...(cwd ? { cwd } : {}) });
+
+  // A client config's own env is laid over the inherited one, as the client would.
+  const env = { ...inheritedEnv(), ...extraEnv };
+
+  const transport = new StdioClientTransport({ command, args: [...args], env, cwd });
   // Pins are taken from the messages as the server wrote them, before the SDK
   // parses them into its own shape, because that is what `wrap` will compare:
   // it reads the server's lines and nothing else. Installed around connect, so
   // the answer carrying the instructions is captured too.
   const raw = captureListings(transport);
   await client.connect(transport);
+
   try {
-    const tools: DiscoveredTool[] = [];
+    const tools: Array<DiscoveredTool> = [];
     let cursor: string | undefined;
+
     do {
-      const page = await client.listTools(cursor ? { cursor } : undefined);
-      for (const tool of page.tools) {
-        tools.push({
-          name: tool.name,
-          // What the server claims, shown to help you choose. A claim, not a
-          // fact: destructive wins when a server says both, so a tool cannot
-          // talk its way into starting switched on.
-          hint: tool.annotations?.destructiveHint
-            ? 'destructive'
-            : tool.annotations?.readOnlyHint
-              ? 'read-only'
-              : 'unknown',
-          description: reveal(tool.description?.split('\n')[0]?.trim() ?? ''),
-          params: Object.keys(tool.inputSchema.properties ?? {}).map((param) =>
-            tool.inputSchema.required?.includes(param) ? `${param} (required)` : param,
-          ),
-          tokens: estimateTokens(raw.get(tool.name) ?? tool),
-          pin: definitionOf(raw.get(tool.name) ?? tool),
-          warnings: suspicious(definitionOf(raw.get(tool.name) ?? tool)),
-        });
-      }
-      cursor = page.nextCursor;
-    } while (cursor);
+      const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+
+      tools.push(...page.tools.map((tool) => discoveredTool(tool, raw.get(tool.name))));
+      // An empty cursor ends the listing too, so a server that sends one is not asked forever.
+      cursor = page.nextCursor === '' ? undefined : page.nextCursor;
+    } while (cursor !== undefined);
+
+    const discovered: Discovered = { tools: tools.toSorted((a, b) => a.name.localeCompare(b.name)) };
     const instructions = client.getInstructions();
-    return {
-      tools: tools.sort((a, b) => a.name.localeCompare(b.name)),
-      ...(typeof instructions === 'string' ? { instructions } : {}),
-    };
+
+    if (instructions !== undefined) {
+      discovered.instructions = instructions;
+    }
+
+    return discovered;
   } finally {
     await client.close();
   }
+}
+
+type ListedTool = Awaited<ReturnType<McpClient['listTools']>>['tools'][number];
+
+/** A tool as listed, pinned to the definition the server wrote when there is one. */
+function discoveredTool(tool: ListedTool, raw: Definition | undefined): DiscoveredTool {
+  const listed = raw ?? tool;
+  const pin = definitionOf(listed);
+
+  return {
+    name: tool.name,
+    hint: hintOf(tool.annotations),
+    description: reveal(tool.description?.split('\n')[0]?.trim() ?? ''),
+    params: Object.keys(tool.inputSchema.properties ?? {}).map((param) =>
+      tool.inputSchema.required?.includes(param) === true ? `${param} (required)` : param,
+    ),
+    tokens: estimateTokens(listed),
+    pin,
+    warnings: suspicious(pin),
+  };
+}
+
+/**
+ * The SDK passes a child only PATH, HOME and a few others unless told
+ * otherwise, and a server that reads its API key from the shell would then
+ * start without one. `wrap` inherits everything; discovery has to match it.
+ */
+function inheritedEnv(): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
 }
 
 /** Where the schema for a config lives: beside it, named after it. */
@@ -120,42 +152,47 @@ export function schemaPathFor(configPath: string): string {
  */
 export function writeWrapConfig(
   configPath: string,
-  server: { command: string; args: readonly string[]; cwd: string },
-  { tools, instructions }: Discovered,
-  previous?: { options: WrapOptions; recorded?: ReadonlyMap<string, Definition> },
-): {
-  allowed: number;
-  commented: number;
-  added: number;
-  changed: number;
-  tokens: { allowed: number; total: number };
-} {
+  server: { command: string; args: ReadonlyArray<string>; cwd: string },
+  { tools, instructions, previous }: Discovered & { previous?: PreviousConfig | undefined },
+): WrittenConfig {
   const schemaPath = schemaPathFor(configPath);
-  const isNew = (tool: DiscoveredTool) => previous !== undefined && !previous.recorded?.has(tool.name);
+
+  const isNew = (tool: DiscoveredTool) =>
+    previous !== undefined && previous.recorded?.has(tool.name) !== true;
+
   // A changed definition needs approving again, like a new tool: what you
   // switched on was the tool as it was then.
   const isChanged = (tool: DiscoveredTool) => {
     const approved = previous?.recorded?.get(tool.name);
+
     return approved !== undefined && changedFields(approved, tool.pin).length > 0;
   };
+
   const chosen = (tool: DiscoveredTool) => {
     // A flagged definition waits for a person to read it, as a destructive one does.
-    if (!previous) return tool.hint === 'read-only' && tool.warnings.length === 0;
-    if (isNew(tool) || isChanged(tool)) return false;
+    if (previous === undefined) {
+      return tool.hint === 'read-only' && tool.warnings.length === 0;
+    }
+
+    if (isNew(tool) || isChanged(tool)) {
+      return false;
+    }
+
     const { allow, deny } = previous.options;
-    return allow ? allow.includes(tool.name) : !deny?.includes(tool.name);
+
+    return allow === undefined ? deny?.includes(tool.name) !== true : allow.includes(tool.name);
   };
-  const on = tools.filter(chosen);
+
+  const on = tools.filter((tool) => chosen(tool));
   const off = tools.filter((tool) => !chosen(tool));
-  const note = (tool: DiscoveredTool) =>
-    ` //${tool.warnings.map((warning) => ` ⚠ ${warning} ·`).join('')} ${tool.hint} · ${formatTokens(tool.tokens)} tokens${tool.description ? ` · ${clip(tool.description)}` : ''}`;
 
   const entries = [
     // A comma after every entry, switched on or not, so uncommenting any line
     // leaves the file parseable. parseJsonc accepts the trailing one.
-    ...on.map((tool) => `    ${JSON.stringify(tool.name)},${note(tool)}`),
-    ...off.map((tool) => `    // ${JSON.stringify(tool.name)},${note(tool)}`),
+    ...on.map((tool) => `    ${JSON.stringify(tool.name)},${lineNote(tool)}`),
+    ...off.map((tool) => `    // ${JSON.stringify(tool.name)},${lineNote(tool)}`),
   ];
+
   const text = [
     '{',
     `  "$schema": ${JSON.stringify(`./${basename(schemaPath)}`)},`,
@@ -175,23 +212,46 @@ export function writeWrapConfig(
     '}',
     '',
   ].join('\n');
+
   writeFileSync(configPath, text);
   writeFileSync(schemaPath, `${JSON.stringify(schemaFor(tools, instructions), null, 2)}\n`);
+
   return {
     allowed: on.length,
     commented: off.length,
-    added: tools.filter(isNew).length,
-    changed: tools.filter(isChanged).length,
+    added: tools.filter((tool) => isNew(tool)).length,
+    changed: tools.filter((tool) => isChanged(tool)).length,
     tokens: { allowed: sum(on), total: sum(tools) },
   };
 }
 
-function sum(tools: readonly DiscoveredTool[]): number {
+/** The config a refresh replaces: its choices, and the definitions they approved. */
+export type PreviousConfig = { options: WrapOptions; recorded?: ReadonlyMap<string, Definition> | undefined };
+
+/** What writeWrapConfig wrote, counted for the summary a person reads. */
+export type WrittenConfig = {
+  allowed: number;
+  commented: number;
+  added: number;
+  changed: number;
+  tokens: { allowed: number; total: number };
+};
+
+/** The comment after a tool's line in the config. */
+function lineNote(tool: DiscoveredTool): string {
+  const warnings = tool.warnings.map((warning) => ` ⚠ ${warning} ·`).join('');
+  const description = tool.description ? ` · ${clip(tool.description)}` : '';
+
+  return ` //${warnings} ${tool.hint} · ${formatTokens(tool.tokens)} tokens${description}`;
+}
+
+function sum(tools: ReadonlyArray<DiscoveredTool>): number {
   return tools.reduce((total, tool) => total + tool.tokens, 0);
 }
 
-function schemaFor(tools: readonly DiscoveredTool[], instructions: string | undefined) {
+function schemaFor(tools: ReadonlyArray<DiscoveredTool>, instructions: string | undefined) {
   const names = { type: 'array', items: { $ref: '#/definitions/tool' }, uniqueItems: true };
+
   return {
     $schema: 'http://json-schema.org/draft-07/schema#',
     title: 'mcp-authz wrap config',
@@ -231,11 +291,13 @@ function schemaFor(tools: readonly DiscoveredTool[], instructions: string | unde
       ...(instructions === undefined ? [] : [[INSTRUCTIONS, { instructions }] as const]),
     ]),
   };
+
   // Only the editor shows this, so it can carry what the file has no room for:
   // the arguments, which say more about what a tool can do than its name.
   function note(tool: DiscoveredTool) {
     const head = `${tool.hint} · ${formatTokens(tool.tokens)} tokens`;
     const said = tool.description ? `${head} · ${tool.description}` : head;
+
     return tool.params.length > 0 ? `${said}\n\nTakes: ${tool.params.join(', ')}` : said;
   }
 }
@@ -248,30 +310,53 @@ function schemaFor(tools: readonly DiscoveredTool[], instructions: string | unde
  */
 export function recordedTools(configPath: string): Map<string, Definition> {
   const schemaPath = schemaPathFor(configPath);
+
   const fail = (problem: string): never => {
     throw new Error(
       `${schemaPath}: ${problem}. It records what you approved, and wrap will not run without it. ` +
         `Run mcp-authz tools --refresh ${configPath} to record the server again; every tool starts switched off.`,
     );
   };
+
   let schema: unknown;
+
   try {
     schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
   } catch (error) {
-    return fail((error as { code?: unknown }).code === 'ENOENT' ? 'missing' : 'not valid JSON');
+    const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
+
+    return fail(missing ? 'missing' : 'not valid JSON');
   }
-  const recorded = (schema as Record<string, unknown> | null)?.[RECORDED];
-  if (typeof recorded !== 'object' || recorded === null || Array.isArray(recorded)) {
+
+  const parsed = SCHEMA_RECORD.safeParse(schema);
+
+  if (!parsed.success) {
     return fail(`no "${RECORDED}" record in it`);
   }
-  for (const [name, definition] of Object.entries(recorded)) {
-    if (typeof definition !== 'object' || definition === null || Array.isArray(definition)) {
-      fail(`the record for "${name}" is not a definition`);
-    }
-  }
+
   // A Map, so a tool named __proto__ is a tool like any other.
-  return new Map(Object.entries(recorded as Record<string, Definition>));
+  const recorded = new Map<string, Definition>();
+
+  for (const [name, definition] of Object.entries(parsed.data[RECORDED])) {
+    const checked = JSON_OBJECT.safeParse(definition);
+
+    if (!checked.success) {
+      return fail(`the record for "${name}" is not a definition`);
+    }
+
+    recorded.set(name, checked.data);
+  }
+
+  return recorded;
 }
+
+/**
+ * A JSON object, checked rather than rebuilt: z.record would copy it and drop
+ * a key named __proto__. Its values are JSON because JSON.parse made them.
+ */
+const JSON_OBJECT = z.custom<JsonObject>((value) => value instanceof Object && !Array.isArray(value));
+
+const SCHEMA_RECORD = z.object({ [RECORDED]: JSON_OBJECT });
 
 /** The record, or nothing when there is none to read: for a refresh, which writes a new one. */
 export function recordedToolsIfAny(configPath: string): Map<string, Definition> | undefined {
@@ -288,73 +373,149 @@ export function recordedToolsIfAny(configPath: string): Map<string, Definition> 
  * every tool the config names.
  */
 export function readWrapConfig(configPath: string, { record = true } = {}): WrapOptions {
-  const fail = (problem: string): never => {
-    throw new Error(`${configPath}: ${problem}`);
+  const { server, allow, deny } = parseWrapConfig(configPath, readConfigFile(configPath));
+
+  const options: WrapOptions = {
+    command: server.command,
+    args: server.args ?? [],
+    cwd: resolve(dirname(resolve(configPath)), server.cwd ?? '.'),
   };
+
+  if (record) {
+    options.pinned = coveringRecord(configPath, allow ?? deny ?? []);
+  }
+
+  if (allow !== undefined) {
+    options.allow = allow;
+  }
+
+  if (deny !== undefined) {
+    options.deny = deny;
+  }
+
+  return options;
+}
+
+/**
+ * The record beside a config, refused when it lacks a name the config lists.
+ * Such a name was never approved as anything: a typo, or added by hand.
+ * Refusing it here says so, where hiding it at runtime would not.
+ */
+function coveringRecord(configPath: string, names: ReadonlyArray<string>): Map<string, Definition> {
+  const pinned = recordedTools(configPath);
+  const unrecorded = names.filter((name) => !pinned.has(name));
+
+  if (unrecorded.length > 0) {
+    throw configError(
+      configPath,
+      `${unrecorded.map((name) => `"${name}"`).join(', ')} not in the record beside it. ` +
+        `Fix the name, or run mcp-authz tools --refresh ${configPath} to record the server again.`,
+    );
+  }
+
+  return pinned;
+}
+
+function configError(configPath: string, problem: string): Error {
+  return new Error(`${configPath}: ${problem}`);
+}
+
+function readConfigFile(configPath: string): Json {
   let text: string;
+
   try {
     text = readFileSync(configPath, 'utf8');
   } catch {
-    return fail(`cannot read it. Create it with: mcp-authz tools --out ${configPath} -- <server command>`);
+    throw configError(
+      configPath,
+      `cannot read it. Create it with: mcp-authz tools --out ${configPath} -- <server command>`,
+    );
   }
-  let value: unknown;
+
   try {
-    value = parseJsonc(text);
+    return parseJsonc(text);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    return fail(
+
+    throw configError(
+      configPath,
       `not valid JSONC (${reason}). Look for a missing comma or quote, or start again: ` +
         `move it aside (mv ${configPath} ${configPath}.bak), then run ` +
         `mcp-authz tools --out ${configPath} -- <server command>`,
     );
   }
-  const config = value as {
-    server?: { command?: unknown; args?: unknown; cwd?: unknown };
-    allow?: unknown;
-    deny?: unknown;
-  };
-  // Unknown keys are refused, matching the schema, so a misspelled "allow"
-  // stops wrap with a message instead of running with no list.
-  const unknown = (object: unknown, known: readonly string[], prefix = '') => {
-    if (typeof object !== 'object' || object === null) return;
-    for (const key of Object.keys(object)) {
-      if (!known.includes(key)) {
-        fail(`unknown key "${prefix}${key}"; expected one of: ${known.join(', ')}.`);
-      }
-    }
-  };
-  unknown(config, ['$schema', 'server', 'allow', 'deny']);
-  unknown(config?.server, ['command', 'args', 'cwd'], 'server.');
-  const strings = (list: unknown): list is string[] =>
-    Array.isArray(list) && list.every((item) => typeof item === 'string');
+}
 
-  if (typeof config?.server?.command !== 'string') fail('"server.command" must be a string.');
-  const cwd = config.server!.cwd ?? '.';
-  if (typeof cwd !== 'string') fail('"server.cwd" must be a path.');
-  const args = config.server!.args ?? [];
-  if (!strings(args)) fail('"server.args" must be a list of strings.');
-  if (config.allow !== undefined && config.deny !== undefined) fail('use "allow" or "deny", not both.');
-  for (const key of ['allow', 'deny'] as const) {
-    if (config[key] !== undefined && !strings(config[key])) fail(`"${key}" must be a list of tool names.`);
+const COMMAND_PROBLEM = '"server.command" must be a string.';
+const ARGS_PROBLEM = '"server.args" must be a list of strings.';
+
+// Checked in the order a person would fix them: the command, then where it runs, then its arguments.
+const SERVER = z.object(
+  {
+    command: z.string({ error: COMMAND_PROBLEM }),
+    cwd: z.string({ error: '"server.cwd" must be a path.' }).nullish(),
+    args: z.array(z.string({ error: ARGS_PROBLEM }), { error: ARGS_PROBLEM }).nullish(),
+  },
+  { error: COMMAND_PROBLEM },
+);
+
+function toolNames(key: string) {
+  const error = `"${key}" must be a list of tool names.`;
+
+  return z.array(z.string({ error }), { error }).optional();
+}
+
+const LISTS = z.object({ allow: toolNames('allow'), deny: toolNames('deny') });
+
+/**
+ * Unknown keys are refused, matching the schema, so a misspelled "allow"
+ * stops wrap with a message instead of running with no list.
+ */
+function parseWrapConfig(configPath: string, value: Json) {
+  const config = JSON_OBJECT.safeParse(value).data;
+
+  const problem =
+    unknownKey(value, ['$schema', 'server', 'allow', 'deny'], '') ??
+    unknownKey(config?.server, ['command', 'args', 'cwd'], 'server.');
+
+  if (problem !== undefined) {
+    throw configError(configPath, problem);
   }
-  const pinned = record ? recordedTools(configPath) : undefined;
-  // A name the record lacks was never approved as anything: a typo, or added by
-  // hand. Refusing it here says so, where hiding it at runtime would not.
-  const unrecorded = ((config.allow ?? config.deny ?? []) as string[]).filter((name) => !pinned?.has(name));
-  if (pinned && unrecorded.length > 0) {
-    fail(
-      `${unrecorded.map((name) => `"${name}"`).join(', ')} not in the record beside it. ` +
-        `Fix the name, or run mcp-authz tools --refresh ${configPath} to record the server again.`,
-    );
+
+  const server = SERVER.safeParse(config?.server);
+
+  if (!server.success) {
+    throw configError(configPath, firstProblem(server.error));
   }
-  return {
-    command: config.server!.command as string,
-    args: args as string[],
-    cwd: resolve(dirname(resolve(configPath)), cwd as string),
-    ...(pinned ? { pinned } : {}),
-    ...(config.allow ? { allow: config.allow as string[] } : {}),
-    ...(config.deny ? { deny: config.deny as string[] } : {}),
-  };
+
+  if (config?.allow !== undefined && config.deny !== undefined) {
+    throw configError(configPath, 'use "allow" or "deny", not both.');
+  }
+
+  const lists = LISTS.safeParse(config);
+
+  if (!lists.success) {
+    throw configError(configPath, firstProblem(lists.error));
+  }
+
+  return { server: server.data, ...lists.data };
+}
+
+function unknownKey(
+  value: Json | undefined,
+  known: ReadonlyArray<string>,
+  prefix: string,
+): string | undefined {
+  const keys = value instanceof Object ? Object.keys(value) : [];
+  const key = keys.find((candidate) => !known.includes(candidate));
+
+  return key === undefined
+    ? undefined
+    : `unknown key "${prefix}${key}"; expected one of: ${known.join(', ')}.`;
+}
+
+function firstProblem(error: z.ZodError): string {
+  return error.issues[0]?.message ?? error.message;
 }
 
 function entryFor(configPath: string) {
@@ -372,33 +533,80 @@ function entryFor(configPath: string) {
  */
 export function writeClientConfig(clientPath: string, configPath: string): void {
   const { name, entry } = entryFor(configPath);
-  let existing: { mcpServers?: Record<string, Record<string, unknown>> } = {};
-  if (existsSync(clientPath)) {
-    try {
-      existing = parseJsonc(readFileSync(clientPath, 'utf8')) as typeof existing;
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`${clientPath}: not valid JSON (${reason}). Fix it, or pass --client-out a new file.`, {
-        cause: error,
-      });
-    }
-  }
+  const existing = existsSync(clientPath) ? readClientConfig(clientPath) : {};
+
   // A remote entry's `url`, and a `type` other than stdio, describe a different
   // transport from the command written here, so those two are dropped.
-  const kept = { ...existing.mcpServers?.[name] };
+  const container = containerFor(existing, name);
+  const kept = { ...existing[container]?.[name] };
   delete kept.url;
-  if (kept.type !== undefined && kept.type !== 'stdio') delete kept.type;
+
+  if (kept.type !== undefined && kept.type !== 'stdio') {
+    delete kept.type;
+  }
+
   const merged = {
     ...existing,
-    mcpServers: { ...existing.mcpServers, [name]: { ...kept, ...entry } },
+    [container]: { ...existing[container], [name]: { ...kept, ...entry } },
   };
+
   writeFileSync(clientPath, `${JSON.stringify(merged, null, 2)}\n`);
+}
+
+/** Claude and Cursor keep servers under `mcpServers`; VS Code under `servers`. */
+type Container = 'mcpServers' | 'servers';
+
+/** A client config as JSON, with each server's settings kept whole. */
+const CLIENT_CONFIG = z.looseObject({
+  mcpServers: z.record(z.string(), JSON_OBJECT).optional(),
+  servers: z.record(z.string(), JSON_OBJECT).optional(),
+});
+
+function readClientConfig(clientPath: string) {
+  let value: Json;
+
+  try {
+    value = parseJsonc(readFileSync(clientPath, 'utf8'));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`${clientPath}: not valid JSON (${reason}). Fix it, or pass --client-out a new file.`, {
+      cause: error,
+    });
+  }
+
+  const parsed = CLIENT_CONFIG.safeParse(value);
+
+  if (!parsed.success) {
+    throw new Error(`${clientPath}: not an MCP client config (${z.prettifyError(parsed.error)}).`);
+  }
+
+  return parsed.data;
+}
+
+/**
+ * Where the entry goes: the container that already holds this server, else the
+ * one the file uses, else `mcpServers`. Writing the other one would leave the
+ * client running the server bare, beside an entry it never reads.
+ */
+function containerFor(
+  existing: Partial<Record<Container, Record<string, JsonObject>>>,
+  name: string,
+): Container {
+  if (
+    existing.servers !== undefined &&
+    (Object.hasOwn(existing.servers, name) || existing.mcpServers === undefined)
+  ) {
+    return 'servers';
+  }
+
+  return 'mcpServers';
 }
 
 /** The `mcpServers` entry that runs a config, ready to paste. */
 export function clientEntry(configPath: string): string {
   const { name, entry } = entryFor(configPath);
   const args = entry.args.map((arg) => JSON.stringify(arg));
+
   return [`${JSON.stringify(name)}: {`, '  "command": "npx",', `  "args": [${args.join(', ')}]`, '}'].join(
     '\n',
   );
@@ -408,29 +616,58 @@ export function clientEntry(configPath: string): string {
  * JSON with comments and trailing commas, which is what a person editing the
  * file will produce. Strings are copied whole, so `//` inside one is safe.
  */
-export function parseJsonc(text: string): unknown {
+export function parseJsonc(text: string): Json {
   let out = '';
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (char === '"') {
-      let end = i + 1;
-      while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
-      out += text.slice(i, end + 1);
-      i = end;
-    } else if (char === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++;
-      out += '\n';
-    } else if (char === '/' && text[i + 1] === '*') {
-      const end = text.indexOf('*/', i + 2);
-      i = end === -1 ? text.length : end + 1;
-    } else {
-      // Comments and strings are already out of the way, so a comma at the end
-      // of `out` is a trailing comma.
-      if (char === ']' || char === '}') out = out.replace(/,\s*$/, '');
-      out += char;
+
+  for (let i = 0; i < text.length;) {
+    const token = jsoncToken(text, i);
+
+    // Comments and strings are already out of the way, so a comma at the end
+    // of `out` is a trailing comma.
+    if (token.text === ']' || token.text === '}') {
+      out = out.replace(/,\s*$/, '');
     }
+
+    out += token.text;
+    i = token.end;
   }
-  return JSON.parse(out);
+
+  return PARSED_JSON.parse(JSON.parse(out));
+}
+
+/** JSON.parse returns only JSON values; z.json() would rebuild them and drop a key named __proto__. */
+const PARSED_JSON = z.custom<Json>();
+
+type JsoncToken = { text: string; end: number };
+
+/**
+ * The token at `start` as it goes into the JSON: a string copied whole, a
+ * comment dropped (a line comment keeps its newline), or a single character.
+ */
+function jsoncToken(text: string, start: number): JsoncToken {
+  if (text.startsWith('"', start)) {
+    let end = start + 1;
+
+    while (end < text.length && text[end] !== '"') {
+      end += text[end] === '\\' ? 2 : 1;
+    }
+
+    return { text: text.slice(start, end + 1), end: end + 1 };
+  }
+
+  if (text.startsWith('//', start)) {
+    const end = text.indexOf('\n', start);
+
+    return { text: '\n', end: end === -1 ? text.length : end + 1 };
+  }
+
+  if (text.startsWith('/*', start)) {
+    const end = text.indexOf('*/', start + 2);
+
+    return { text: '', end: end === -1 ? text.length : end + 2 };
+  }
+
+  return { text: text.charAt(start), end: start + 1 };
 }
 
 /**
@@ -440,11 +677,13 @@ export function parseJsonc(text: string): unknown {
  */
 function storedCwd(configPath: string, cwd: string): string {
   const relativeTo = relative(dirname(resolve(configPath)), cwd) || '.';
+
   return relativeTo.length <= cwd.length ? relativeTo : cwd;
 }
 
 /** The first sentence, and no more than a line's worth of it. */
 function clip(text: string, max = 80): string {
   const sentence = /^.*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text;
+
   return sentence.length > max ? `${sentence.slice(0, max - 1)}…` : sentence;
 }

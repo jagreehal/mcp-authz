@@ -19,8 +19,10 @@ createServer: (principal) =>
   buildServer(config, {
     wrap: (server) =>
       gate(server, principal, {
-        get_case: 'testrail:read',
-        delete_run: 'testrail:delete',
+        permissions: {
+          get_case: 'testrail:read',
+          delete_run: 'testrail:delete',
+        },
       }),
   }),
 ```
