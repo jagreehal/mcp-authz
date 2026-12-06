@@ -92,6 +92,16 @@ leave those identifiers off.
 Each sink sets `autotel.sampling.tail.keep`. Pass `{ forceKeep: false }`
 (`force_keep=False` in Python) to let your sampler decide.
 
+### Security events
+
+`createOtelAuthzSinks` also returns `onSecurityEvent` for `createMcpProxy`.
+The proxy sends one when it hides a changed definition or withholds or flags an
+answer. Each finding becomes a span event with autotel-audit's `security.*`
+names, the recorded and live definition hashes, and a count in
+`autotel.security.events`. Raw definitions and answer text never reach the
+span. `mcp-authz wrap` emits the same events when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is set and `autotel` is installed beside it.
+
 ### Error text stays off spans
 
 A failed call sets `security.outcome` to `failure`. The handler's error message

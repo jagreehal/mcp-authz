@@ -15,6 +15,8 @@ import type { AuthorizationDecisionSink, ResourceIndex } from './ladder';
 import { filterListingResult, isInvocationMethod, isListingMethod, retainListed } from './catalogue';
 import { missingDefinitions } from './definitions';
 import type { Definition } from './definitions';
+import { outputScreened, securityReporter } from './security-event';
+import type { SecurityEventSink, SecurityReport } from './security-event';
 import { holdToRecord } from './upstream-record';
 import type { UpstreamRecord } from './upstream-record';
 import { checkArguments, screenResult, withNotice } from './screen';
@@ -88,6 +90,14 @@ export type McpProxyOptions<P extends string = string> = {
   onAudit?: AuditSink;
   /** Receives a terminal event the sink refused, for a retry queue or an alert. */
   onAuditError?: AuditErrorSink;
+  /**
+   * An `mcp_authz.security.v1` event each time the proxy hides a capability or
+   * the upstream's instructions because they changed since they were recorded,
+   * withholds a tool answer that breaks its outputSchema, or flags one as
+   * addressed to the model. Not awaited: a sink that throws is logged, and the
+   * request goes on.
+   */
+  onSecurityEvent?: SecurityEventSink;
   /** Names this deployment on every event it emits. See `McpFetchOptions`. */
   emitter?: string;
   healthPath?: string;
@@ -101,6 +111,7 @@ type ProxyContext<P extends string> = {
   definitions: ReadonlyMap<string, Definition>;
   resources: ProxyResourceIndex<P>;
   record: UpstreamRecord;
+  report: SecurityReport;
   requiredScopes: Array<string>;
   maxRequestBytes: number;
   tokenVerifier: OAuthTokenVerifier;
@@ -192,7 +203,8 @@ function prepare<P extends string>(options: McpProxyOptions<P>): ProxyContext<P>
     );
   }
 
-  const record = holdToRecord(definitions, options.upstream);
+  const report = securityReporter(options.onSecurityEvent, options.emitter);
+  const record = holdToRecord(definitions, options.upstream, { report });
   validateScopeTokens(requiredScopes, options);
   const { error, warning } = reconcile(options.policy.roles, permissions);
 
@@ -210,6 +222,7 @@ function prepare<P extends string>(options: McpProxyOptions<P>): ProxyContext<P>
     definitions,
     resources,
     record,
+    report,
     requiredScopes,
     maxRequestBytes,
     ...verifierFor(options),
@@ -587,7 +600,7 @@ function transformFor<P extends string>(
   }
 
   if (method === 'tools/call') {
-    return answerScreen(route.name ?? '', context.definitions);
+    return answerScreen(route.name ?? '', context.definitions, context.report);
   }
 
   return undefined;
@@ -1065,7 +1078,11 @@ function rewriteResult(
 }
 
 /** Screens a `tools/call` answer against the tool's approved definition. */
-function answerScreen(tool: string, definitions: ReadonlyMap<string, Definition>): Transform {
+function answerScreen(
+  tool: string,
+  definitions: ReadonlyMap<string, Definition>,
+  report: SecurityReport,
+): Transform {
   const definition = definitions.get(tool) ?? definitions.get(`tool:${tool}`) ?? {};
 
   return (message, raw) =>
@@ -1085,6 +1102,7 @@ function answerScreen(tool: string, definitions: ReadonlyMap<string, Definition>
       }
 
       warn(`mcp-authz proxy: ${screened.warning}`);
+      report(outputScreened(tool, screened));
 
       if (screened.verdict === 'withhold') {
         return { ...message, result: screened.result };

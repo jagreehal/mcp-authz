@@ -10,10 +10,11 @@ tying a person to an action, so they are shaped to leave the process: both
 packages emit the same two records, under the same names, with the same JSON
 keys.
 
-| Event                   | Emitted when                      | Hook                         |
-| ----------------------- | --------------------------------- | ---------------------------- |
-| `mcp_authz.audit.v1`    | A permitted capability is called  | `onAudit` / `on_audit`       |
-| `mcp_authz.decision.v1` | A caller is let in or turned away | `onDecision` / `on_decision` |
+| Event                   | Emitted when                                              | Hook                                 |
+| ----------------------- | --------------------------------------------------------- | ------------------------------------ |
+| `mcp_authz.audit.v1`    | A permitted capability is called                          | `onAudit` / `on_audit`               |
+| `mcp_authz.decision.v1` | A caller is let in or turned away                         | `onDecision` / `on_decision`         |
+| `mcp_authz.security.v1` | The proxy hides, withholds or flags what an upstream sent | `onSecurityEvent` (TypeScript proxy) |
 
 Wire both. The audit trail sees calls that happened; the decision log sees the
 refusals — including somebody naming a capability they were never shown, which
@@ -77,6 +78,47 @@ Set the same value in every entry point of one deployment, or a reader cannot
 tell that a refusal and a call came from the same place. Left unset the field is
 absent rather than guessed.
 
+## The security record
+
+`createMcpProxy` holds an upstream to the definitions recorded when its
+permission map was approved, and screens each tool answer. Each time it acts on
+that, `onSecurityEvent` receives one of four events:
+
+| `event`                | When                                                                               |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `definition_changed`   | A tool, prompt or resource is hidden: its definition changed since it was recorded |
+| `instructions_changed` | The upstream's instructions are removed: they differ from the record               |
+| `output_withheld`      | A tool answer that breaks its recorded `outputSchema` is withheld                  |
+| `output_flagged`       | A tool answer addressed to the model is passed on after a notice                   |
+
+```json
+{
+  "type": "mcp_authz.security.v1",
+  "at": "2026-02-01T09:15:04.113Z",
+  "emitter": "cases-prod",
+  "event": "definition_changed",
+  "kind": "tool",
+  "name": "search_cases",
+  "recordedHash": "5f1c…",
+  "liveHash": "a93e…",
+  "severity": "dangerous",
+  "reasons": ["description changed"]
+}
+```
+
+`recordedHash` and `liveHash` are SHA-256 digests of the recorded and the live
+definition as canonical JSON, so key order does not change them. Two proxies
+that see the same change log the same pair, and a hash in the log can be
+matched to a definition you hold. `severity` and `reasons` are what
+`mcp-authz record --check` reports for the same change. `instructions_changed` has no
+`kind` or `name`, and no `recordedHash` when none were recorded. The two
+answer events carry `kind: "tool"`, `name` and the `reason` the log line
+gives.
+
+Each event fires once per change, the first time the proxy sees it, next to the
+warning it logs. `mcp-authz wrap` records the same events through
+OpenTelemetry; see [Trim a server's tools](/mcp-authz/wrap/).
+
 ## Delivery rules
 
 The `attempt` write is awaited and its failure stops the call before it runs.
@@ -87,6 +129,10 @@ your tools. Write locally and ship asynchronously.
 A terminal write happens after the action reached its result, so its failure
 cannot change that result. `onAuditError` / `on_audit_error` receives the event
 and the error, for a retry queue or an operator alert.
+
+`onSecurityEvent` is not awaited. What it reports has already been hidden or
+withheld, so the sink cannot change the outcome, and a slow sink must not hold
+up the request. A sink that throws or rejects is logged with `console.warn`.
 
 <Aside type="tip">
 
@@ -107,7 +153,7 @@ languages. Without a key they leave those identifiers off.
 ```ts
 import { createOtelAuthzSinks } from 'mcp-authz/otel';
 
-const { onAudit, onDecision } = createOtelAuthzSinks({ hashKey: env.AUDIT_HASH_KEY });
+const { onAudit, onDecision, onSecurityEvent } = createOtelAuthzSinks({ hashKey: env.AUDIT_HASH_KEY });
 ```
 
 ```python
@@ -117,6 +163,32 @@ from mcp_authz.otel import create_otel_authz_sinks
 
 sinks = create_otel_authz_sinks(hash_key=os.environ["AUDIT_HASH_KEY"])
 ```
+
+`createOtelSecuritySink()` (also in `createOtelAuthzSinks`) records security
+events with the attribute names
+[autotel-audit](https://www.npmjs.com/package/autotel-audit)'s `securityEvent()`
+uses, so dashboards and alerts built on those pick them up:
+
+| `event`                | `security.event`                | `security.outcome` |
+| ---------------------- | ------------------------------- | ------------------ |
+| `definition_changed`   | `llm.manifest.suspicious`       | `blocked`          |
+| `instructions_changed` | `llm.manifest.suspicious`       | `blocked`          |
+| `output_withheld`      | `llm.output.blocked`            | `blocked`          |
+| `output_flagged`       | `llm.prompt_injection.detected` | `success`          |
+
+`security.category` is `llm`. `security.severity` follows the drift severity
+(`dangerous` is `critical`, `breaking` is `warning`, `additive` is `info`),
+and is `warning` for an answer. The name goes in `security.target_id` and the
+hashes in `security.definition_hash` and `security.recorded_definition_hash`;
+the definitions, reasons and answer text stay off the span. While the request's
+span is recording, the sink adds each finding to it as a span event named for
+its `security.event` and carrying these attributes, so three tools hidden in one
+listing make three events. With no span, or one that has ended before the
+hashes were ready, it writes them to a short `mcp_authz.security` span, a child
+of the ended span and linked to it, so it stays in the request's trace.
+Either way it marks the span to survive tail sampling and adds one to the
+`autotel.security.events` counter with the attributes `event`, `category`,
+`outcome` and `severity`.
 
 You initialise the SDK yourself, once per process or Worker isolate.
 `createTracedFetch()` carries the trace to the upstream when you pass it as the

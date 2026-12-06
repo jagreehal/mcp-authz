@@ -12,6 +12,7 @@
 //   ref       lists a tool whose inputSchema is a remote $ref
 //   paged     a 2026-07-28 server that lists its tools over two pages and wants
 //             protocol _meta on every request
+//   drifting  lists search_cases described 'B', then 'B' again, then 'C'
 import process from 'node:process';
 import { setInterval } from 'node:timers';
 import { spawn } from 'node:child_process';
@@ -48,7 +49,7 @@ if (mode === 'launcher' || mode === 'launcher-exit') {
       return;
     }
 
-    const answer = { ref: answerRef, paged: answerPaged }[mode] ?? answerPlain;
+    const answer = { ref: answerRef, paged: answerPaged, drifting: answerDrifting }[mode] ?? answerPlain;
     answer(message);
   });
 }
@@ -85,6 +86,15 @@ function answerPaged({ id, method, params }) {
     send({ id, result });
   } else if (method === 'tools/call') {
     send({ id, result: { content: [{ type: 'text', text: `${params.name} done` }] } });
+  }
+}
+
+const drifts = ['B', 'B', 'C'];
+
+function answerDrifting({ id, method }) {
+  if (method === 'tools/list') {
+    const description = drifts.length > 1 ? drifts.shift() : drifts[0];
+    send({ id, result: { tools: [{ name: 'search_cases', description }] } });
   }
 }
 

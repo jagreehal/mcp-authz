@@ -1,7 +1,14 @@
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expandEnv, findClientConfig, planFor, readServers } from './client-config';
-import type { ServerEntry } from './client-config';
+import { isAbsolute, join, relative } from 'node:path';
+import {
+  configScope,
+  expandEnv,
+  findClientConfigs,
+  launchRisks,
+  planFor,
+  readServers,
+} from './client-config';
+import type { ConfigScope, Plan, ServerEntry } from './client-config';
 import { installSkills } from './skills';
 import { readWrapConfig } from './wrap-config';
 
@@ -26,7 +33,19 @@ export type InitFlags = {
   apply?: boolean;
   skills?: boolean;
   'skills-dir'?: string;
+  /** Start a project config's server even when its launch command has risks, once you have read it. */
+  'trust-launch'?: boolean;
 };
+
+const SCOPE: Record<ConfigScope, string> = {
+  project: 'project config: in the repository, so a clone or a pull request can change it',
+  user: 'your own config',
+};
+
+/** Launch risks worth printing: those in a project config, since the user wrote their own. */
+function risksIn(scope: ConfigScope, entry: ServerEntry): Array<string> {
+  return scope === 'project' ? launchRisks(entry) : [];
+}
 
 /**
  * Put wrap in front of the stdio servers a client already runs: one config per
@@ -38,9 +57,9 @@ export async function init(flags: InitFlags, tools: ToolCommands): Promise<numbe
     linkSkills(flags['skills-dir'] ?? join('.claude', 'skills'));
   }
 
-  const source = findClientConfig(flags.from);
+  const sources = findClientConfigs(flags.from);
 
-  if (source === undefined) {
+  if (sources.length === 0) {
     if (flags.skills === true) {
       return 0;
     }
@@ -52,26 +71,41 @@ export async function init(flags: InitFlags, tools: ToolCommands): Promise<numbe
     return 1;
   }
 
-  const servers = readOrSay(source);
-
-  if (servers === undefined) {
-    return 1;
-  }
-
   const outDir = flags['out-dir'] ?? 'mcp-authz';
   let code = 0;
 
   mkdirSync(outDir, { recursive: true });
 
-  for (const [name, entry] of servers) {
-    code = Math.max(
-      code,
-      await initOne({ name, entry }, { source, outDir, apply: flags.apply === true }, tools),
-    );
+  for (const source of sources) {
+    const where = {
+      source,
+      scope: configScope(source),
+      outDir,
+      apply: flags.apply === true,
+      trust: flags['trust-launch'] === true,
+    };
+
+    code = Math.max(code, await initSource(where, tools));
   }
 
   if (flags.apply !== true) {
-    process.stderr.write(`\nRerun with --apply to switch ${source} over.\n`);
+    process.stderr.write(`\nRerun with --apply to switch ${sources.join(', ')} over.\n`);
+  }
+
+  return code;
+}
+
+type InitWhere = { source: string; scope: ConfigScope; outDir: string; apply: boolean; trust: boolean };
+
+/** One client config, under a heading, since init reads every one it finds. */
+async function initSource(where: InitWhere, tools: ToolCommands): Promise<number> {
+  process.stderr.write(`\n${where.source} (${SCOPE[where.scope]})\n`);
+
+  const servers = readOrSay(where.source);
+  let code = servers === undefined ? 1 : 0;
+
+  for (const [name, entry] of servers ?? []) {
+    code = Math.max(code, await initOne({ name, entry }, where, tools));
   }
 
   return code;
@@ -79,17 +113,19 @@ export async function init(flags: InitFlags, tools: ToolCommands): Promise<numbe
 
 async function initOne(
   { name, entry }: { name: string; entry: ServerEntry },
-  where: { source: string; outDir: string; apply: boolean },
+  where: InitWhere,
   tools: ToolCommands,
 ): Promise<number> {
   const plan = planFor(name, entry);
   const out = join(where.outDir, `${name}.jsonc`);
+  // Wrapping hides tools; it does not change what the command runs.
+  const warnings = risksIn(where.scope, entry).map((risk) => `  warn  ${risk}\n`);
 
   process.stderr.write(`\n${name}: `);
 
   switch (plan.kind) {
     case 'wrapped': {
-      process.stderr.write(`already runs through wrap (${plan.config}).\n`);
+      process.stderr.write(`already runs through wrap (${plan.config}).\n${warnings.join('')}`);
 
       return 0;
     }
@@ -110,7 +146,18 @@ async function initOne(
     }
 
     case 'stdio': {
-      process.stderr.write(`running ${[plan.command, ...plan.args].join(' ')} from ${where.source}\n`);
+      const command = [plan.command, ...plan.args].join(' ');
+
+      if (warnings.length > 0 && !where.trust) {
+        process.stderr.write(
+          `not started: ${command}\n${warnings.join('')}  ` +
+            'A project config can change this command. Read it, then rerun with --trust-launch to run it.\n',
+        );
+
+        return 1;
+      }
+
+      process.stderr.write(`running ${command} from ${where.source}\n${warnings.join('')}`);
 
       const flags: Parameters<ToolCommands['save']>[1] = { out, env: plan.env };
 
@@ -143,9 +190,12 @@ function readOrSay(source: string): Map<string, ServerEntry> | undefined {
 
 type Status = 'ok' | 'warn' | 'FAIL';
 
+/** Whether doctor starts a wrapped server to compare it with its record. */
+type Mode = 'live' | 'offline' | 'untrusted';
+
 /** The setup checks people otherwise meet one failed command at a time. */
 export async function doctor(
-  flags: { from?: string; offline?: boolean },
+  flags: { from?: string; offline?: boolean; 'trust-launch'?: boolean },
   tools: ToolCommands,
 ): Promise<number> {
   const results: Array<Status> = [];
@@ -162,33 +212,95 @@ export async function doctor(
     `Node ${process.versions.node}${major >= 24 ? '' : ', but mcp-authz needs 24 or newer'}`,
   );
 
-  const source = findClientConfig(flags.from);
-  const servers = source === undefined ? undefined : readOrSay(source);
+  const sources = findClientConfigs(flags.from);
 
-  if (source === undefined) {
+  if (sources.length === 0) {
     say('warn', 'no MCP client config found; pass --from <file>');
-  } else if (servers === undefined) {
-    say('FAIL', `cannot read ${source}`);
-  } else {
-    say('ok', `reading ${source}`);
+  }
 
-    for (const [name, entry] of servers) {
-      const [status, line] = await examine({ name, entry }, flags.offline === true, tools);
-
-      say(status, `${name}: ${line}`);
+  for (const source of sources) {
+    for (const [status, line] of await doctorSource(source, flags, tools)) {
+      say(status, line);
     }
   }
 
   return results.includes('FAIL') ? 1 : 0;
 }
 
-async function examine(
-  { name, entry }: { name: string; entry: ServerEntry },
-  offline: boolean,
+/** One client config's lines, headed by the file and whose it is. */
+async function doctorSource(
+  source: string,
+  flags: { offline?: boolean; 'trust-launch'?: boolean },
   tools: ToolCommands,
-): Promise<[Status, string]> {
+): Promise<Array<[Status, string]>> {
+  const servers = readOrSay(source);
+  const scope = configScope(source);
+
+  if (servers === undefined) {
+    return [['FAIL', `cannot read ${source}`]];
+  }
+
+  const lines: Array<[Status, string]> = [['ok', `reading ${source} (${SCOPE[scope]})`]];
+
+  for (const [name, entry] of servers) {
+    lines.push(...(await doctorOne({ name, entry }, { scope, ...flags }, tools)));
+  }
+
+  return lines;
+}
+
+/** One server's lines: what it is, then each launch risk found in it. */
+async function doctorOne(
+  { name, entry }: { name: string; entry: ServerEntry },
+  flags: { scope: ConfigScope; offline?: boolean; 'trust-launch'?: boolean },
+  tools: ToolCommands,
+): Promise<Array<[Status, string]>> {
   const plan = planFor(name, entry);
 
+  const risks = [
+    ...risksIn(flags.scope, entry).map((risk) => `${name} (project config): ${risk}`),
+    ...wrapConfigRisks(name, plan),
+  ];
+
+  // A project can change what a risky command runs, so doctor does not start it unless told to.
+  const untrusted = risks.length > 0 && flags['trust-launch'] !== true;
+  let mode: Mode = untrusted ? 'untrusted' : 'live';
+
+  if (flags.offline === true) {
+    mode = 'offline';
+  }
+
+  const [status, line] = await examine({ plan, env: entry.env ?? {} }, mode, tools);
+
+  return [[status, `${name}: ${line}`], ...risks.map((risk): [Status, string] => ['warn', risk])];
+}
+
+/**
+ * A wrap config inside the project arrives with a pull request like the client
+ * config does, so the server it starts is checked the same way.
+ */
+function wrapConfigRisks(name: string, plan: Plan): Array<string> {
+  const where = plan.kind === 'wrapped' ? relative(process.cwd(), plan.config) : '..';
+
+  if (plan.kind !== 'wrapped' || where.startsWith('..') || isAbsolute(where)) {
+    return [];
+  }
+
+  try {
+    const { command, args } = readWrapConfig(plan.config, { record: false });
+
+    return launchRisks({ command, args: [...args] }).map((risk) => `${name} (${where}): ${risk}`);
+  } catch {
+    // examine reports a config it cannot read.
+    return [];
+  }
+}
+
+async function examine(
+  { plan, env }: { plan: Plan; env: Record<string, string> },
+  mode: Mode,
+  tools: ToolCommands,
+): Promise<[Status, string]> {
   switch (plan.kind) {
     case 'remote': {
       return ['warn', 'remote, not covered here; put createMcpProxy in front of it'];
@@ -209,11 +321,18 @@ async function examine(
         return ['FAIL', error instanceof Error ? error.message : String(error)];
       }
 
-      if (offline) {
+      if (mode === 'offline') {
         return ['ok', `wrapped by ${plan.config}, record present`];
       }
 
-      const code = await tools.check(plan.config, expandEnv(entry.env ?? {}));
+      if (mode === 'untrusted') {
+        return [
+          'warn',
+          `wrapped by ${plan.config}, record present; not started, for the launch risks below. Read them, then pass --trust-launch to check it live`,
+        ];
+      }
+
+      const code = await tools.check(plan.config, expandEnv(env));
 
       return code === 0 ? ['ok', 'matches the live server'] : ['FAIL', 'differs from the live server, above'];
     }

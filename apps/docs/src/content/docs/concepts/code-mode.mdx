@@ -1,0 +1,61 @@
+---
+title: Code mode
+description: Let a model script your tools without turning permission to run a script into permission to call everything.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Code mode gives the model one `execute` tool and lets it write TypeScript
+that calls your other tools. It saves context and round trips. It also
+raises a risk: if the script can call any tool, then anyone allowed to call
+`execute` can reach everything.
+
+mcp-authz needs no code-mode feature to prevent this. Put the code-mode layer
+**on top of the server built for one caller**. That way every call the script
+makes goes through the same gate as a direct call.
+
+```ts
+const tools = server(definitions, { name: 'acme', version: '1.0.0', onAudit, onApproval });
+
+createMcpFetch({
+  resourceServerUrl,
+  oauthMetadata,
+  policy,
+  // The wrapper hides the tool list, so hand it over for the boot-time check.
+  permissions: tools.permissions,
+  createServer: (principal) => yourCodeMode(tools(principal)),
+});
+```
+
+`yourCodeMode` connects an MCP client to the server it receives and exposes
+that server's tools to the script. In tests this can be an in-memory client.
+In production, run the script in a real sandbox such as QuickJS or a Worker.
+
+## What each call still gets
+
+- **Discovery.** The server built for a caller registers only the tools they
+  may use, so a script cannot name the others. `tools.delete_case` is
+  `undefined` for a reader. Filtering generated type declarations would not
+  be enough. Leaving the tool off the server is.
+- **Approval.** `approval` runs your `onApproval` callback on the server, in
+  the middle of the script. The code-mode layer and the client need no support
+  for it.
+- **Audit.** Each call gets its own audit event, with its own `callId`,
+  under the caller's identity rather than "the script".
+
+<Aside type="caution" title="What moves">
+  The HTTP layer now sees only `tools/call execute`. Per-tool scope requirements (`capabilityScopes`) and
+  `onDecision` events for individual tools no longer fire for calls made inside a script. A tool the caller
+  cannot use is simply missing from the script, and no decision event is emitted for it. Grant `execute` the
+  scopes that any tool behind it needs.
+</Aside>
+
+## Off-the-shelf code-mode libraries
+
+Any library that wraps an MCP server or client works this way. Check which
+SDK it targets: mcp-authz builds servers with `@modelcontextprotocol/server`
+v2, and `@cloudflare/codemode` (0.5) expects the v1 `@modelcontextprotocol/sdk`.
+Until one of them moves, connect them through an MCP client instead of passing
+the server object directly.
+
+The behaviour above is pinned by `packages/mcp-authz/src/codemode.story.test.ts`.

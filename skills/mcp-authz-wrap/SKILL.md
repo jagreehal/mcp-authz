@@ -42,7 +42,8 @@ negotiates the protocol version, so 2025 and 2026-07-28 servers both work.
 }
 ```
 
-The client entry runs `npx -y mcp-authz wrap /abs/path/cases.jsonc`.
+The client entry runs `npx -y mcp-authz@<version> wrap /abs/path/cases.jsonc`,
+pinned to the mcp-authz version that wrote it.
 Credentials go in that entry's `env`, never in the JSONC file.
 
 ## Core Patterns

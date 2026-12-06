@@ -1,13 +1,15 @@
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Client, deserializeMessage } from '@modelcontextprotocol/client';
+import { INVALID_SPAN_CONTEXT, metrics, trace } from '@opentelemetry/api';
+import type { Attributes } from '@opentelemetry/api';
 import type { Transport } from '@modelcontextprotocol/client';
 import { story } from 'executable-stories-vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Definition } from './definitions';
-import { wrap } from './wrap';
-import type { WrapOptions } from './wrap';
+import { NO_AUTOTEL, startTelemetry, wrap } from './wrap';
+import type { TelemetryOptions, WrapOptions } from './wrap';
 
 /**
  * `wrap` in front of a real stdio server, driven by a real SDK client. The only
@@ -153,6 +155,98 @@ describe('wrap', () => {
     expect(log()).toContain('hid search_cases: its inputSchema changed since you approved it');
   });
 
+  it('sends a hidden changed tool to OpenTelemetry as a security event', async ({ task }) => {
+    story.init(task, { tags: ['wrap', 'security', 'otel'], covers: ['src/wrap.ts', 'src/otel.ts'] });
+
+    story.given('an OpenTelemetry SDK is registered, and search_cases was approved with other words');
+    const attributes: Attributes = {};
+    const span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+    vi.spyOn(span, 'setAttributes').mockImplementation((attrs) => {
+      Object.assign(attributes, attrs);
+
+      return span;
+    });
+    const tracer = trace.getTracer('test');
+    vi.spyOn(tracer, 'startSpan').mockReturnValue(span);
+    vi.spyOn(trace, 'getTracer').mockReturnValue(tracer);
+    const counted: Array<Attributes | undefined> = [];
+    const meter = metrics.getMeter('test');
+    const counter = meter.createCounter('test');
+    vi.spyOn(meter, 'createCounter').mockReturnValue(counter);
+    vi.spyOn(counter, 'add').mockImplementation((_, attrs) => {
+      counted.push(attrs);
+    });
+    vi.spyOn(metrics, 'getMeter').mockReturnValue(meter);
+
+    const { client } = await connect({
+      allow: ['search_cases'],
+      pinned: new Map<string, Definition>([
+        ['search_cases', { name: 'search_cases', description: 'Approved words' }],
+      ]),
+    });
+
+    story.when('the client lists tools');
+    expect((await client.listTools()).tools).toEqual([]);
+
+    story.then('a span carries the change under the names autotel-audit uses, with hashes and no definition');
+    await vi.waitFor(() => expect(attributes['security.event']).toBe('llm.manifest.suspicious'));
+    story.json({ label: 'Span attributes', value: attributes });
+    expect(attributes).toMatchObject({
+      'security.category': 'llm',
+      'security.outcome': 'blocked',
+      'security.severity': 'critical',
+      'security.target_id': 'search_cases',
+      'security.definition_hash': expect.stringMatching(/^[0-9a-f]{64}$/),
+      'security.recorded_definition_hash': expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(counted).toEqual([
+      { event: 'llm.manifest.suspicious', category: 'llm', outcome: 'blocked', severity: 'critical' },
+    ]);
+    vi.restoreAllMocks();
+  });
+
+  it('reports each new definition of a changed tool once, however often it is listed', async ({ task }) => {
+    story.init(task, { tags: ['wrap', 'security', 'otel'], covers: ['src/wrap.ts'] });
+
+    story.given('search_cases approved as A, and a server that describes it as B, B again, then C');
+    const counted: Array<Attributes | undefined> = [];
+    const meter = metrics.getMeter('test');
+    const counter = meter.createCounter('test');
+    vi.spyOn(meter, 'createCounter').mockReturnValue(counter);
+    vi.spyOn(counter, 'add').mockImplementation((_, attrs) => {
+      counted.push(attrs);
+    });
+    vi.spyOn(metrics, 'getMeter').mockReturnValue(meter);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const answers: Array<string> = [];
+    output.on('data', (chunk: Buffer) => answers.push(...chunk.toString('utf8').split('\n').filter(Boolean)));
+    let log = '';
+
+    const exited = wrap(
+      {
+        command: process.execPath,
+        args: [RAW, 'drifting'],
+        pinned: new Map([['search_cases', { name: 'search_cases', description: 'A' }]]),
+      },
+      { input, output, log: (line) => (log += `${line}\n`) },
+    );
+
+    story.when('the client lists tools three times');
+
+    for (const id of [1, 2, 3]) {
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' })}\n`);
+      await vi.waitFor(() => expect(answers).toHaveLength(id));
+    }
+
+    story.then('B and C each raise one event and one log line; the repeated B raises none');
+    await vi.waitFor(() => expect(counted).toHaveLength(2));
+    expect(log.match(/hid search_cases/g)).toHaveLength(2);
+    input.end();
+    await exited;
+    vi.restoreAllMocks();
+  });
+
   it('checks a definition before a call made without listing first', async ({ task }) => {
     story.init(task, { tags: ['wrap', 'security'], covers: ['src/wrap.ts'] });
 
@@ -268,6 +362,124 @@ describe('wrap', () => {
     expect(log).not.toContain('upstream ran');
     input.end();
     await exited;
+  });
+
+  it('says once how to add autotel when an endpoint is set without it, and wraps anyway', async ({
+    task,
+  }) => {
+    story.init(task, { tags: ['wrap', 'otel', 'dx'], covers: ['src/wrap.ts'] });
+
+    story.given('an OTLP endpoint in the environment and no autotel to load');
+    const logged: Array<string> = [];
+    const loads: Array<string> = [];
+
+    const missing = async ({ service }: TelemetryOptions) => {
+      loads.push(service);
+      throw Object.assign(new Error("Cannot find package 'autotel'"), { code: 'ERR_MODULE_NOT_FOUND' });
+    };
+
+    const flush = await startTelemetry(
+      { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' },
+      (line) => logged.push(line),
+      missing,
+    );
+
+    story.when('wrap runs and the client lists tools');
+    const { client } = await connect({ deny: ['delete_case'] });
+    const { tools } = await client.listTools();
+    await flush();
+
+    story.then('the hint is logged once and the wrap still serves the client');
+    expect(loads).toEqual(['mcp-authz-wrap']);
+    expect(logged).toEqual([NO_AUTOTEL]);
+    expect(tools.map((t) => t.name).toSorted()).toEqual(['search_cases', 'update_case']);
+  });
+
+  it('starts and flushes telemetry only when an endpoint is set', async ({ task }) => {
+    story.init(task, { tags: ['wrap', 'otel'], covers: ['src/wrap.ts'] });
+
+    story.given('a loader that records what it starts and flushes');
+    const events: Array<string> = [];
+
+    const load = async ({ service }: TelemetryOptions) => {
+      events.push(`start ${service}`);
+
+      return async () => {
+        events.push('flush');
+      };
+    };
+
+    story.when('wrap starts without an endpoint, then with a traces endpoint and a service name');
+    await (
+      await startTelemetry({}, () => {}, load)
+    )();
+    await (
+      await startTelemetry(
+        { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://x', OTEL_SERVICE_NAME: 'cases' },
+        () => {},
+        load,
+      )
+    )();
+
+    story.then('only the second starts autotel, under that name, and flushes it');
+    expect(events).toEqual(['start cases', 'flush']);
+  });
+
+  it('tells autotel where each signal goes, as the OTLP variables say', async ({ task }) => {
+    story.init(task, { tags: ['wrap', 'otel'], covers: ['src/wrap.ts'] });
+
+    story.given('a loader that records the options autotel would be started with');
+    const started: Array<TelemetryOptions['destinations']> = [];
+
+    const load = async ({ destinations }: TelemetryOptions) => {
+      started.push(destinations);
+
+      return async () => {};
+    };
+
+    story.when('wrap starts with only a traces endpoint, then with a base endpoint and headers');
+    await startTelemetry(
+      {
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'https://otel.example.com/custom/v1/traces',
+        OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-key=traces',
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: '',
+      },
+      () => {},
+      load,
+    );
+    await startTelemetry(
+      { OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example.com/', OTEL_EXPORTER_OTLP_HEADERS: 'x-key=all' },
+      () => {},
+      load,
+    );
+
+    story.then(
+      'a signal endpoint is used as written, and the base gets /v1/<signal> with the shared headers',
+    );
+    expect(started).toEqual([
+      [
+        {
+          endpoint: 'https://otel.example.com/custom/v1/traces',
+          headers: 'x-key=traces',
+          protocol: 'http/protobuf',
+          signals: ['traces'],
+        },
+      ],
+      [
+        {
+          endpoint: 'https://otel.example.com/v1/traces',
+          headers: 'x-key=all',
+          protocol: 'http/protobuf',
+          signals: ['traces'],
+        },
+        {
+          endpoint: 'https://otel.example.com/v1/metrics',
+          headers: 'x-key=all',
+          protocol: 'http/protobuf',
+          signals: ['metrics'],
+        },
+      ],
+    ]);
   });
 
   it('exits non-zero, saying why, when the upstream cannot start', async ({ task }) => {

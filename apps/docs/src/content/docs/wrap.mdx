@@ -63,7 +63,7 @@ library.
      "mcpServers": {
        "cases": {
          "command": "npx",
-         "args": ["-y", "mcp-authz", "wrap", "/Users/you/mcp/cases.jsonc"],
+         "args": ["-y", "mcp-authz@0.9.0", "wrap", "/Users/you/mcp/cases.jsonc"],
          "env": { "CASES_API_KEY": "your-api-key" }
        }
      }
@@ -95,14 +95,34 @@ npx -y mcp-authz init --apply    # and switch the client config over to wrap
 npx -y mcp-authz doctor          # which servers run bare, and whether wrapped ones still match
 ```
 
-`init` reads the first of `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`
-and Claude Desktop's config (or `--from <file>`), and runs `tools --out` for
-each stdio server, with the `env` the client config gives it. A remote server is
+`init` reads each of `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`
+and Claude Desktop's config that exists (or only `--from <file>`), under a
+heading per file, and runs `tools --out` for each stdio server, with the `env`
+the client config gives it. The entries it writes pin `mcp-authz` to the
+version that wrote them, such as `mcp-authz@0.9.0`. A remote server is
 listed with the way to cover it, since `wrap` cannot sit in front of a URL.
 `--apply` changes only how each server starts; its `env` and other settings
 stay. `init` skips a server named under both `mcpServers` and `servers`:
 keep one, then run it again. `doctor` exits 1 when a wrapped server's config or record is missing or,
 unless `--offline`, when the server no longer matches it.
+
+A project config is part of the repository, so a clone or a pull request can
+change what it starts. For a project config, `doctor` and `init` warn about
+launch commands worth a look: a shell given a command line (`bash -c`,
+`npx -c`), inline code (`node -e`), a module loaded before the server's own
+code (`node --import`, `--require`, `--loader`, `bun --preload`), a package
+run without a pinned version (`npx pkg`, `npm exec`, `bun x`, `yarn dlx`,
+`pnpm dlx` or `uvx` rather than `npx pkg@1.2.3`), an `env` entry that loads
+code into the runtime (`NODE_OPTIONS=--require`, `LD_PRELOAD`, `PYTHONPATH`),
+and shell syntax in an argument. They check entries that already run through
+`wrap` the same way, and `doctor` also checks the server a wrap config starts
+when that file sits inside the project. Wrapping a server hides tools; it does
+not make its launch command safe. Claude Desktop's config is your own, so its
+servers are not checked.
+
+Neither command starts a project server with a launch risk. `init` skips it
+and `doctor` skips the live check, and both print the command. Read it, then
+rerun with `--trust-launch` to start it.
 
 ## When the server changes
 
@@ -253,6 +273,91 @@ Both cases are logged in the server log.
   key scoped to what you need, approval for destructive tools (`approval` in `authz()` and `gate()`), and an
   audit trail.
 </Aside>
+
+## Send what it hides to OpenTelemetry
+
+Each hidden changed tool, removed instructions, withheld answer and flagged
+answer is also recorded through the OpenTelemetry API, as a span named
+`mcp_authz.security` and a count on `autotel.security.events`. The names match
+[autotel-audit](https://www.npmjs.com/package/autotel-audit)'s security events:
+
+| What `wrap` did              | `security.event`                | `security.outcome` |
+| ---------------------------- | ------------------------------- | ------------------ |
+| hid a changed tool           | `llm.manifest.suspicious`       | `blocked`          |
+| removed changed instructions | `llm.manifest.suspicious`       | `blocked`          |
+| withheld an answer           | `llm.output.blocked`            | `blocked`          |
+| flagged an answer            | `llm.prompt_injection.detected` | `success`          |
+
+`security.category` is `llm`. A changed definition carries `security.target_id`
+(the tool name), `security.definition_hash` and
+`security.recorded_definition_hash` (SHA-256 of each definition), and a
+`security.severity` from its worst change: `critical` for dangerous,
+`warning` for breaking, `info` for additive. The definitions and the answer
+text never go on the span.
+
+Each export names its source with `service.name`, `service.version` (the
+mcp-authz version), `host.name` and `deployment.environment`, plus anything
+you set in `OTEL_RESOURCE_ATTRIBUTES` and the region or commit autotel reads
+from a cloud host's variables. `wrap` does not export its command line, the
+server's arguments or the executable path, since an argument can hold a
+password. Spans and diagnostics never go to stdout, which carries the MCP
+messages: `AUTOTEL_DEBUG` is ignored, and `OTEL_LOG_LEVEL` diagnostics go to
+stderr with `wrap`'s other log lines.
+
+Nothing is sent until you set `OTEL_EXPORTER_OTLP_ENDPOINT` (or
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and
+[autotel](https://www.npmjs.com/package/autotel) is installed next to
+`mcp-authz`. `wrap` then starts autotel itself and flushes it before it
+exits. Add autotel to the `npx` command, pinned like `mcp-authz` so `doctor`
+finds nothing unpinned, and the endpoint to the server's `env` in your client
+config:
+
+```json
+{
+  "mcpServers": {
+    "cases": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "-p",
+        "mcp-authz@0.9.0",
+        "-p",
+        "autotel@9.9.0",
+        "mcp-authz",
+        "wrap",
+        "/Users/you/mcp/cases.jsonc"
+      ],
+      "env": {
+        "CASES_API_KEY": "your-api-key",
+        "OTEL_SERVICE_NAME": "cases-mcp",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.example.com"
+      }
+    }
+  }
+}
+```
+
+`wrap` reads the OTLP variables the way the OpenTelemetry spec describes:
+`OTEL_EXPORTER_OTLP_ENDPOINT` is a base that gets `/v1/traces` and
+`/v1/metrics` appended, a signal's own endpoint such as
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is used as written, and
+`OTEL_EXPORTER_OTLP_HEADERS` (or the signal's own `_HEADERS`) is sent with
+each export.
+
+`OTEL_EXPORTER_OTLP_PROTOCOL`, or a signal's own
+`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` or `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`,
+picks the format: `http/protobuf` (the default), `http/json` or `grpc`. Over
+gRPC the base endpoint is used as written, with no `/v1/<signal>` path, so point
+it at the collector's gRPC port, usually 4317. Each protocol needs its
+OpenTelemetry exporter package next to autotel, such as
+`@opentelemetry/exporter-trace-otlp-grpc`. When one is missing, or the protocol
+is not one of the three, `wrap` logs one line naming what to fix and skips
+that signal.
+
+`OTEL_SERVICE_NAME` is optional and defaults to `mcp-authz-wrap`. With an
+endpoint set and no autotel, `wrap` logs one line saying how to add it and runs
+without exporting. The server inherits `wrap`'s environment, so an
+instrumented server sees the same `OTEL_*` variables.
 
 ## Quick trial without a file
 

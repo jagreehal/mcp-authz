@@ -81,10 +81,14 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/node": "^2.0.0"
+    "@modelcontextprotocol/node": "^2.0.0",
+    "autotel": "^9.0.0"
   },
   "peerDependenciesMeta": {
     "@modelcontextprotocol/node": {
+      "optional": true
+    },
+    "autotel": {
       "optional": true
     }
   },
@@ -93,6 +97,7 @@
     "@types/node": "^26.6.11",
     "@typescript/native": "npm:typescript@^7.0.2",
     "ajv": "^8.20.0",
+    "autotel": "^9.9.0",
     "executable-stories-vitest": "9.2.0",
     "tsdown": "^0.23.8",
     "typescript": "npm:@typescript/typescript6@^6.0.2",

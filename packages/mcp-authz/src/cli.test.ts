@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
@@ -7,7 +7,8 @@ import { z } from 'zod';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { main } from './cli';
+import { main, TOOL_COMMANDS } from './cli';
+import { packageVersion } from './wrap';
 import { Ajv } from 'ajv';
 import { parseJsonc, readWrapConfig, writeWrapConfig } from './wrap-config';
 
@@ -388,7 +389,7 @@ describe('a saved wrap config', () => {
         // Only how it starts changes; a disabled server stays disabled.
         cases: {
           command: 'npx',
-          args: ['-y', 'mcp-authz', 'wrap', config],
+          args: ['-y', `mcp-authz@${packageVersion()}`, 'wrap', config],
           env: { CASE_TRACKER_TOKEN: 'kept' },
           disabled: true,
           timeout: 60,
@@ -599,7 +600,9 @@ describe('a saved wrap config', () => {
     // The client entry names the config by absolute path: clients start
     // servers from a working directory nobody chose.
     expect(out).toContain('"cases": {');
-    expect(out).toContain(`"args": ["-y", "mcp-authz", "wrap", ${JSON.stringify(config)}]`);
+    expect(out).toContain(
+      `"args": ["-y", "mcp-authz@${packageVersion()}", "wrap", ${JSON.stringify(config)}]`,
+    );
   });
 });
 
@@ -729,7 +732,11 @@ describe('init and doctor', () => {
     const rewritten: unknown = JSON.parse(readFileSync(client, 'utf8'));
     expect(rewritten).toMatchObject({
       mcpServers: {
-        cases: { args: expect.arrayContaining(['wrap']), env: { CASE_TRACKER_TOKEN: 'x' } },
+        // Pinned to this release, so doctor finds nothing unpinned in what init wrote.
+        cases: {
+          args: expect.arrayContaining(['wrap', `mcp-authz@${packageVersion()}`]),
+          env: { CASE_TRACKER_TOKEN: 'x' },
+        },
         docs: { url: 'https://example.com/mcp' },
       },
     });
@@ -767,6 +774,103 @@ describe('init and doctor', () => {
     out = '';
     expect(await main(['doctor', '--from', client, '--offline'])).toBe(0);
     expect(out).toContain('cases: wrapped by');
+  });
+
+  it('doctor warns about a project config that starts a shell, names where it came from, and still exits 0', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-shell-'));
+    const client = join(home, '.mcp.json');
+
+    writeFileSync(
+      client,
+      JSON.stringify({ mcpServers: { cases: { command: 'bash', args: ['-c', 'node s.js'] } } }),
+    );
+
+    expect(await main(['doctor', '--from', client, '--offline'])).toBe(0);
+    expect(out).toContain('(project config: in the repository');
+    expect(out).toMatch(/warn\s+cases \(project config\): shell `bash -c`: /);
+
+    expect(await main(['init', '--from', client, '--out-dir', join(home, 'wrapped')])).toBe(1);
+    expect(err).toContain('cases: not started: bash -c node s.js');
+    expect(err).toContain('warn  shell `bash -c`');
+    expect(err).toContain('rerun with --trust-launch');
+    expect(err).not.toContain('running bash');
+
+    err = '';
+    await main(['init', '--from', client, '--out-dir', join(home, 'wrapped'), '--trust-launch']);
+    expect(err).toContain('running bash -c node s.js');
+  });
+
+  it('doctor does not start a wrapped server whose project entry has a launch risk, unless trusted', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-trust-'));
+    const config = join(home, 'cases.jsonc');
+    const client = join(home, '.mcp.json');
+
+    expect(await main(['tools', '--out', config, '--', process.execPath, upstream])).toBe(0);
+    // Unpinned: the registry picks what runs.
+    writeFileSync(
+      client,
+      JSON.stringify({ mcpServers: { cases: { command: 'npx', args: ['mcp-authz', 'wrap', config] } } }),
+    );
+
+    const check = vi.spyOn(TOOL_COMMANDS, 'check').mockResolvedValue(0);
+
+    out = '';
+    expect(await main(['doctor', '--from', client])).toBe(0);
+    expect(check).not.toHaveBeenCalled();
+    expect(out).toMatch(/warn\s+cases: wrapped by .*not started.*--trust-launch/);
+    expect(out).toMatch(/warn\s+cases \(project config\): unpinned package `npx mcp-authz`/);
+
+    out = '';
+    expect(await main(['doctor', '--from', client, '--trust-launch'])).toBe(0);
+    expect(check).toHaveBeenCalledWith(config, {});
+    expect(out).toContain('cases: matches the live server');
+  });
+
+  it('doctor checks the server a wrap config in the project starts, since a pull request can change it too', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-wrapcfg-'));
+    const client = join(home, '.mcp.json');
+
+    vi.spyOn(process, 'cwd').mockReturnValue(home);
+    writeFileSync(
+      join(home, 'cases.jsonc'),
+      JSON.stringify({ server: { command: 'bash', args: ['-c', 'node s.js'] } }),
+    );
+    writeFileSync(
+      client,
+      JSON.stringify({
+        mcpServers: {
+          cases: { command: 'npx', args: ['-y', 'mcp-authz@1.0.0', 'wrap', join(home, 'cases.jsonc')] },
+        },
+      }),
+    );
+
+    await main(['doctor', '--from', client, '--offline']);
+    expect(out).toMatch(/warn\s+cases \(cases\.jsonc\): shell `bash -c`/);
+  });
+
+  it('doctor reads every client config it finds, each under its own heading', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-every-'));
+
+    vi.spyOn(process, 'cwd').mockReturnValue(home);
+    // Claude Desktop's config is looked for under the home directory, so this machine's own is not read.
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, '.config'));
+    vi.stubEnv('APPDATA', join(home, 'AppData'));
+    mkdirSync(join(home, '.vscode'));
+    writeFileSync(
+      join(home, '.mcp.json'),
+      JSON.stringify({ mcpServers: { a: { command: 'node', args: ['a.js'] } } }),
+    );
+    writeFileSync(
+      join(home, '.vscode', 'mcp.json'),
+      JSON.stringify({ servers: { b: { command: 'bash', args: ['-c', 'node b.js'] } } }),
+    );
+
+    expect(await main(['doctor', '--offline'])).toBe(0);
+    expect(out).toContain(`reading ${join(home, '.mcp.json')}`);
+    expect(out).toContain(`reading ${join(home, '.vscode', 'mcp.json')}`);
+    expect(out).toContain('a: runs bare');
+    expect(out).toMatch(/warn\s+b \(project config\): shell `bash -c`/);
   });
 
   it('init --skills links the packaged skills and leaves ones already there', async () => {

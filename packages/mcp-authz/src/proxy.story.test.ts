@@ -11,6 +11,7 @@ import type { Definition } from './definitions';
 import type { AuditEvent, AuditSink } from './tools';
 import type { UpstreamConfig } from './upstream';
 import type { McpProxyOptions } from './proxy';
+import type { McpAuthzSecurityEvent } from './security-event';
 import { recordCapabilities } from './testing';
 
 const UPSTREAM = new URL('https://upstream.vendor.com/mcp');
@@ -192,6 +193,7 @@ function proxyFixture(options: {
   fail?: string;
   timeoutMs?: number;
   onAudit?: AuditSink;
+  security?: Pick<McpProxyOptions, 'onSecurityEvent'>;
   bearer?: UpstreamConfig<'cases:read' | 'cases:write'>['bearer'];
 }) {
   const upstreamHandler = createMcpHandler(
@@ -291,6 +293,7 @@ function proxyFixture(options: {
     definitions: options.definitions ?? DEFINITIONS,
     resourceUris: options.resourceUris ?? RESOURCE_URIS,
     upstream,
+    ...options.security,
   };
 
   if (options.maxRequestBytes !== undefined) {
@@ -507,12 +510,38 @@ describe('createMcpProxy', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     story.given('search_cases was priced as "Find cases", and the upstream has since rewritten it');
-    const { proxy, upstreamCalls } = proxyFixture({ rugPull: true });
+    const events: Array<McpAuthzSecurityEvent> = [];
+
+    const { proxy, upstreamCalls } = proxyFixture({
+      rugPull: true,
+      security: {
+        onSecurityEvent: (event) => {
+          events.push(event);
+        },
+      },
+    });
+
     const client = await connect(proxy, await token('dana@acme.com'));
 
     story.then('the reader is not shown it, though their permission covers it');
     expect((await catalogueOf(client)).tools).toEqual(['get_case']);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('hid search_cases: its description changed'));
+
+    story.and('onSecurityEvent receives the change, with a hash of each definition and how much it matters');
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    const [event] = events;
+    story.json({ label: 'Security event', value: event });
+    expect(event).toMatchObject({
+      type: 'mcp_authz.security.v1',
+      event: 'definition_changed',
+      kind: 'tool',
+      name: 'search_cases',
+      recordedHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      liveHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      severity: 'dangerous',
+      reasons: ['description changed'],
+    });
+    expect(event?.event === 'definition_changed' && event.recordedHash !== event.liveHash).toBe(true);
 
     story.and('a call naming it anyway never reaches the upstream');
     const before = upstreamCalls();
