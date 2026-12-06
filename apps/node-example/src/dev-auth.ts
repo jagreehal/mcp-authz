@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { exportJWK, generateKeyPair, importJWK, SignJWT, type JWK } from 'jose';
+import { exportJWK, generateKeyPair, importJWK, SignJWT } from 'jose';
+import type { JWK, JWTPayload } from 'jose';
+import { z } from 'zod';
 
 /**
  * A stand-in authorization server, for local development only.
@@ -20,12 +22,19 @@ const KEYS_FILE = fileURLToPath(new URL('../.dev-auth.json', import.meta.url));
 
 type DevKeys = { privateJwk: JWK; publicJwk: JWK };
 
+// jose checks the key material itself; this only confirms the file holds two keys.
+const jwk = z.looseObject({ kty: z.string() });
+const devKeysFile = z.object({ privateJwk: jwk, publicJwk: jwk });
+
 async function devKeys(): Promise<DevKeys> {
-  if (existsSync(KEYS_FILE)) return JSON.parse(readFileSync(KEYS_FILE, 'utf8')) as DevKeys;
+  if (existsSync(KEYS_FILE)) {
+    return devKeysFile.parse(JSON.parse(readFileSync(KEYS_FILE, 'utf8')));
+  }
 
   const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true });
   const privateJwk = await exportJWK(privateKey);
   const publicJwk = await exportJWK(publicKey);
+
   for (const jwk of [privateJwk, publicJwk]) {
     jwk.kid = 'dev-key';
     jwk.alg = 'RS256';
@@ -33,12 +42,22 @@ async function devKeys(): Promise<DevKeys> {
 
   const keys: DevKeys = { privateJwk, publicJwk };
   writeFileSync(KEYS_FILE, JSON.stringify(keys, null, 2));
+
   return keys;
 }
 
 /** The OAuth settings a real deployment takes from WorkOS, Auth0 or Stytch. */
-export function devAuthEnv(port: number): Record<string, string> {
+export type DevAuthEnv = {
+  MCP_PUBLIC_URL: string;
+  OAUTH_ISSUER: string;
+  OAUTH_AUTHORIZATION_ENDPOINT: string;
+  OAUTH_TOKEN_ENDPOINT: string;
+  OAUTH_JWKS_URI: string;
+};
+
+export function devAuthEnv(port: number): DevAuthEnv {
   const base = `http://localhost:${port}`;
+
   return {
     MCP_PUBLIC_URL: `${base}/mcp`,
     OAUTH_ISSUER: `${base}/dev-auth`,
@@ -56,7 +75,7 @@ export type MintOptions = {
   /** Space-delimited. `mcp write` by default, so the write tools are callable. */
   scope?: string;
   /** Extra claims, for trying the IdP-group rules. */
-  claims?: Record<string, unknown>;
+  claims?: JWTPayload;
 };
 
 export async function mintToken(options: MintOptions): Promise<string> {
@@ -75,10 +94,10 @@ export async function mintToken(options: MintOptions): Promise<string> {
     })
       .setProtectedHeader({ alg: 'RS256', kid: 'dev-key' })
       .setSubject(sub)
-      .setIssuer(env.OAUTH_ISSUER!)
+      .setIssuer(env.OAUTH_ISSUER)
       // The audience is the resource indicator. Mint it for anything else and the
       // server refuses the token however well it is signed.
-      .setAudience(env.MCP_PUBLIC_URL!)
+      .setAudience(env.MCP_PUBLIC_URL)
       .setExpirationTime('8h')
       .sign(await importJWK(privateJwk, 'RS256'))
   );
@@ -95,13 +114,16 @@ export function withDevAuth(
   if (process.env.NODE_ENV === 'production') {
     throw new Error('MCP_DEV_AUTH is a development shortcut and refuses to run in production.');
   }
-  const jwksPath = new URL(devAuthEnv(port).OAUTH_JWKS_URI!).pathname;
+
+  const jwksPath = new URL(devAuthEnv(port).OAUTH_JWKS_URI).pathname;
 
   return async (request) => {
     if (new URL(request.url).pathname === jwksPath) {
       const { publicJwk } = await devKeys();
+
       return Response.json({ keys: [publicJwk] });
     }
+
     return fetch(request);
   };
 }

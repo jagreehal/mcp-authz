@@ -2,6 +2,7 @@ import { story } from 'executable-stories-vitest';
 import { describe, expect, it } from 'vitest';
 import { definePolicy, reconcile } from './policy';
 import type { Identity } from './identity';
+import { identityFromAuth } from './verifier';
 
 const caller = (email: string, extra: Partial<Identity> = {}): Identity => ({
   issuer: 'https://issuer.example',
@@ -18,6 +19,35 @@ const caller = (email: string, extra: Partial<Identity> = {}): Identity => ({
  */
 
 describe('Deciding what a caller may do', () => {
+  it('keeps every claim a deny rule matches when another claim is not JSON', () => {
+    const policy = definePolicy({
+      roles: { member: ['cases:read'] },
+      rules: [{ role: 'member' }, { match: { claim: { status: 'suspended' } }, deny: true }],
+    });
+
+    const identity = identityFromAuth({
+      token: 't',
+      clientId: 'c',
+      scopes: [],
+      extra: {
+        issuer: 'https://issuer.example',
+        sub: 'u1',
+        claims: {
+          status: 'suspended',
+          org: { groups: ['qa', 1n], joined: new Date(0), score: Infinity },
+          nickname: undefined,
+          big: 1n,
+        },
+      },
+    });
+
+    expect(identity.claims.status).toBe('suspended');
+    expect(identity.claims.org).toMatchObject({ groups: ['qa', null] });
+    expect(Object.keys(identity.claims)).not.toContain('nickname');
+    expect(Object.keys(identity.claims)).not.toContain('big');
+    expect(policy(identity).can('cases:read')).toBe(false);
+  });
+
   it('keys a stable subject by issuer as well as sub', () => {
     const policy = definePolicy({
       roles: { member: ['cases:read'] },
@@ -51,6 +81,7 @@ describe('Deciding what a caller may do', () => {
     story.init(task, { tags: ['policy', 'security'], covers: ['src/policy.ts'] });
 
     story.given('a policy that opens the company domain and names one editor');
+
     const policy = definePolicy({
       roles: { reader: ['cases:read'], editor: ['cases:read', 'cases:write'] },
       rules: [
@@ -65,7 +96,7 @@ describe('Deciding what a caller may do', () => {
 
     story.and('the named editor gets both roles, and the permissions union');
     const alice = policy(caller('alice@acme.com'));
-    expect(alice.roles.sort()).toEqual(['editor', 'reader']);
+    expect(alice.roles.toSorted()).toEqual(['editor', 'reader']);
     expect(alice.can('cases:write')).toBe(true);
 
     story.and('an outsider gets nothing at all');
@@ -81,6 +112,7 @@ describe('Deciding what a caller may do', () => {
     story.init(task, { tags: ['policy', 'security'], covers: ['src/policy.ts'] });
 
     story.given('a contractor who left, denied by subject but still on the editor rule');
+
     const policy = definePolicy({
       roles: { editor: ['cases:write'] },
       rules: [
@@ -102,6 +134,7 @@ describe('Deciding what a caller may do', () => {
     story.init(task, { tags: ['policy'], covers: ['src/policy.ts'] });
 
     story.given('a policy keyed to a group the identity provider already maintains');
+
     const policy = definePolicy({
       roles: { lead: ['cases:write'] },
       rules: [{ match: { claim: { 'org.groups': 'qa-leads' } }, role: 'lead' }],
@@ -125,6 +158,7 @@ describe('Deciding what a caller may do', () => {
         'dotted path splits it at `https://acme` and matches nothing, so the rule looks ' +
         'correct and silently grants no one.',
     );
+
     const policy = definePolicy({
       roles: { lead: ['cases:write'] },
       rules: [{ match: { claim: { 'https://acme.com/groups': 'qa-leads' } }, role: 'lead' }],
@@ -153,10 +187,12 @@ describe('Deciding what a caller may do', () => {
       'Everything downstream is a set, so a repeat changes nothing. Failing the boot over ' +
         "it punishes a policy assembled from JSON, where a duplicate is somebody else's bug.",
     );
+
     const repeated = definePolicy({
       roles: { reader: ['cases:read', 'cases:read'] },
       rules: [{ match: { domain: 'acme.com' }, role: 'reader' }],
     });
+
     expect(repeated.roles.get('reader')).toEqual(['cases:read']);
     expect(
       repeated({
@@ -177,8 +213,9 @@ describe('Deciding what a caller may do', () => {
     expect(() =>
       definePolicy({
         roles: { reader: ['cases:read'] },
+        // @ts-expect-error a runtime-loaded policy can carry a non-string match value
         rules: [{ match: { domain: 42 }, role: 'reader' }],
-      } as never),
+      }),
     ).toThrow('domain');
   });
 
@@ -200,6 +237,7 @@ describe('Reconciling the policy against the tools at startup', () => {
     story.given('a role granting a permission no tool requires');
     story.and('a tool requiring a permission no role grants');
     const roles = new Map([['lead', ['cases:read', 'cases:write', 'cases:archive']]]);
+
     const required = new Map([
       ['get_case', 'cases:read'],
       ['update_case', 'cases:write'],

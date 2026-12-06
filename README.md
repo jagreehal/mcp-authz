@@ -84,7 +84,7 @@ The middle rung matters more than it looks. A package you install, whose tools
 somebody else wrote, still works here as long as its builder hands you the
 server before returning it. That hook is two lines, and it is worth asking an
 upstream maintainer for. Details in TypeScript
-[`gate()`](packages/mcp-authz/README.md#gateserver-principal-permissions) and
+[`gate()`](packages/mcp-authz/README.md#gateserver-principal-options) and
 Python [`gate()`](https://jagreehal.github.io/mcp-authz/python/gate/); the
 [FastMCP comparison](packages/mcp-authz/README.md#fastmcp-and-canaccess) covers
 the closest in-process alternative.

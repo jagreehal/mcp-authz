@@ -1,52 +1,57 @@
+import { z } from 'zod';
+import type { ListedItem } from './definitions';
 import { capabilityLabel } from './ladder';
 import type { Principal } from './policy';
 
 type Named = { name: string };
 
-function filterByPermission<T extends Named, P extends string>(
-  items: readonly T[],
-  kind: 'tool' | 'prompt' | 'resource',
-  principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-): T[] {
-  return items.filter((item) => {
-    const label = capabilityLabel(kind, item.name);
-    const permission = permissions.get(label);
-    if (permission === undefined) return false;
-    return principal.can(permission as P);
-  });
+/** Who is asking, and the permission each label costs. */
+type Access<P extends string> = { principal: Principal<P>; permissions: ReadonlyMap<string, P> };
+
+function permitted<P extends string>(label: string, { principal, permissions }: Access<P>): boolean {
+  const permission = permissions.get(label);
+
+  if (permission === undefined) {
+    return false;
+  }
+
+  return principal.can(permission);
 }
 
 export function filterToolsList<T extends Named, P extends string>(
-  tools: readonly T[],
+  tools: ReadonlyArray<T>,
   principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-): T[] {
-  return filterByPermission(tools, 'tool', principal, permissions);
+  permissions: ReadonlyMap<string, P>,
+): Array<T> {
+  return tools.filter((tool) => permitted(capabilityLabel('tool', tool.name), { principal, permissions }));
 }
 
 export function filterPromptsList<T extends Named, P extends string>(
-  prompts: readonly T[],
+  prompts: ReadonlyArray<T>,
   principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-): T[] {
-  return filterByPermission(prompts, 'prompt', principal, permissions);
+  permissions: ReadonlyMap<string, P>,
+): Array<T> {
+  return prompts.filter((prompt) =>
+    permitted(capabilityLabel('prompt', prompt.name), { principal, permissions }),
+  );
 }
 
 export function filterResourcesList<T extends Named, P extends string>(
-  resources: readonly T[],
+  resources: ReadonlyArray<T>,
   principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-): T[] {
-  return filterByPermission(resources, 'resource', principal, permissions);
+  permissions: ReadonlyMap<string, P>,
+): Array<T> {
+  return resources.filter((resource) =>
+    permitted(capabilityLabel('resource', resource.name), { principal, permissions }),
+  );
 }
 
 export function filterResourceTemplatesList<T extends Named, P extends string>(
-  templates: readonly T[],
+  templates: ReadonlyArray<T>,
   principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-): T[] {
-  return filterByPermission(templates, 'resource', principal, permissions);
+  permissions: ReadonlyMap<string, P>,
+): Array<T> {
+  return filterResourcesList(templates, principal, permissions);
 }
 
 const LISTING_FIELDS = {
@@ -65,21 +70,49 @@ const LISTING_KINDS = {
   resourceTemplates: 'resource',
 } as const;
 
-/** A listing with the items `keep` refuses taken out, judged by the label the gate gives each. */
-export function retainListed(
+/** A listing result: only the field a method lists is read, and the rest passes through. */
+export type ListingResult = {
+  tools?: unknown;
+  prompts?: unknown;
+  resources?: unknown;
+  resourceTemplates?: unknown;
+};
+
+const ITEMS = z.array(z.unknown());
+const LISTED = z.looseObject({ name: z.string() });
+
+/** Checked, not parsed: the item kept is the one forwarded, and a parsed copy drops a key named `__proto__`. */
+function isListed(item: unknown): item is Named & ListedItem {
+  return LISTED.safeParse(item).success;
+}
+
+/**
+ * The listed items `keep` accepts, judged by the label the gate gives each, or
+ * `undefined` when the field holds no list. An item without a name has no
+ * label to price, so it is dropped.
+ */
+function keptItems(
   method: ListingMethod,
-  result: Record<string, unknown>,
-  keep: (label: string, item: Record<string, unknown>) => boolean,
-): Record<string, unknown> {
+  result: ListingResult,
+  keep: (label: string, item: Named & ListedItem) => boolean,
+): Array<unknown> | undefined {
   const field = LISTING_FIELDS[method];
-  const items = result[field];
-  if (!Array.isArray(items)) return result;
-  return {
-    ...result,
-    [field]: (items as Record<string, unknown>[]).filter((item) =>
-      keep(capabilityLabel(LISTING_KINDS[field], String(item.name)), item),
-    ),
-  };
+  const items = ITEMS.safeParse(result[field]).data;
+
+  return items?.filter(
+    (item) => isListed(item) && keep(capabilityLabel(LISTING_KINDS[field], item.name), item),
+  );
+}
+
+/** A listing with the items `keep` refuses taken out, judged by the label the gate gives each. */
+export function retainListed<R extends ListingResult>(
+  method: ListingMethod,
+  result: R,
+  keep: (label: string, item: Named & ListedItem) => boolean,
+): R {
+  const kept = keptItems(method, result, keep);
+
+  return kept === undefined ? result : { ...result, [LISTING_FIELDS[method]]: kept };
 }
 
 export function isListingMethod(method: string | undefined): method is ListingMethod {
@@ -90,24 +123,10 @@ export function isInvocationMethod(method: string | undefined): boolean {
   return method === 'tools/call' || method === 'prompts/get' || method === 'resources/read';
 }
 
-export function filterListingResult<P extends string>(
+export function filterListingResult<R extends ListingResult, P extends string>(
   method: ListingMethod,
-  result: Record<string, unknown>,
-  principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-): Record<string, unknown> {
-  const field = LISTING_FIELDS[method];
-  const items = result[field];
-  if (!Array.isArray(items)) return result;
-
-  const filtered =
-    field === 'tools'
-      ? filterToolsList(items as Named[], principal, permissions)
-      : field === 'prompts'
-        ? filterPromptsList(items as Named[], principal, permissions)
-        : field === 'resources'
-          ? filterResourcesList(items as Named[], principal, permissions)
-          : filterResourceTemplatesList(items as Named[], principal, permissions);
-
-  return { ...result, [field]: filtered };
+  result: R,
+  access: Access<P>,
+): R {
+  return retainListed(method, result, (label) => permitted(label, access));
 }

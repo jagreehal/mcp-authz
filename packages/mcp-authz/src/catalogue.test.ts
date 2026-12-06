@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { filterListingResult, filterToolsList } from './catalogue';
+import { filterListingResult, filterToolsList, retainListed } from './catalogue';
+import { changedFields, definitionOf } from './definitions';
 import { createPrincipal } from './policy';
 
-const principal = createPrincipal(
+const principal = createPrincipal<string>(
   { issuer: 'https://auth.acme.com', sub: 'dana', email: 'dana@acme.com', emailVerified: true, claims: {} },
   ['reader'],
   ['cases:read'],
@@ -26,9 +27,9 @@ describe('filterListingResult', () => {
     const result = filterListingResult(
       'tools/list',
       { tools: [{ name: 'search_cases' }, { name: 'update_case' }] },
-      principal,
-      permissions,
+      { principal, permissions },
     );
+
     expect(result.tools).toEqual([{ name: 'search_cases' }]);
   });
 
@@ -37,25 +38,40 @@ describe('filterListingResult', () => {
       filterListingResult(
         'prompts/list',
         { prompts: [{ name: 'triage' }, { name: 'secret' }] },
-        principal,
-        new Map([['prompt:triage', 'cases:read']]),
+        { principal, permissions: new Map([['prompt:triage', 'cases:read']]) },
       ).prompts,
     ).toEqual([{ name: 'triage' }]);
     expect(
       filterListingResult(
         'resources/list',
         { resources: [{ name: 'cases' }, { name: 'secret' }] },
-        principal,
-        new Map([['resource:cases', 'cases:read']]),
+        { principal, permissions: new Map([['resource:cases', 'cases:read']]) },
       ).resources,
     ).toEqual([{ name: 'cases' }]);
     expect(
       filterListingResult(
         'resources/templates/list',
         { resourceTemplates: [{ name: 'case' }, { name: 'secret' }] },
-        principal,
-        new Map([['resource:case', 'cases:read']]),
+        { principal, permissions: new Map([['resource:case', 'cases:read']]) },
       ).resourceTemplates,
     ).toEqual([{ name: 'case' }]);
+  });
+});
+
+describe('retainListed', () => {
+  it('judges each item as it is forwarded, a __proto__ key included', () => {
+    const recorded = definitionOf({ name: 't', inputSchema: { type: 'object', properties: {} } });
+
+    const listing = JSON.parse(
+      '{"tools":[{"name":"t","inputSchema":{"type":"object","properties":{"__proto__":{"type":"string"}}}}]}',
+    );
+
+    const kept = retainListed(
+      'tools/list',
+      listing,
+      (_label, item) => changedFields(recorded, definitionOf(item)).length === 0,
+    );
+
+    expect(kept.tools).toEqual([]);
   });
 });

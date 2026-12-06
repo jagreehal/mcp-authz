@@ -12,7 +12,10 @@ try {
     stdio: 'inherit',
   });
   const archive = readdirSync(directory).find((file) => file.endsWith('.tgz'));
-  if (!archive) throw new Error('pnpm pack produced no archive.');
+
+  if (!archive) {
+    throw new Error('pnpm pack produced no archive.');
+  }
 
   const consumer = join(directory, 'consumer');
   mkdirSync(consumer);

@@ -1,20 +1,23 @@
 import { createMcpProxy } from 'mcp-authz/proxy';
 import { providerLogin } from './login';
 import { DEFINITIONS, PERMISSIONS, RESOURCE_URIS } from './permissions';
-import { policy } from './policy';
-import { clerk, github, google, microsoft, okta, type Provider } from './providers';
+import { policy as defaultPolicy } from './policy';
+import { clerk, github, google, microsoft, okta } from './providers';
+import type { Provider } from './providers';
 
 export type ProxyOptions = {
   resourceServerUrl: URL;
   upstream: { url: string; bearer: string };
   allowUnboundTokens?: boolean;
+  /** Defaults to `src/policy.ts`. */
+  policy?: typeof defaultPolicy;
 };
 
 /** The upstream's tools, filtered per person, behind whichever provider signs them in. */
 export function proxyFor(
   provider: Provider,
-  { resourceServerUrl, upstream, allowUnboundTokens }: ProxyOptions,
-) {
+  { resourceServerUrl, upstream, allowUnboundTokens, policy = defaultPolicy }: ProxyOptions,
+): (request: Request) => Promise<Response> {
   return createMcpProxy({
     resourceServerUrl,
     ...providerLogin(provider, { resourceServerUrl, allowUnboundTokens }),
@@ -29,7 +32,11 @@ export function proxyFor(
 
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];
-  if (!value) throw new Error(`${name} is required.`);
+
+  if (value === undefined || value === '') {
+    throw new Error(`${name} is required.`);
+  }
+
   return value;
 }
 
@@ -43,6 +50,7 @@ export function providerFromEnv(env: Record<string, string | undefined>, resourc
   const emulator = env.PROVIDER_URL;
   const clientId = () => required(env, 'OAUTH_CLIENT_ID');
   const clientSecret = () => required(env, 'OAUTH_CLIENT_SECRET');
+
   switch (name) {
     case 'google':
       return google({ clientId: clientId(), emulator });
@@ -66,8 +74,11 @@ export function providerFromEnv(env: Record<string, string | undefined>, resourc
   }
 }
 
-export function proxyFromEnv(env: Record<string, string | undefined> = process.env) {
+export function proxyFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): (request: Request) => Promise<Response> {
   const resourceServerUrl = new URL(required(env, 'MCP_PUBLIC_URL'));
+
   return proxyFor(providerFromEnv(env, resourceServerUrl), {
     resourceServerUrl,
     upstream: { url: required(env, 'UPSTREAM_URL'), bearer: required(env, 'UPSTREAM_TOKEN') },

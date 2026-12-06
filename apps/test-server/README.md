@@ -97,7 +97,8 @@ import { build } from './src/server';
 
 createMcpFetch({
   // …
-  createServer: (principal) => build((server) => gate(server, principal, PERMISSIONS)).server,
+  createServer: (principal) =>
+    build((server) => gate(server, principal, { permissions: PERMISSIONS })).server,
 });
 ```
 

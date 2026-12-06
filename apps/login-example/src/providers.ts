@@ -1,4 +1,9 @@
 import type { OAuthMetadata } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+
+const jsonValue = z.json();
+
+type Json = z.infer<typeof jsonValue>;
 
 /** Who a token belongs to, as the provider vouches for it. */
 export type Who = {
@@ -7,7 +12,7 @@ export type Who = {
   /** Only a provider-verified address may satisfy an `email` or `domain` rule. */
   emailVerified: boolean;
   domain?: string;
-  claims: Record<string, unknown>;
+  claims: Record<string, Json | undefined>;
 };
 
 type Fetch = typeof globalThis.fetch;
@@ -20,7 +25,7 @@ export type Provider = {
    * What a token must have been granted for `whoIs` to answer. The proxy
    * advertises these, so a client asks the provider for them at sign-in.
    */
-  scopes: string[];
+  scopes: Array<string>;
   /** Undefined when the provider does not recognise the token. */
   whoIs(token: string, fetch: Fetch): Promise<Who | undefined>;
   /**
@@ -34,12 +39,18 @@ export type Provider = {
 /** A token the provider issued for this server. `expiresAt` is in epoch seconds. */
 export type Issued = { expiresAt?: number };
 
-const issued = (exp: unknown): Issued => {
+/** Providers report expiry as a number or a numeric string. */
+const expiry = z.union([z.number(), z.string()]).optional();
+
+const issued = (exp: z.infer<typeof expiry>): Issued => {
   const expiresAt = Number(exp);
+
   return Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {};
 };
 
-const metadata = (issuer: string, authorize: string, token: string, scopes: string[]): OAuthMetadata => ({
+type Endpoints = { issuer: string; authorize: string; token: string; scopes: Array<string> };
+
+const metadata = ({ issuer, authorize, token, scopes }: Endpoints): OAuthMetadata => ({
   issuer,
   authorization_endpoint: authorize,
   token_endpoint: token,
@@ -48,20 +59,33 @@ const metadata = (issuer: string, authorize: string, token: string, scopes: stri
   scopes_supported: scopes,
 });
 
-async function json<T>(response: Response): Promise<T | undefined> {
-  return response.ok ? ((await response.json()) as T) : undefined;
+/** The body of a successful answer, or undefined when the request failed or the body has another shape. */
+async function json<T>(response: Response, schema: z.ZodType<T>): Promise<T | undefined> {
+  return response.ok ? schema.safeParse(await response.json()).data : undefined;
 }
 
 const bearer = (token: string) => ({
   headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
 });
 
-type Userinfo = { sub?: string; email?: string; email_verified?: boolean; hd?: string };
+// Every field is kept as a claim, so policy rules can match on any of them.
+const userinfo = z
+  .object({
+    sub: z.string().min(1),
+    email: z.string().min(1),
+    email_verified: jsonValue.optional(),
+    hd: z.string().optional(),
+  })
+  .catchall(jsonValue);
 
 /** The OIDC userinfo answer most providers give. */
 async function oidcUserinfo(url: string, token: string, fetch: Fetch): Promise<Who | undefined> {
-  const me = await json<Userinfo>(await fetch(url, bearer(token)));
-  if (!me?.sub || !me.email) return undefined;
+  const me = await json(await fetch(url, bearer(token)), userinfo);
+
+  if (me === undefined) {
+    return undefined;
+  }
+
   return {
     sub: me.sub,
     email: me.email,
@@ -71,37 +95,52 @@ async function oidcUserinfo(url: string, token: string, fetch: Fetch): Promise<W
   };
 }
 
+const googleTokenInfo = z.object({ aud: z.string().optional(), exp: expiry });
+
 /**
  * Google. `issuedHere` asks `tokeninfo` for the token's client ID. Pass
  * `emulator` to use a local Google emulator, which has no `tokeninfo`.
  */
 export function google({ clientId, emulator }: { clientId: string; emulator?: string }): Provider {
   const base = emulator ?? 'https://accounts.google.com';
-  const userinfo = emulator
+  const local = emulator !== undefined && emulator !== '';
+
+  const userinfoUrl = local
     ? `${emulator}/oauth2/v2/userinfo`
     : 'https://openidconnect.googleapis.com/v1/userinfo';
+
   const scopes = ['openid', 'email'];
-  return {
+
+  const provider: Provider = {
     name: 'google',
     scopes,
-    oauthMetadata: metadata(
-      base,
-      `${base}/o/oauth2/v2/auth`,
-      emulator ? `${emulator}/oauth2/token` : 'https://oauth2.googleapis.com/token',
+    oauthMetadata: metadata({
+      issuer: base,
+      authorize: `${base}/o/oauth2/v2/auth`,
+      token: local ? `${emulator}/oauth2/token` : 'https://oauth2.googleapis.com/token',
       scopes,
-    ),
-    whoIs: (token, fetch) => oidcUserinfo(userinfo, token, fetch),
-    ...(emulator
-      ? {}
-      : {
-          async issuedHere(token, fetch) {
-            const url = `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`;
-            const answer = await json<{ aud?: string; exp?: string }>(await fetch(url));
-            return answer?.aud === clientId ? issued(answer.exp) : undefined;
-          },
-        }),
+    }),
+    whoIs: (token, fetch) => oidcUserinfo(userinfoUrl, token, fetch),
   };
+
+  if (!local) {
+    provider.issuedHere = async (token, fetch) => {
+      const url = `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`;
+      const answer = await json(await fetch(url), googleTokenInfo);
+
+      return answer?.aud === clientId ? issued(answer.exp) : undefined;
+    };
+  }
+
+  return provider;
 }
+
+const introspection = z.object({
+  active: z.boolean().optional(),
+  token_type: z.string().optional(),
+  aud: z.union([z.string(), z.array(z.string())]).optional(),
+  exp: expiry,
+});
 
 /**
  * Okta, with a custom authorization server whose audience is this server's
@@ -132,34 +171,35 @@ export function okta({
   const scopes = ['openid', 'email'];
   // RFC 6749 §2.3.1: form-encode each half, then base64 the pair.
   const basic = `Basic ${btoa(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`)}`;
+
   return {
     name: 'okta',
     scopes,
-    oauthMetadata: metadata(base, `${base}/v1/authorize`, `${base}/v1/token`, scopes),
+    oauthMetadata: metadata({
+      issuer: base,
+      authorize: `${base}/v1/authorize`,
+      token: `${base}/v1/token`,
+      scopes,
+    }),
     whoIs: (token, fetch) => oidcUserinfo(`${base}/v1/userinfo`, token, fetch),
     async issuedHere(token, fetch) {
-      const answer = await json<{
-        active?: boolean;
-        token_type?: string;
-        aud?: string | string[];
-        exp?: number;
-      }>(
-        await fetch(`${base}/v1/introspect`, {
-          method: 'POST',
-          headers: {
-            accept: 'application/json',
-            ...(clientAuth === 'client_secret_basic' ? { authorization: basic } : {}),
-          },
-          body: new URLSearchParams({
-            token,
-            token_type_hint: 'access_token',
-            ...(clientAuth === 'client_secret_post'
-              ? { client_id: clientId, client_secret: clientSecret }
-              : {}),
-          }),
-        }),
+      const headers = new Headers({ accept: 'application/json' });
+      const body = new URLSearchParams({ token, token_type_hint: 'access_token' });
+
+      if (clientAuth === 'client_secret_basic') {
+        headers.set('authorization', basic);
+      } else {
+        body.set('client_id', clientId);
+        body.set('client_secret', clientSecret);
+      }
+
+      const answer = await json(
+        await fetch(`${base}/v1/introspect`, { method: 'POST', headers, body }),
+        introspection,
       );
+
       const audiences = [answer?.aud ?? []].flat();
+
       // Introspection reports refresh tokens as active too, so check the type.
       return answer?.active === true &&
         answer.token_type === 'Bearer' &&
@@ -169,6 +209,8 @@ export function okta({
     },
   };
 }
+
+const graphMe = z.object({ id: z.string().min(1), userPrincipalName: z.string().min(1) }).catchall(jsonValue);
 
 /**
  * Microsoft Entra ID. The email comes from Graph's `userPrincipalName`, whose
@@ -186,20 +228,23 @@ export function microsoft({
   const graph = emulator ?? 'https://graph.microsoft.com';
   // Graph's /me needs User.Read.
   const scopes = ['User.Read'];
+
   return {
     name: 'microsoft',
     scopes,
-    oauthMetadata: metadata(
-      `${login}/v2.0`,
-      `${login}/oauth2/v2.0/authorize`,
-      `${login}/oauth2/v2.0/token`,
+    oauthMetadata: metadata({
+      issuer: `${login}/v2.0`,
+      authorize: `${login}/oauth2/v2.0/authorize`,
+      token: `${login}/oauth2/v2.0/token`,
       scopes,
-    ),
+    }),
     async whoIs(token, fetch) {
-      const me = await json<{ id?: string; userPrincipalName?: string }>(
-        await fetch(`${graph}/v1.0/me`, bearer(token)),
-      );
-      if (!me?.id || !me.userPrincipalName) return undefined;
+      const me = await json(await fetch(`${graph}/v1.0/me`, bearer(token)), graphMe);
+
+      if (me === undefined) {
+        return undefined;
+      }
+
       return { sub: me.id, email: me.userPrincipalName, emailVerified: true, claims: me };
     },
   };
@@ -208,13 +253,23 @@ export function microsoft({
 /** Clerk as an OAuth provider, at your Clerk frontend API URL. */
 export function clerk({ url }: { url: string }): Provider {
   const scopes = ['openid', 'email'];
+
   return {
     name: 'clerk',
     scopes,
-    oauthMetadata: metadata(url, `${url}/oauth/authorize`, `${url}/oauth/token`, scopes),
+    oauthMetadata: metadata({
+      issuer: url,
+      authorize: `${url}/oauth/authorize`,
+      token: `${url}/oauth/token`,
+      scopes,
+    }),
     whoIs: (token, fetch) => oidcUserinfo(`${url}/oauth/userinfo`, token, fetch),
   };
 }
+
+const githubUser = z.object({ id: z.number().refine((id) => id !== 0), login: z.string().optional() });
+
+const githubEmails = z.array(z.object({ email: z.string(), primary: z.boolean(), verified: z.boolean() }));
 
 /**
  * GitHub. Identity is the numeric user ID, and the email is the primary
@@ -234,17 +289,25 @@ export function github({
   const api = emulator ?? 'https://api.github.com';
   // /user/emails needs user:email.
   const scopes = ['user:email'];
-  return {
+
+  const provider: Provider = {
     name: 'github',
     scopes,
-    oauthMetadata: metadata(web, `${web}/login/oauth/authorize`, `${web}/login/oauth/access_token`, scopes),
+    oauthMetadata: metadata({
+      issuer: web,
+      authorize: `${web}/login/oauth/authorize`,
+      token: `${web}/login/oauth/access_token`,
+      scopes,
+    }),
     async whoIs(token, fetch) {
-      const user = await json<{ id?: number; login?: string }>(await fetch(`${api}/user`, bearer(token)));
-      const emails = await json<{ email: string; primary: boolean; verified: boolean }[]>(
-        await fetch(`${api}/user/emails`, bearer(token)),
-      );
+      const user = await json(await fetch(`${api}/user`, bearer(token)), githubUser);
+      const emails = await json(await fetch(`${api}/user/emails`, bearer(token)), githubEmails);
       const primary = emails?.find((entry) => entry.primary);
-      if (!user?.id || !primary) return undefined;
+
+      if (user === undefined || primary === undefined) {
+        return undefined;
+      }
+
       return {
         sub: String(user.id),
         email: primary.email,
@@ -252,21 +315,23 @@ export function github({
         claims: { login: user.login },
       };
     },
-    ...(emulator
-      ? {}
-      : {
-          async issuedHere(token, fetch) {
-            const answer = await fetch(`${api}/applications/${clientId}/token`, {
-              method: 'POST',
-              headers: {
-                authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
-                accept: 'application/vnd.github+json',
-              },
-              body: JSON.stringify({ access_token: token }),
-            });
-            // GitHub OAuth app tokens do not expire.
-            return answer.ok ? {} : undefined;
-          },
-        }),
   };
+
+  if (emulator === undefined || emulator === '') {
+    provider.issuedHere = async (token, fetch) => {
+      const answer = await fetch(`${api}/applications/${clientId}/token`, {
+        method: 'POST',
+        headers: {
+          authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
+          accept: 'application/vnd.github+json',
+        },
+        body: JSON.stringify({ access_token: token }),
+      });
+
+      // GitHub OAuth app tokens do not expire.
+      return answer.ok ? {} : undefined;
+    };
+  }
+
+  return provider;
 }

@@ -11,23 +11,25 @@ import { mintToken } from './dev-auth';
  */
 
 const [email, ...rest] = process.argv.slice(2);
-if (!email) {
-  console.error('usage: pnpm token <email> [--scope "mcp write"] [--group qa-leads]');
+
+if (email === undefined || email === '') {
+  process.stderr.write('usage: pnpm token <email> [--scope "mcp write"] [--group qa-leads]\n');
   process.exit(1);
 }
 
 const flag = (name: string) => {
   const at = rest.indexOf(`--${name}`);
+
   return at === -1 ? undefined : rest[at + 1];
 };
 
 const group = flag('group');
 
-console.log(
-  await mintToken({
-    email,
-    port: Number(process.env.PORT ?? 8200),
-    scope: flag('scope'),
-    claims: group ? { 'https://acme.com/groups': [group] } : undefined,
-  }),
-);
+const token = await mintToken({
+  email,
+  port: Number(process.env.PORT ?? 8200),
+  scope: flag('scope'),
+  claims: group === undefined || group === '' ? undefined : { 'https://acme.com/groups': [group] },
+});
+
+process.stdout.write(`${token}\n`);

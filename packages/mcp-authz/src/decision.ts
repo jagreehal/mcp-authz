@@ -1,4 +1,4 @@
-import { AccessDeniedError } from './identity';
+import type { AccessDeniedError } from './identity';
 import type { Principal } from './policy';
 
 /**
@@ -22,13 +22,15 @@ export type AuthorizationDecisionEvent = {
   /** Which deployment emitted this, when you named it. */
   emitter?: string;
   decision: 'allow' | 'deny';
-  roles: readonly string[];
-  permissions: readonly string[];
+  roles: ReadonlyArray<string>;
+  permissions: ReadonlyArray<string>;
   reason?: string;
   at: string;
 };
 
-export type AuthorizationDecisionSink = (event: AuthorizationDecisionEvent) => unknown | Promise<unknown>;
+/** Synchronous, or asynchronous and awaited. A synchronous sink's return value is ignored. */
+export type AuthorizationDecisionSink =
+  ((event: AuthorizationDecisionEvent) => void) | ((event: AuthorizationDecisionEvent) => Promise<void>);
 
 export function policyDenied(error: AccessDeniedError): Response {
   return Response.json(
@@ -40,24 +42,34 @@ export function policyDenied(error: AccessDeniedError): Response {
 export async function emitDecision<P extends string>(
   sink: AuthorizationDecisionSink | undefined,
   principal: Principal<P> | undefined,
-  decision: 'allow' | 'deny',
-  reason?: string,
-  emitter?: string,
+  { decision, reason, emitter }: { decision: 'allow' | 'deny'; reason?: string; emitter?: string },
 ): Promise<void> {
-  if (!principal) return;
-  await sink?.({
+  if (!principal) {
+    return;
+  }
+
+  const event: AuthorizationDecisionEvent = {
     type: 'mcp_authz.decision.v1',
     issuer: principal.issuer,
     sub: principal.sub,
     email: principal.email,
     domain: principal.domain,
-    ...(emitter ? { emitter } : {}),
     decision,
     roles: principal.roles,
     permissions: principal.permissions,
-    ...(reason ? { reason } : {}),
     at: new Date().toISOString(),
-  });
+  };
+
+  // An empty emitter or reason is left out, as an absent one is.
+  if (emitter !== undefined && emitter !== '') {
+    event.emitter = emitter;
+  }
+
+  if (reason !== undefined && reason !== '') {
+    event.reason = reason;
+  }
+
+  await sink?.(event);
 }
 
 export function principalLabel(principal: Pick<Principal, 'issuer' | 'sub' | 'email'>): string {

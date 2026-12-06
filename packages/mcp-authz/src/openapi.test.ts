@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { createPrincipal } from './policy';
-import { createOpenApiFetch, filterSpec, recordOperations, type OpenApiDocument } from './openapi';
+import { createPrincipal, definePolicy } from './policy';
+import type { PolicySpec } from './policy';
+import { createOpenApiFetch, filterSpec, recordOperations } from './openapi';
+import type { OpenApiDocument, OpenApiFetchOptions } from './openapi';
+import type { Identity } from './identity';
+import type { AuditDeliveryFailure, AuditErrorSink, AuditEvent, AuditSink } from './tools';
+import type { AuthorizationDecisionSink } from './decision';
 
 /**
  * The refusals and the boot checks. The walkthrough lives in
@@ -9,6 +14,7 @@ import { createOpenApiFetch, filterSpec, recordOperations, type OpenApiDocument 
 
 const ISSUER = 'https://auth.acme.com';
 const RESOURCE = new URL('https://api.acme.com');
+
 const AS_METADATA = {
   issuer: ISSUER,
   authorization_endpoint: `${ISSUER}/authorize`,
@@ -24,19 +30,22 @@ const SPEC: OpenApiDocument = {
     '/cases/{id}': { get: { operationId: 'getCase' }, delete: { operationId: 'deleteCase' } },
   },
 };
+
 const PERMISSIONS = { listCases: 'cases:read', getCase: 'cases:read', deleteCase: 'cases:delete' };
 
-const identity = (sub: string, email?: string) => ({
-  issuer: ISSUER,
-  sub,
-  ...(email ? { email } : {}),
-  emailVerified: true,
-  claims: {},
-});
+function identity(sub: string, email?: string): Identity {
+  const id: Identity = { issuer: ISSUER, sub, emailVerified: true, claims: {} };
 
-const reader = createPrincipal(identity('u1', 'dana@acme.com'), ['reader'], ['cases:read']);
+  if (email !== undefined) {
+    id.email = email;
+  }
 
-function build(overrides: Record<string, unknown> = {}) {
+  return id;
+}
+
+const reader = createPrincipal<string>(identity('u1', 'dana@acme.com'), ['reader'], ['cases:read']);
+
+function build(overrides: Partial<OpenApiFetchOptions> = {}) {
   return createOpenApiFetch({
     spec: SPEC,
     permissions: PERMISSIONS,
@@ -55,11 +64,11 @@ function build(overrides: Record<string, unknown> = {}) {
     },
     upstream: () => Response.json({ ok: true }),
     ...overrides,
-  } as Parameters<typeof createOpenApiFetch>[0]);
+  });
 }
 
-const call = (fetchApi: ReturnType<typeof build>, method: string, path: string, bearer = 'token') =>
-  fetchApi(new Request(new URL(path, RESOURCE), { method, headers: { Authorization: `Bearer ${bearer}` } }));
+const call = (fetchApi: ReturnType<typeof build>, method: string, path: string) =>
+  fetchApi(new Request(new URL(path, RESOURCE), { method, headers: { Authorization: 'Bearer token' } }));
 
 describe('recordOperations', () => {
   it('names every operation the document describes, sorted', () => {
@@ -84,6 +93,7 @@ describe('recordOperations', () => {
     const record = recordOperations({
       paths: { '/x': { parameters: [], summary: 'nothing callable' }, '/y': undefined },
     });
+
     expect(record.names).toEqual([]);
   });
 });
@@ -115,7 +125,7 @@ describe('the boot checks', () => {
   });
 
   it('refuses both a policy and an authorize, and neither', () => {
-    const policy = Object.assign(() => reader, { roles: new Map(), explain: () => ({}) });
+    const policy = definePolicy<PolicySpec>({ roles: { reader: ['cases:read'] }, rules: [] });
     expect(() => build({ policy })).toThrow(/either `policy` or `authorize`/);
     expect(() => build({ authorize: undefined })).toThrow(/needs a `policy` or an `authorize`/);
   });
@@ -129,7 +139,7 @@ describe('the refusals', () => {
   });
 
   it('refuses a caller the authorizer grants nothing', async () => {
-    const api = build({ authorize: () => createPrincipal(identity('u3'), [], []) });
+    const api = build({ authorize: () => createPrincipal<string>(identity('u3'), [], []) });
     const response = await call(api, 'GET', '/cases');
     expect(response.status).toBe(403);
     expect(await response.text()).toContain('policy_denied');
@@ -145,13 +155,15 @@ describe('the refusals', () => {
       verifier: { jwksUri: `${ISSUER}/jwks` },
       upstream: () => Response.json({ ok: true }),
     });
+
     const response = await api(new Request('https://api.acme.com/cases'));
     expect(response.status).toBe(404);
     expect(await response.text()).toContain('/v1');
   });
 
   it('matches a concrete path ahead of a template that would also fit', async () => {
-    const seen: string[] = [];
+    const seen: Array<string> = [];
+
     const api = build({
       spec: {
         paths: {
@@ -162,9 +174,11 @@ describe('the refusals', () => {
       permissions: { getCase: 'cases:read', searchCases: 'cases:read' },
       upstream: (request: Request) => {
         seen.push(new URL(request.url).pathname);
+
         return Response.json({ ok: true });
       },
     });
+
     expect((await call(api, 'GET', '/cases/search')).status).toBe(200);
     expect(seen).toEqual(['/cases/search']);
   });
@@ -185,16 +199,21 @@ describe('the audit trail', () => {
         throw new Error('should never run');
       },
     });
+
     const response = await call(api, 'GET', '/cases');
     expect(response.status).toBe(503);
   });
 
   it('records a failure when the API answers with one, and does not change the answer', async () => {
-    const events: { phase: string; error?: string }[] = [];
+    const events: Array<{ phase: string; error?: string }> = [];
+
     const api = build({
-      onAudit: (event: { phase: string; error?: string }) => events.push(event),
+      onAudit: (event) => {
+        events.push(event);
+      },
       upstream: () => Response.json({ error: 'nope' }, { status: 409 }),
     });
+
     const response = await call(api, 'GET', '/cases');
     expect(response.status).toBe(409);
     expect(events.map((event) => event.phase)).toEqual(['attempt', 'failure']);
@@ -202,20 +221,46 @@ describe('the audit trail', () => {
   });
 
   it('records a failure when the API throws, and still throws', async () => {
-    const events: { phase: string }[] = [];
-    const failures: unknown[] = [];
+    const events: Array<{ phase: string }> = [];
+    const failures: Array<AuditDeliveryFailure> = [];
+
     const api = build({
       onAudit: (event: { phase: string }) => {
         events.push(event);
-        if (event.phase === 'failure') throw new Error('sink down');
+
+        if (event.phase === 'failure') {
+          throw new Error('sink down');
+        }
       },
-      onAuditError: (failure: unknown) => failures.push(failure),
+      onAuditError: (failure) => {
+        failures.push(failure);
+      },
       upstream: () => {
         throw new Error('upstream exploded');
       },
     });
+
     await expect(call(api, 'GET', '/cases')).rejects.toThrow('upstream exploded');
     expect(events.map((event) => event.phase)).toEqual(['attempt', 'failure']);
     expect(failures).toHaveLength(1);
+  });
+});
+
+describe('the sink types', () => {
+  it('take a sink that returns whatever its store returns', async () => {
+    // A database insert resolves to rows, a stream write returns a boolean.
+    const db = { insert: async (event: AuditEvent) => [{ id: 1, event }] };
+
+    const auditLog = {
+      write: (_entry: AuditEvent | AuditDeliveryFailure | Parameters<AuthorizationDecisionSink>[0]) => true,
+    };
+
+    const sinks: Array<AuditSink> = [(event) => db.insert(event), (event) => auditLog.write(event)];
+    const onAuditError: AuditErrorSink = (failure) => auditLog.write(failure);
+    const onDecision: AuthorizationDecisionSink = (event) => auditLog.write(event);
+
+    expect(sinks).toHaveLength(2);
+    expect(onAuditError).toBeTypeOf('function');
+    expect(onDecision).toBeTypeOf('function');
   });
 });

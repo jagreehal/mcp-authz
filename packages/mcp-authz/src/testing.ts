@@ -1,6 +1,10 @@
-import { definitionOf, INSTRUCTIONS, listCatalogue, type Definition } from './definitions';
+import { definitionOf, INSTRUCTIONS, listCatalogue } from './definitions';
+import type { Definition } from './definitions';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { InMemoryTransport, type McpServer } from '@modelcontextprotocol/server';
+import type { StreamableHTTPClientTransportOptions } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
+import type { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
 
 /**
  * What a caller can reach, read from the server rather than from your notes.
@@ -17,7 +21,7 @@ import { InMemoryTransport, type McpServer } from '@modelcontextprotocol/server'
 
 export type CapabilityRecord = {
   /** Every capability, labelled as `gate()` labels them, sorted. */
-  names: string[];
+  names: Array<string>;
   /**
    * What each capability says to the model, as served. A snapshot catches one
    * changing under you, `record --check` shows the words that changed, and
@@ -50,6 +54,7 @@ export async function recordCapabilities(
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: 'mcp-authz-record-capabilities', version: '1.0.0' }, EITHER);
+
   try {
     return recordFrom(await listCatalogue(client, clientTransport));
   } finally {
@@ -70,11 +75,23 @@ export async function recordUpstream(
   url: string | URL,
   options: { bearer?: string; fetch?: typeof fetch } = {},
 ): Promise<CapabilityRecord> {
-  const transport = new StreamableHTTPClientTransport(new URL(url), {
-    ...(options.fetch ? { fetch: options.fetch } : {}),
-    ...(options.bearer ? { authProvider: { token: async () => options.bearer as string } } : {}),
-  });
+  const transportOptions: StreamableHTTPClientTransportOptions = {};
+
+  if (options.fetch !== undefined) {
+    transportOptions.fetch = options.fetch;
+  }
+
+  const { bearer } = options;
+
+  // An empty bearer is no credential, as an absent one is.
+  if (bearer !== undefined && bearer !== '') {
+    transportOptions.authProvider = { token: () => Promise.resolve(bearer) };
+  }
+
+  const transport = new StreamableHTTPClientTransport(new URL(url), transportOptions);
+
   const client = new Client({ name: 'mcp-authz-record-capabilities', version: '1.0.0' }, MODERN);
+
   try {
     return recordFrom(await listCatalogue(client, transport));
   } finally {
@@ -92,17 +109,27 @@ export async function recordUpstream(
  * would have caught that capability changing under you. `fromEntries` defines
  * own properties, while the result stays an ordinary object.
  */
-function recordFrom(listed: ReadonlyMap<string, Record<string, unknown>>): CapabilityRecord {
-  const names = [...listed.keys()].filter((label) => label !== INSTRUCTIONS).sort();
+function recordFrom(listed: ReadonlyMap<string, Definition>): CapabilityRecord {
+  const names = [...listed.keys()].filter((label) => label !== INSTRUCTIONS).toSorted();
+
   const definitions = Object.fromEntries(
     [...listed].map(([label, item]) => [label, definitionOf(item)] as const),
   );
+
   const resourceUris = Object.fromEntries(
-    names
-      .filter((label) => label.startsWith('resource:'))
-      .map((label) => [label, String(listed.get(label)!.uri ?? listed.get(label)!.uriTemplate)] as const),
+    names.flatMap((label) => resourceUriEntry(label, listed.get(label))),
   );
+
   return { names, definitions, resourceUris };
+}
+
+const URI = z.string();
+
+/** A resource's label and the URI or template it answers on; nothing for any other capability. */
+function resourceUriEntry(label: string, item: Definition | undefined): Array<[string, string]> {
+  const uri = label.startsWith('resource:') ? URI.safeParse(item?.uri ?? item?.uriTemplate).data : undefined;
+
+  return uri === undefined ? [] : [[label, uri]];
 }
 
 export { toPermissionsModule, UNASSIGNED, type PermissionMapRecord } from './permissions-module';

@@ -7,11 +7,13 @@ import type {
   ReadResourceResult,
   ResourceMetadata,
   ResourceTemplate,
+  ServerCapabilities,
   StandardSchemaV1,
   StandardSchemaWithJSON,
   ToolAnnotations,
   ServerOptions as McpServerOptions,
 } from '@modelcontextprotocol/server';
+import { z } from 'zod';
 import type { PermissionCatalog, Policy, Principal } from './policy';
 
 /**
@@ -29,7 +31,16 @@ import type { PermissionCatalog, Policy, Principal } from './policy';
 /** Which of the three a caller reached. */
 export type Capability = 'tool' | 'prompt' | 'resource';
 
-/** What actually happened, for the audit log the downstream API cannot write. */
+/**
+ * What an audit record can be about.
+ *
+ * Wider than `Capability` because `mcp-authz/openapi` gates HTTP operations
+ * through the same events, and an auditor reading one store wants one shape.
+ * The definition types stay narrow: an MCP tool cannot declare itself an
+ * `operation`, because there is no such thing to declare.
+ */
+export type AuditedKind = Capability | 'operation';
+
 /**
  * What happened, and who it was.
  *
@@ -46,16 +57,6 @@ export type Capability = 'tool' | 'prompt' | 'resource';
  * type, tagged with whether the identity was verified, rather than widening
  * this one.
  */
-/**
- * What an audit record can be about.
- *
- * Wider than `Capability` because `mcp-authz/openapi` gates HTTP operations
- * through the same events, and an auditor reading one store wants one shape.
- * The definition types stay narrow: an MCP tool cannot declare itself an
- * `operation`, because there is no such thing to declare.
- */
-export type AuditedKind = Capability | 'operation';
-
 export type AuditEvent = {
   /**
    * What this record is, and which shape it is in.
@@ -107,14 +108,16 @@ export type AuditEvent = {
 
 const AUDIT_EVENT_TYPE = 'mcp_authz.audit.v1' as const;
 
-export type AuditSink = (event: AuditEvent) => unknown | Promise<unknown>;
+/** Its result is awaited and otherwise ignored, so a database insert or a stream write can be returned as is. */
+export type AuditSink = ((event: AuditEvent) => void) | ((event: AuditEvent) => Promise<void>);
 
 export type AuditDeliveryFailure = {
   error: unknown;
   event: AuditEvent;
 };
 
-export type AuditErrorSink = (failure: AuditDeliveryFailure) => unknown | Promise<unknown>;
+export type AuditErrorSink =
+  ((failure: AuditDeliveryFailure) => void) | ((failure: AuditDeliveryFailure) => Promise<void>);
 
 /**
  * What a human is being asked to approve, before it happens.
@@ -187,14 +190,14 @@ export type ToolConfig<P extends string, S> = Gated<P, InferArgs<S>> & {
   inputSchema?: S;
   outputSchema?: StandardSchemaWithJSON;
   annotations?: ToolAnnotations;
-  icons?: Icon[];
+  icons?: Array<Icon>;
 };
 
 export type PromptConfig<P extends string, S> = Gated<P, InferArgs<S>> & {
   title?: string;
   description?: string;
   argsSchema?: S;
-  icons?: Icon[];
+  icons?: Array<Icon>;
 };
 
 export type ResourceConfig<P extends string> = Gated<P, URL> &
@@ -221,7 +224,15 @@ export type Definition<P extends string, C = Principal<P>> = {
   permission: P;
   /** Whether this definition can ask for a person, so boot can check a sink exists. */
   approval?: boolean;
-  register: (server: McpServer, principal: Principal<P>, context: C, guards: Guards<unknown>) => void;
+  register: (target: RegisterTarget<P, C>) => void;
+};
+
+/** Where, and for whom, a definition registers itself on one request's server. */
+export type RegisterTarget<P extends string, C = Principal<P>> = {
+  server: McpServer;
+  principal: Principal<P>;
+  context: C;
+  guards: Guards<unknown>;
 };
 
 /** What every registration needs to record and, sometimes, to ask. */
@@ -236,6 +247,29 @@ export type Guards<A> = {
   needsApproval?: (args: A) => boolean;
 };
 
+/** The capability one invocation reached, and how to name what it touched. */
+export type GuardedCall<A> = {
+  kind: Capability;
+  name: string;
+  permission: string;
+  audit: ((args: A) => string | undefined) | undefined;
+};
+
+/** Who reached it. Only who they are: `can` is contravariant in the permission union, and this never asks it anything. */
+type Caller = Pick<Principal, 'issuer' | 'sub' | 'email' | 'domain'>;
+
+/** The fields both events of one call share. */
+type AuditedCall = Omit<
+  AuditEvent,
+  'type' | 'decision' | 'phase' | 'at' | 'durationMs' | 'error' | 'approvedBy'
+>;
+
+/** How one terminal event differs from the attempt it closes. */
+type Outcome = Pick<AuditEvent, 'decision' | 'phase' | 'approvedBy' | 'error'>;
+
+const now = () => new Date().toISOString();
+const namedApprover = z.string().trim().min(1);
+
 /**
  * Everything that wraps a permitted invocation, whatever kind it is, and
  * whether the capability was defined here or wrapped by `gate`.
@@ -245,23 +279,22 @@ export type Guards<A> = {
  * hoping the two answers stayed the same.
  */
 export function guarding<A>(
-  kind: Capability,
-  name: string,
-  permission: string,
-  audit: ((args: A) => string | undefined) | undefined,
-  // Only who they are: `can` is contravariant in the permission union, and this
-  // never asks it anything.
-  principal: Pick<Principal, 'issuer' | 'sub' | 'email' | 'domain'>,
+  call: GuardedCall<A>,
+  principal: Caller,
   guards: Guards<A>,
 ): <T>(args: A, run: () => T | Promise<T>) => Promise<T> {
+  const { kind, name, permission, audit } = call;
   const { onAudit, onAuditError, onApproval, approvalTimeoutMs, needsApproval, emitter } = guards;
 
   return async (args, run) => {
     const asking = needsApproval?.(args) === true;
-    if (!onAudit && !asking) return run();
+
+    if (onAudit === undefined && !asking) {
+      return run();
+    }
 
     const started = performance.now();
-    const resource = audit?.(args);
+
     const base = {
       issuer: principal.issuer,
       sub: principal.sub,
@@ -270,72 +303,88 @@ export function guarding<A>(
       kind,
       name,
       permission,
-      resource,
+      resource: audit?.(args),
     };
+
     // One id for both events of this call, made here because this is the only
     // place that knows they are the same call.
-    const audited = { ...base, callId: crypto.randomUUID(), ...(emitter ? { emitter } : {}) };
-    const now = () => new Date().toISOString();
-    await onAudit?.({ type: AUDIT_EVENT_TYPE, ...audited, decision: 'allow', phase: 'attempt', at: now() });
+    const audited = auditedCall(base, emitter);
 
-    let approvedBy: string | undefined;
-    if (asking) {
-      const decision = await decideWithin(
-        () => onApproval!({ ...base, arguments: args, at: now() }),
-        approvalTimeoutMs,
-      );
-      if (decision.approved && (typeof decision.by !== 'string' || decision.by.trim().length === 0)) {
-        const reason = 'approval did not name who gave it';
-        await deliverTerminalAudit(onAudit, onAuditError, {
-          ...audited,
-          decision: 'deny',
-          phase: 'refused',
-          at: now(),
-          durationMs: performance.now() - started,
-          error: reason,
-        });
-        throw new ApprovalRefusedError(name, reason);
-      }
-      if (!decision.approved) {
-        const reason = decision.reason ?? 'refused';
-        await deliverTerminalAudit(onAudit, onAuditError, {
-          ...audited,
-          decision: 'deny',
-          phase: 'refused',
-          approvedBy: decision.by,
-          at: now(),
-          durationMs: performance.now() - started,
-          error: reason,
-        });
-        throw new ApprovalRefusedError(name, reason, decision.by);
-      }
-      approvedBy = decision.by;
-    }
-
-    try {
-      const result = await run();
-      await deliverTerminalAudit(onAudit, onAuditError, {
+    const finish = (outcome: Outcome) =>
+      deliverTerminalAudit(onAudit, onAuditError, {
         ...audited,
-        decision: 'allow',
-        phase: 'success',
-        approvedBy,
+        ...outcome,
         at: now(),
         durationMs: performance.now() - started,
       });
+
+    await onAudit?.({ type: AUDIT_EVENT_TYPE, ...audited, decision: 'allow', phase: 'attempt', at: now() });
+
+    const approvedBy = asking
+      ? await approval({
+          ask: () => {
+            if (onApproval === undefined) {
+              throw new Error('no onApproval sink is configured');
+            }
+
+            return onApproval({ ...base, arguments: args, at: now() });
+          },
+          timeoutMs: approvalTimeoutMs,
+          refuse: async (error, by) => {
+            await finish({ decision: 'deny', phase: 'refused', approvedBy: by, error });
+            throw new ApprovalRefusedError(name, error, by);
+          },
+        })
+      : undefined;
+
+    try {
+      const result = await run();
+      await finish({ decision: 'allow', phase: 'success', approvedBy });
+
       return result;
     } catch (error) {
-      await deliverTerminalAudit(onAudit, onAuditError, {
-        ...audited,
+      await finish({
         decision: 'allow',
         phase: 'failure',
         approvedBy,
-        at: now(),
-        durationMs: performance.now() - started,
         error: error instanceof Error ? error.message : String(error),
       });
       throw error;
     }
   };
+}
+
+function auditedCall(
+  base: Omit<AuditedCall, 'callId' | 'emitter'>,
+  emitter: string | undefined,
+): AuditedCall {
+  const audited: AuditedCall = { ...base, callId: crypto.randomUUID() };
+
+  if (emitter !== undefined && emitter !== '') {
+    audited.emitter = emitter;
+  }
+
+  return audited;
+}
+
+/** Ask a person and return who approved; `refuse` records the refusal and throws. */
+async function approval(request: {
+  ask: () => ApprovalDecision | Promise<ApprovalDecision>;
+  timeoutMs: number;
+  refuse: (reason: string, by?: string) => Promise<never>;
+}): Promise<string> {
+  const decision = await decideWithin(request.ask, request.timeoutMs);
+
+  if (!decision.approved) {
+    return request.refuse(decision.reason ?? 'refused', decision.by);
+  }
+
+  // The type requires `by`, but a sink written in plain JS can still omit it.
+  if (!namedApprover.safeParse(decision.by).success) {
+    return request.refuse('approval did not name who gave it');
+  }
+
+  return decision.by;
 }
 
 async function deliverTerminalAudit(
@@ -374,9 +423,11 @@ async function decideWithin(
   ms: number,
 ): Promise<ApprovalDecision> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+
   const expiry = new Promise<ApprovalDecision>((resolve) => {
     timer = setTimeout(() => resolve({ approved: false, reason: `no answer within ${ms}ms` }), ms);
   });
+
   try {
     return await Promise.race([Promise.resolve(ask()), expiry]);
   } catch (error) {
@@ -402,26 +453,43 @@ function toolsFor<P extends string, C, H>(handlerContext: (context: C, principal
       routeName: name,
       permission,
       approval: Boolean(approval),
-      register(server, principal, context, guards) {
+      register({ server, principal, context, guards }) {
         // Not registered rather than registered-and-refused: a tool you cannot
         // call should not appear in tools/list, and leaving it out is also the
         // only filtering code this needs.
-        if (!principal.can(permission)) return;
-        const record = guarding('tool', name, permission, audit, principal, {
+        if (!principal.can(permission)) {
+          return;
+        }
+
+        const record = guarding({ kind: 'tool', name, permission, audit }, principal, {
           ...guards,
           needsApproval: approvalPredicate(approval),
         });
 
-        server.registerTool(
+        server.registerTool<StandardSchemaWithJSON, StandardSchemaWithJSON>(
           name,
-          toolConfig as never,
-          (async (args: InferArgs<S>) => {
-            return record(args, () => handler(args, handlerContext(context, principal)));
-          }) as never,
+          toolConfig,
+          parsedBySdk(async (args: InferArgs<S>) =>
+            record(args, () => handler(args, handlerContext(context, principal))),
+          ),
         );
       },
     };
   };
+}
+
+/** What the SDK hands a callback once it has parsed the arguments against the erased schema. */
+type SdkParsedArgs = StandardSchemaWithJSON.InferOutput<StandardSchemaWithJSON>;
+
+/**
+ * Hands a callback typed by its schema to the SDK, which types it through a
+ * conditional on that schema that a generic `S` cannot satisfy before it is
+ * instantiated. The SDK parses the arguments against the same schema before it
+ * calls back, so what arrives is what `InferArgs<S>` describes.
+ */
+function parsedBySdk<S, R>(callback: (args: InferArgs<S>) => R): (args: SdkParsedArgs) => R;
+function parsedBySdk<R>(callback: (args: never) => R): (args: never) => R {
+  return callback;
 }
 
 /**
@@ -429,8 +497,13 @@ function toolsFor<P extends string, C, H>(handlerContext: (context: C, principal
  * arguments — which is why it is the one check here that cannot be a decision
  * about whether to register something.
  */
-export function approvalPredicate<A>(approval: boolean | ((args: A) => boolean) | undefined) {
-  if (approval === undefined || approval === false) return undefined;
+export function approvalPredicate<A>(
+  approval: boolean | ((args: A) => boolean) | undefined,
+): ((args: A) => boolean) | undefined {
+  if (approval === undefined || approval === false) {
+    return undefined;
+  }
+
   return approval === true ? () => true : approval;
 }
 
@@ -448,19 +521,22 @@ function promptsFor<P extends string, C, H>(handlerContext: (context: C, princip
       routeName: name,
       permission,
       approval: Boolean(approval),
-      register(server, principal, context, guards) {
-        if (!principal.can(permission)) return;
-        const record = guarding('prompt', name, permission, audit, principal, {
+      register({ server, principal, context, guards }) {
+        if (!principal.can(permission)) {
+          return;
+        }
+
+        const record = guarding({ kind: 'prompt', name, permission, audit }, principal, {
           ...guards,
           needsApproval: approvalPredicate(approval),
         });
 
-        server.registerPrompt(
+        server.registerPrompt<StandardSchemaWithJSON>(
           name,
-          promptConfig as never,
-          (async (args: InferArgs<S>) => {
-            return record(args, () => handler(args, handlerContext(context, principal)));
-          }) as never,
+          promptConfig,
+          parsedBySdk(async (args: InferArgs<S>) =>
+            record(args, () => handler(args, handlerContext(context, principal))),
+          ),
         );
       },
     };
@@ -474,7 +550,7 @@ function resourcesFor<P extends string, C, H>(handlerContext: (context: C, princ
     handler: (uri: URL, context: H) => ReadResourceResult | Promise<ReadResourceResult>,
   ): Definition<P, C> {
     const { permission, audit, approval, uri, ...metadata } = config;
-    const routeTemplate = typeof uri === 'string' ? new UriTemplate(uri) : uri.uriTemplate;
+    const routeTemplate = isUriString(uri) ? new UriTemplate(uri) : uri.uriTemplate;
 
     return {
       label: `resource:${name}`,
@@ -482,28 +558,36 @@ function resourcesFor<P extends string, C, H>(handlerContext: (context: C, princ
       // The URI as registered — a template keeps its `{placeholders}`. This is
       // the key a scope map is written against, and the one a concrete request
       // URI has to be resolved back to before a scope can be looked up.
-      routeName: typeof uri === 'string' ? uri : routeTemplate.toString(),
+      routeName: isUriString(uri) ? uri : routeTemplate.toString(),
       routeMatches: (target) => routeTemplate.match(target) !== null,
       permission,
       approval: Boolean(approval),
-      register(server, principal, context, guards) {
-        if (!principal.can(permission)) return;
-        const record = guarding('resource', name, permission, audit, principal, {
+      register({ server, principal, context, guards }) {
+        if (!principal.can(permission)) {
+          return;
+        }
+
+        const record = guarding({ kind: 'resource', name, permission, audit }, principal, {
           ...guards,
           needsApproval: approvalPredicate(approval),
         });
 
-        server.registerResource(
-          name,
-          uri as never,
-          metadata as never,
-          (async (target: URL) => {
-            return record(target, () => handler(target, handlerContext(context, principal)));
-          }) as never,
-        );
+        const read = async (target: URL) =>
+          record(target, () => handler(target, handlerContext(context, principal)));
+
+        if (isUriString(uri)) {
+          server.registerResource(name, uri, metadata, read);
+        } else {
+          server.registerResource(name, uri, metadata, read);
+        }
       },
     };
   };
+}
+
+/** A resource is registered at one URI or under a template; the SDK takes each through its own overload. */
+function isUriString(uri: string | ResourceTemplate): uri is string {
+  return z.string().safeParse(uri).success;
 }
 
 export type ServerOptions = Implementation & {
@@ -550,21 +634,24 @@ type ServerFactory<C> = ((context: C) => McpServer) & {
    * registration order. More than one when an exact resource and a template
    * cover the same URI.
    */
-  routesFor: (kind: Capability, name: string) => { routeName: string; permission: string }[];
+  routesFor: (kind: Capability, name: string) => Array<{ routeName: string; permission: string }>;
 };
 
 function buildServer<P extends string, C>(
-  definitions: readonly Definition<P, C>[],
+  definitions: ReadonlyArray<Definition<P, C>>,
   options: ServerOptions,
   principalOf: (context: C) => Principal<P>,
 ): ServerFactory<C> {
   const permissions = new Map<string, string>();
   const routePermissions = new Map<string, string>();
+
   for (const definition of definitions) {
     if (permissions.has(definition.label)) {
       throw new Error(`'${definition.label}' is registered twice.`);
     }
+
     permissions.set(definition.label, definition.permission);
+
     if (definition.routeName !== undefined) {
       routePermissions.set(`${definition.kind}:${definition.routeName}`, definition.permission);
     }
@@ -573,8 +660,11 @@ function buildServer<P extends string, C>(
   // Asking nobody is not approving. A capability that wants a person and has no
   // way to reach one would otherwise refuse every call at run time, or worse,
   // depending on which way somebody defaulted it.
-  const unaskable = definitions.filter((definition) => definition.approval).map((d) => d.label);
-  if (unaskable.length > 0 && !options.onApproval) {
+  const unaskable = definitions.flatMap((definition) =>
+    definition.approval === true ? [definition.label] : [],
+  );
+
+  if (unaskable.length > 0 && options.onApproval === undefined) {
     throw new Error(
       `MCP approval is not configured\n\n` +
         `These capabilities ask for a person:\n${unaskable.map((label) => `  ${label}`).join('\n')}\n\n` +
@@ -588,11 +678,21 @@ function buildServer<P extends string, C>(
   const factory = (context: C): McpServer => {
     const principal = principalOf(context);
     const enabled = definitions.filter((definition) => principal.can(definition.permission));
-    const declared = {
-      ...(enabled.some((definition) => definition.kind === 'tool') ? { tools: {} } : {}),
-      ...(enabled.some((definition) => definition.kind === 'prompt') ? { prompts: {} } : {}),
-      ...(enabled.some((definition) => definition.kind === 'resource') ? { resources: {} } : {}),
-    };
+
+    const declared: ServerCapabilities = {};
+
+    if (enabled.some((definition) => definition.kind === 'tool')) {
+      declared.tools = {};
+    }
+
+    if (enabled.some((definition) => definition.kind === 'prompt')) {
+      declared.prompts = {};
+    }
+
+    if (enabled.some((definition) => definition.kind === 'resource')) {
+      declared.resources = {};
+    }
+
     const {
       onAudit,
       onAuditError,
@@ -602,12 +702,18 @@ function buildServer<P extends string, C>(
       mcp: mcpOptions = {},
       ...serverInfo
     } = options;
+
     const server = new McpServer(serverInfo, {
       ...mcpOptions,
       capabilities: { ...mcpOptions.capabilities, ...declared },
     });
+
     const guards = { onAudit, onAuditError, onApproval, approvalTimeoutMs, emitter };
-    for (const definition of enabled) definition.register(server, principal, context, guards);
+
+    for (const definition of enabled) {
+      definition.register({ server, principal, context, guards });
+    }
+
     return server;
   };
 
@@ -616,16 +722,17 @@ function buildServer<P extends string, C>(
   // registration and run another. Returning all of them lets the gate demand
   // every permission and scope that could apply.
   const routesFor = (kind: Capability, name: string) =>
-    definitions
-      .filter(
-        (definition) =>
-          definition.kind === kind && (definition.routeMatches?.(name) ?? definition.routeName === name),
-      )
-      .map((definition) => ({ routeName: definition.routeName!, permission: definition.permission }));
+    definitions.flatMap((definition) =>
+      definition.kind === kind &&
+      definition.routeName !== undefined &&
+      (definition.routeMatches?.(name) ?? definition.routeName === name)
+        ? [{ routeName: definition.routeName, permission: definition.permission }]
+        : [],
+    );
 
   return Object.assign(factory, {
-    permissions: permissions as ReadonlyMap<string, string>,
-    routePermissions: routePermissions as ReadonlyMap<string, string>,
+    permissions,
+    routePermissions,
     routesFor,
     permissionForRoute: (kind: Capability, name: string) => routesFor(kind, name)[0]?.permission,
   });
@@ -654,7 +761,7 @@ function bindAuthz<P extends string, C, H>(
     tool: toolsFor<P, C, H>(handlerContext),
     prompt: promptsFor<P, C, H>(handlerContext),
     resource: resourcesFor<P, C, H>(handlerContext),
-    server: (definitions: readonly Definition<P, C>[], options: ServerOptions) =>
+    server: (definitions: ReadonlyArray<Definition<P, C>>, options: ServerOptions) =>
       buildServer(definitions, options, principalOf),
   };
 }
@@ -669,8 +776,13 @@ export function authz<P extends string, C>(
 export function authz<P extends string, C>(
   policy: Policy<P> | PermissionCatalog<P>,
   options?: { principal: (context: C) => Principal<P> },
-) {
-  if (options) return bindAuthz(policy, options.principal, (context) => context);
+):
+  | ReturnType<typeof bindAuthz<P, C, C>>
+  | ReturnType<typeof bindAuthz<P, Principal<P>, { principal: Principal<P> }>> {
+  if (options) {
+    return bindAuthz(policy, options.principal, (context) => context);
+  }
+
   return bindAuthz(
     policy,
     (principal: Principal<P>) => principal,

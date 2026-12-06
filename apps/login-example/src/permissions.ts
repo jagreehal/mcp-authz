@@ -38,8 +38,8 @@ export const DEFINITIONS = {
       additionalProperties: false,
       properties: {
         count: {
-          maximum: 9007199254740991,
-          minimum: -9007199254740991,
+          maximum: 9_007_199_254_740_991,
+          minimum: -9_007_199_254_740_991,
           type: 'integer',
         },
       },
@@ -80,7 +80,7 @@ export const DEFINITIONS = {
       additionalProperties: false,
       properties: {
         accountId: {
-          maximum: 9007199254740992,
+          maximum: 9_007_199_254_740_992,
           type: 'number',
         },
       },
@@ -159,8 +159,8 @@ export const DEFINITIONS = {
           type: 'string',
         },
         limit: {
-          maximum: 10000,
-          minimum: -9007199254740991,
+          maximum: 10_000,
+          minimum: -9_007_199_254_740_991,
           type: 'integer',
         },
         mode: {
@@ -243,7 +243,7 @@ export const DEFINITIONS = {
       $schema: 'https://json-schema.org/draft/2020-12/schema',
       properties: {
         amount: {
-          maximum: 9007199254740992,
+          maximum: 9_007_199_254_740_992,
           type: 'number',
         },
       },

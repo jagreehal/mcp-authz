@@ -11,6 +11,7 @@ describe('buildExampleServer', () => {
       emailVerified: true,
       claims: {},
     });
+
     const editor = policy({
       issuer: 'https://auth.example.com',
       sub: 'u2',
@@ -26,7 +27,7 @@ describe('buildExampleServer', () => {
   });
 
   it('declares a permission for every tool, prompt and resource', () => {
-    expect(tools.map((definition) => definition.label).sort()).toEqual([
+    expect(tools.map((definition) => definition.label).toSorted()).toEqual([
       'get_case',
       'prompt:triage_case',
       'resource:cases',

@@ -1,7 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
@@ -12,11 +11,25 @@ import { main } from './cli';
 import { Ajv } from 'ajv';
 import { parseJsonc, readWrapConfig, writeWrapConfig } from './wrap-config';
 
+const permissionsModule = z.object({ PERMISSIONS: z.record(z.string(), z.string()) });
+
+/** The generated JSON Schema, kept whole for Ajv, with the tool list typed for reading. */
+const toolSchema = z.looseObject({
+  definitions: z.looseObject({
+    tool: z.looseObject({
+      anyOf: z.array(z.looseObject({ const: z.string(), description: z.string() })),
+    }),
+  }),
+});
+
 const dir = mkdtempSync(join(tmpdir(), 'mcp-authz-cli-'));
 
-function file(name: string, value: unknown): string {
+type Json = z.infer<ReturnType<typeof z.json>>;
+
+function file(name: string, value: Json): string {
   const path = join(dir, name);
   writeFileSync(path, JSON.stringify(value));
+
   return path;
 }
 
@@ -48,9 +61,18 @@ let err: string;
 beforeEach(() => {
   out = '';
   err = '';
-  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => ((out += chunk), true));
-  vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => ((err += chunk), true));
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    out += String(chunk);
+
+    return true;
+  });
+  vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+    err += String(chunk);
+
+    return true;
+  });
 });
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -132,7 +154,7 @@ describe('record', () => {
     const code = await main(['record', 'src/__fixtures__/connector.ts', '--out', out]);
 
     expect(code).toBe(0);
-    const generated = (await import(pathToFileURL(out).href)) as { PERMISSIONS: Record<string, string> };
+    const generated = permissionsModule.parse(await import(pathToFileURL(out).href));
     expect(generated.PERMISSIONS).toEqual({
       get_case: 'TODO:unassigned',
       'prompt:triage': 'TODO:unassigned',
@@ -154,14 +176,19 @@ describe('record', () => {
       const server = new McpServer({ name: 'vendor', version: '9.9.9' }, { capabilities: { tools: {} } });
       server.registerTool(
         'get_case',
-        { description: 'Read one case', inputSchema: { id: z.string() } },
+        { description: 'Read one case', inputSchema: z.object({ id: z.string() }) },
         async () => ({ content: [] }),
       );
+
       return server;
     });
-    const http = createServer(toNodeHandler(upstream));
-    await new Promise<void>((ready) => http.listen(0, '127.0.0.1', ready));
-    const { port } = http.address() as AddressInfo;
+
+    const handler = toNodeHandler(upstream);
+    const http = createServer((request, response) => void handler(request, response));
+    await new Promise<void>((ready) => {
+      http.listen(0, '127.0.0.1', ready);
+    });
+    const { port } = z.object({ port: z.number() }).parse(http.address());
     const out = join(dir, 'upstream-permissions.ts');
 
     try {
@@ -176,10 +203,12 @@ describe('record', () => {
       ]);
 
       expect(code).toBe(0);
-      const generated = (await import(pathToFileURL(out).href)) as { PERMISSIONS: Record<string, string> };
+      const generated = permissionsModule.parse(await import(pathToFileURL(out).href));
       expect(generated.PERMISSIONS).toEqual({ get_case: 'TODO:unassigned' });
     } finally {
-      await new Promise<void>((closed) => http.close(() => closed()));
+      await new Promise<void>((closed) => {
+        http.close(() => closed());
+      });
     }
   });
 
@@ -235,10 +264,11 @@ describe('record', () => {
     out = '';
     const full = join(dir, 'full.ts');
     await main(['record', 'src/__fixtures__/connector.ts', '--out', full]);
-    const { PERMISSIONS, DEFINITIONS } = (await import(pathToFileURL(full).href)) as {
-      PERMISSIONS: Record<string, string>;
-      DEFINITIONS: Record<string, unknown>;
-    };
+
+    const { PERMISSIONS, DEFINITIONS } = permissionsModule
+      .extend({ DEFINITIONS: z.record(z.string(), z.json()) })
+      .parse(await import(pathToFileURL(full).href));
+
     const kept = { ...DEFINITIONS };
     delete kept.update_case;
     const partial = join(dir, 'partial.ts');
@@ -258,8 +288,8 @@ it('still takes a path after --, for the commands that are not wrap or tools', (
 });
 
 describe('wrap', () => {
-  it('is in the usage', () => {
-    main(['--help']);
+  it('is in the usage', async () => {
+    await main(['--help']);
     expect(out).toContain('mcp-authz wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]');
   });
 
@@ -421,9 +451,11 @@ describe('a saved wrap config', () => {
     );
     // Recorded as the server served them then, before update_case existed.
     await main(['tools', '--out', join(dir, 'then.jsonc'), '--', process.execPath, upstream]);
+
     const { search_cases, delete_case } = JSON.parse(readFileSync(join(dir, 'then.schema.json'), 'utf8'))[
       'x-mcp-authz-tools'
     ];
+
     writeFileSync(
       join(dir, 'kept.schema.json'),
       JSON.stringify({ 'x-mcp-authz-tools': { search_cases, delete_case } }),
@@ -540,8 +572,8 @@ describe('a saved wrap config', () => {
     expect(readWrapConfig(config).allow).toEqual(['search_cases', 'delete_case']);
 
     // The schema lists every tool, so an editor completes names and flags typos.
-    const schema = JSON.parse(readFileSync(join(dir, 'cases.schema.json'), 'utf8'));
-    expect(schema.definitions.tool.anyOf.map((t: { const: string }) => t.const)).toEqual([
+    const schema = toolSchema.parse(JSON.parse(readFileSync(join(dir, 'cases.schema.json'), 'utf8')));
+    expect(schema.definitions.tool.anyOf.map((t) => t.const)).toEqual([
       'delete_case',
       'search_cases',
       'update_case',
@@ -549,18 +581,14 @@ describe('a saved wrap config', () => {
     // What the editor will check: the file as generated passes its own schema,
     // and a misspelled tool does not.
     const validate = new Ajv({ strict: false }).compile(schema);
-    const saved = parseJsonc(text) as { allow: string[] };
+    const saved = z.looseObject({ allow: z.array(z.string()) }).parse(parseJsonc(text));
     expect(validate(saved)).toBe(true);
     expect(validate({ ...saved, allow: [...saved.allow, 'serch_cases'] })).toBe(false);
 
     // Hovering a name shows what it does and what it takes; a tool that takes
     // nothing says nothing about arguments.
-    const described = Object.fromEntries(
-      schema.definitions.tool.anyOf.map((t: { const: string; description: string }) => [
-        t.const,
-        t.description,
-      ]),
-    );
+    const described = Object.fromEntries(schema.definitions.tool.anyOf.map((t) => [t.const, t.description]));
+
     expect(described.update_case).toMatch(
       /^unknown · ~\d+ tokens · Change a case\n\nTakes: id \(required\), title$/,
     );
@@ -637,5 +665,121 @@ describe('errors say what to do next', () => {
     writeFileSync(config, '{ "server": { "command": "npx" }, "alow": [] }');
 
     expect(() => readWrapConfig(config)).toThrow('expected one of: $schema, server, allow, deny');
+  });
+});
+
+describe('--fail-on', () => {
+  it('passes drift below the level asked, and still says what moved', async () => {
+    // Only update_case is new: additive, so it fails by default and passes at dangerous.
+    const map = join(dir, 'one-new.ts');
+    await main(['record', 'src/__fixtures__/connector.ts', '--out', map]);
+    const text = readFileSync(map, 'utf8').replace(/\n {2}update_case: [^\n]*/, '');
+    const trimmed = join(dir, 'one-new-trimmed.ts');
+    writeFileSync(trimmed, text.replace(/\n {2}update_case: \{[\s\S]*?\n {2}\},/, ''));
+    out = '';
+
+    expect(await main(['record', 'src/__fixtures__/connector.ts', '--check', trimmed])).toBe(1);
+    expect(out).toContain('(1 additive)');
+    expect(out).toContain('+ update_case  [additive]');
+
+    out = '';
+    expect(
+      await main(['record', 'src/__fixtures__/connector.ts', '--check', trimmed, '--fail-on', 'dangerous']),
+    ).toBe(0);
+    expect(out).toContain('Nothing reaches --fail-on dangerous, so this passes.');
+  });
+
+  it('marks a reworded description dangerous, the change a rug pull makes', async () => {
+    const upstream = fileURLToPath(new URL('./__fixtures__/stdio-upstream.mjs', import.meta.url));
+    const config = join(dir, 'rug.jsonc');
+    await main(['tools', '--out', config, '--', process.execPath, upstream]);
+    vi.stubEnv('CASE_TRACKER_RUG_PULL', '1');
+    out = '';
+
+    expect(await main(['tools', '--check', config, '--fail-on', 'dangerous'])).toBe(1);
+    expect(out).toContain('~ search_cases  [dangerous]');
+    expect(out).toContain('dangerous: description changed');
+  });
+});
+
+describe('init and doctor', () => {
+  const upstream = fileURLToPath(new URL('./__fixtures__/stdio-upstream.mjs', import.meta.url));
+
+  it('wraps the stdio servers a client config runs, with the env it gives them, and doctor agrees', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-init-'));
+    const client = join(home, '.mcp.json');
+    writeFileSync(
+      client,
+      JSON.stringify({
+        mcpServers: {
+          cases: { command: process.execPath, args: [upstream], env: { CASE_TRACKER_TOKEN: 'x' } },
+          docs: { type: 'http', url: 'https://example.com/mcp' },
+        },
+      }),
+    );
+
+    expect(await main(['doctor', '--from', client, '--offline'])).toBe(0);
+    expect(out).toContain('cases: runs bare');
+
+    out = '';
+    expect(await main(['init', '--from', client, '--out-dir', join(home, 'wrapped'), '--apply'])).toBe(0);
+    // The env from the client config reached discovery: export_cases needs it.
+    expect(readFileSync(join(home, 'wrapped', 'cases.jsonc'), 'utf8')).toContain('export_cases');
+    expect(err).toContain('docs: remote (https://example.com/mcp)');
+    const rewritten: unknown = JSON.parse(readFileSync(client, 'utf8'));
+    expect(rewritten).toMatchObject({
+      mcpServers: {
+        cases: { args: expect.arrayContaining(['wrap']), env: { CASE_TRACKER_TOKEN: 'x' } },
+        docs: { url: 'https://example.com/mcp' },
+      },
+    });
+
+    out = '';
+    expect(await main(['doctor', '--from', client])).toBe(0);
+    expect(out).toContain('cases: matches the live server');
+
+    rmSync(join(home, 'wrapped', 'cases.schema.json'));
+    out = '';
+    expect(await main(['doctor', '--from', client, '--offline'])).toBe(1);
+    expect(out).toMatch(/FAIL\s+cases: .*cases.schema.json: missing/);
+  });
+
+  it("init --apply rewrites a VS Code config's servers entry, not a new mcpServers it never reads", async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-vscode-'));
+    const client = join(home, 'mcp.json');
+
+    writeFileSync(
+      client,
+      JSON.stringify({
+        servers: { cases: { type: 'stdio', command: process.execPath, args: [upstream], env: { K: 'v' } } },
+      }),
+    );
+
+    expect(await main(['init', '--from', client, '--out-dir', join(home, 'wrapped'), '--apply'])).toBe(0);
+
+    const rewritten: unknown = JSON.parse(readFileSync(client, 'utf8'));
+
+    expect(rewritten).not.toHaveProperty('mcpServers');
+    expect(rewritten).toMatchObject({
+      servers: { cases: { type: 'stdio', args: expect.arrayContaining(['wrap']), env: { K: 'v' } } },
+    });
+
+    out = '';
+    expect(await main(['doctor', '--from', client, '--offline'])).toBe(0);
+    expect(out).toContain('cases: wrapped by');
+  });
+
+  it('init --skills links the packaged skills and leaves ones already there', async () => {
+    const skills = join(mkdtempSync(join(tmpdir(), 'mcp-authz-skills-')), 'skills');
+
+    expect(
+      await main(['init', '--skills', '--skills-dir', skills, '--from', join(dir, 'none.json')]),
+    ).not.toBe(0);
+    expect(lstatSync(join(skills, 'mcp-authz-wrap')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(skills, 'mcp-authz-proxy', 'SKILL.md'))).toBe(true);
+
+    out = '';
+    await main(['init', '--skills', '--skills-dir', skills, '--from', join(dir, 'none.json')]);
+    expect(out).toContain('already there: mcp-authz-proxy, mcp-authz-wrap');
   });
 });

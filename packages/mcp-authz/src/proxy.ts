@@ -3,28 +3,28 @@ import {
   oauthMetadataResponse,
   requireBearerAuth,
   UriTemplate,
-  type AuthInfo,
-  type OAuthMetadata,
-  type OAuthTokenVerifier,
 } from '@modelcontextprotocol/server';
-import { err, isUnexpectedError, ok, run, type AsyncResult } from 'awaitly';
-import { AccessDeniedError, type Identity } from './identity';
-import {
-  emitDecision,
-  permissionForFlatMap,
-  policyDenied,
-  principalLabel,
-  runScopedGate,
-  type AuthorizationDecisionSink,
-  type ResourceIndex,
-} from './ladder';
+import type { AuthInfo, OAuthMetadata, OAuthTokenVerifier } from '@modelcontextprotocol/server';
+import { err, isUnexpectedError, ok, run } from 'awaitly';
+import type { AsyncResult } from 'awaitly';
+import { z } from 'zod';
+import { AccessDeniedError } from './identity';
+import type { Identity } from './identity';
+import { emitDecision, permissionForFlatMap, policyDenied, principalLabel, runScopedGate } from './ladder';
+import type { AuthorizationDecisionSink, ResourceIndex } from './ladder';
 import { filterListingResult, isInvocationMethod, isListingMethod, retainListed } from './catalogue';
-import { missingDefinitions, type Definition } from './definitions';
-import { holdToRecord, type UpstreamRecord } from './upstream-record';
+import { missingDefinitions } from './definitions';
+import type { Definition } from './definitions';
+import { holdToRecord } from './upstream-record';
+import type { UpstreamRecord } from './upstream-record';
 import { checkArguments, screenResult, withNotice } from './screen';
-import { parseChecked } from './strict-json';
-import { scopesForCapability, type CapabilityScopeMap } from './scopes';
-import { reconcile, type Policy, type Principal } from './policy';
+import { parseChecked, PARSED_JSON, PARSED_OBJECT } from './strict-json';
+import type { ParsedJson } from './strict-json';
+import { scopesForCapability } from './scopes';
+import type { CapabilityScopeMap } from './scopes';
+import { reconcile } from './policy';
+import type { Policy, Principal } from './policy';
+import { requestId } from './routing';
 import type { TrustedMcpRoute } from './routing';
 import {
   deadlineAfter,
@@ -33,12 +33,14 @@ import {
   isEventStream,
   isJsonResponse,
   readCappedBody,
-  type UpstreamConfig,
 } from './upstream';
-import { identityFromAuth, jwksVerifier, type VerifierOptions } from './verifier';
+import type { UpstreamConfig } from './upstream';
+import { verifierFor } from './verifier';
+import type { VerifierOptions } from './verifier';
 import type { AuditErrorSink, AuditEvent, AuditSink } from './tools';
+import { warn } from './warn';
 
-const OAUTH_SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
+const OAUTH_SCOPE_TOKEN = /^[\u0021\u0023-\u005B\u005D-\u007E]+$/;
 
 export type McpProxyOptions<P extends string = string> = {
   /** This proxy's public URL, e.g. `https://mcp.acme.com/mcp`. */
@@ -73,8 +75,8 @@ export type McpProxyOptions<P extends string = string> = {
    */
   resourceUris?: Readonly<Record<string, string>>;
   policy: Policy<P>;
-  requiredScopes?: string[];
-  supportedScopes?: string[];
+  requiredScopes?: Array<string>;
+  supportedScopes?: Array<string>;
   capabilityScopes?: CapabilityScopeMap;
   onDecision?: AuthorizationDecisionSink;
   /**
@@ -92,35 +94,96 @@ export type McpProxyOptions<P extends string = string> = {
   maxRequestBytes?: number;
 };
 
+/** Everything a proxy decides once, at construction, and consults on every request. */
+type ProxyContext<P extends string> = {
+  options: McpProxyOptions<P>;
+  permissions: ReadonlyMap<string, P>;
+  definitions: ReadonlyMap<string, Definition>;
+  resources: ProxyResourceIndex<P>;
+  record: UpstreamRecord;
+  requiredScopes: Array<string>;
+  maxRequestBytes: number;
+  tokenVerifier: OAuthTokenVerifier;
+  mapIdentity: (auth: AuthInfo) => Identity;
+  resourceMetadataUrl: string;
+};
+
 export function createMcpProxy<P extends string = string>(
   options: McpProxyOptions<P>,
 ): (request: Request) => Promise<Response> {
-  const {
-    resourceServerUrl,
-    oauthMetadata,
-    upstream,
-    policy,
-    permissions: permissionsInput,
-    definitions: definitionsInput,
-    requiredScopes = ['mcp'],
-    supportedScopes,
-    capabilityScopes,
-    resourceUris,
-    emitter,
-    healthPath = '/health',
-    maxRequestBytes = 1_048_576,
-  } = options;
+  const context = prepare(options);
+  const steps = proxySteps(context);
+  const { upstream } = options;
 
-  if (options.tokenVerifier && options.verifier) {
-    throw new Error('Pass either `tokenVerifier` or built-in `verifier` options, not both.');
-  }
+  const metadataOptions = {
+    oauthMetadata: options.oauthMetadata,
+    resourceServerUrl: options.resourceServerUrl,
+    scopesSupported: advertisedScopes(context.requiredScopes, options),
+  };
 
-  const permissions = toPermissionMap(permissionsInput);
+  const granted = new Set([...options.policy.roles.values()].flat());
+
+  return async function mcpProxy(request: Request): Promise<Response> {
+    const early =
+      oauthMetadataResponse(request, metadataOptions) ?? answerOffEndpoint(request, context, granted.size);
+
+    if (early !== undefined) {
+      return early;
+    }
+
+    const call: Call = { request, id: null, deadline: deadlineAfter(upstream.timeoutMs) };
+
+    // Why a forwarded call stopped short: the deadline, the client, or the error itself.
+    const stopped = (cause: unknown): string => {
+      if (call.deadline?.aborted === true) {
+        return `The upstream did not answer within ${upstream.timeoutMs}ms.`;
+      }
+
+      if (request.signal.aborted) {
+        return 'The client closed the request.';
+      }
+
+      return cause instanceof Error ? cause.message : String(cause);
+    };
+
+    const result = await run(steps, async (s) => {
+      const auth = await s.verify(request);
+      const principal = await s.authorize(auth);
+      const route = await s.gate(request, auth, principal);
+      call.id = idOf(route);
+      await s.price(principal, route);
+      const upstreamResponse = await s.forward(call, route, principal);
+      const answer = await s.filter(upstreamResponse, route, principal);
+
+      // The call ends when the client has the whole answer, not when headers arrive.
+      return call.finish ? recordedOnCompletion(answer, call.finish, stopped) : answer;
+    });
+
+    if (result.ok) {
+      return result.value;
+    }
+
+    if (isUnexpectedError(result.error)) {
+      return unexpectedFailure(result.error.cause, call, stopped);
+    }
+
+    // A refusal is already the response it decided on.
+    await call.finish?.(`HTTP ${result.error.status}`);
+
+    return result.error;
+  };
+}
+
+/** Validate the options, failing at construction on anything that would make a request unsafe to price. */
+function prepare<P extends string>(options: McpProxyOptions<P>): ProxyContext<P> {
+  const { capabilityScopes, requiredScopes = ['mcp'], maxRequestBytes = 1_048_576 } = options;
+  const permissions = toPermissionMap(options.permissions);
   validatePermissions(permissions);
   validateScopes(capabilityScopes, permissions);
-  const resources = buildResourceIndex(permissions, resourceUris);
-  const definitions = new Map(Object.entries(definitionsInput));
+  const resources = buildResourceIndex(permissions, options.resourceUris);
+  const definitions = new Map(Object.entries(options.definitions));
   const unrecorded = missingDefinitions(permissions.keys(), definitions);
+
   if (unrecorded.length > 0) {
     throw new Error(
       `These priced capabilities have no recorded definition, so a change to one would go unnoticed:\n` +
@@ -128,99 +191,199 @@ export function createMcpProxy<P extends string = string>(
         'Pass `definitions` from the module `mcp-authz record` writes, re-recording if it predates them.',
     );
   }
-  const record = holdToRecord(definitions, upstream);
+
+  const record = holdToRecord(definitions, options.upstream);
+  validateScopeTokens(requiredScopes, options);
+  const { error, warning } = reconcile(options.policy.roles, permissions);
+
+  if (present(warning)) {
+    warn(warning);
+  }
+
+  if (present(error)) {
+    throw new Error(error);
+  }
+
+  return {
+    options,
+    permissions,
+    definitions,
+    resources,
+    record,
+    requiredScopes,
+    maxRequestBytes,
+    ...verifierFor(options),
+    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(options.resourceServerUrl),
+  };
+}
+
+function validateScopeTokens<P extends string>(
+  requiredScopes: Array<string>,
+  options: McpProxyOptions<P>,
+): void {
+  const { supportedScopes, capabilityScopes } = options;
 
   const invalidRequiredScope = requiredScopes.find((scope) => !OAUTH_SCOPE_TOKEN.test(scope));
+
   if (invalidRequiredScope !== undefined) {
     throw new Error(`requiredScopes has an invalid scope: '${invalidRequiredScope}'.`);
   }
+
   const invalidSupportedScope = supportedScopes?.find((scope) => !OAUTH_SCOPE_TOKEN.test(scope));
+
   if (invalidSupportedScope !== undefined) {
     throw new Error(`supportedScopes has an invalid scope: '${invalidSupportedScope}'.`);
   }
+
+  validateScopeMap(capabilityScopes, requiredScopes);
+}
+
+function validateScopeMap(
+  capabilityScopes: CapabilityScopeMap | undefined,
+  requiredScopes: Array<string>,
+): void {
   if (capabilityScopes && requiredScopes.length === 0) {
     throw new Error('A declarative scope map needs at least one baseline scope.');
   }
+
   for (const [key, scopes] of Object.entries(capabilityScopes ?? {})) {
-    if (Array.isArray(scopes) && scopes.length === 0) {
+    const listed = [scopes].flat();
+
+    if (Array.isArray(scopes) && listed.length === 0) {
       throw new Error(`Scope map key '${key}' needs at least one scope.`);
     }
-    if ((typeof scopes === 'string' ? [scopes] : scopes).some((scope) => !OAUTH_SCOPE_TOKEN.test(scope))) {
+
+    if (listed.some((scope) => !OAUTH_SCOPE_TOKEN.test(scope))) {
       throw new Error(`Scope map key '${key}' has an invalid scope.`);
     }
   }
+}
 
-  const { error, warning } = reconcile(policy.roles, permissions);
-  if (warning) console.warn(warning);
-  if (error) throw new Error(error);
-
-  const advertisedScopes = [
+function advertisedScopes<P extends string>(
+  requiredScopes: Array<string>,
+  options: McpProxyOptions<P>,
+): Array<string> {
+  return [
     ...new Set([
       ...requiredScopes,
-      ...(supportedScopes ?? []),
-      ...Object.values(capabilityScopes ?? {}).flatMap((scope) =>
-        typeof scope === 'string' ? [scope] : [...scope],
-      ),
+      ...(options.supportedScopes ?? []),
+      ...Object.values(options.capabilityScopes ?? {}).flatMap((scope) => [scope].flat()),
     ]),
   ];
+}
 
-  let tokenVerifier: OAuthTokenVerifier;
-  let mapIdentity: (auth: AuthInfo) => Identity;
-  if (options.tokenVerifier) {
-    tokenVerifier = options.tokenVerifier;
-    mapIdentity = options.identityFromAuth ?? identityFromAuth;
-  } else {
-    const published = typeof oauthMetadata.jwks_uri === 'string' ? oauthMetadata.jwks_uri : undefined;
-    const jwksUri = options.verifier?.jwksUri ?? published;
-    if (!jwksUri) {
-      throw new Error(
-        'No JWKS to verify tokens against. Set `verifier.jwksUri`, use a custom ' +
-          '`tokenVerifier`, or use `discoverOAuth(issuer)`, whose metadata carries `jwks_uri`.',
-      );
-    }
-    const builtIn = jwksVerifier({
-      ...options.verifier,
-      jwksUri,
-      issuer: options.verifier?.issuer ?? oauthMetadata.issuer,
-      resource: options.verifier?.resource ?? resourceServerUrl,
+/** The answer to anything that is not an MCP message on this proxy's endpoint, or `undefined` when it is one. */
+function answerOffEndpoint<P extends string>(
+  request: Request,
+  context: ProxyContext<P>,
+  grantedPermissions: number,
+): Response | undefined {
+  const { resourceServerUrl, healthPath = '/health', policy } = context.options;
+  const { pathname } = new URL(request.url);
+
+  if (pathname === healthPath) {
+    // Counts, not names, and never the upstream's address. This answers the
+    // operator's question — did my policy load, and does it match the tools —
+    // without handing an unauthenticated scanner a map of what sits behind.
+    return Response.json({
+      ok: true,
+      mode: 'proxy',
+      resource: resourceServerUrl.href,
+      authorization: { mode: 'policy', roles: policy.roles.size, permissions: grantedPermissions },
+      capabilities: context.permissions.size,
     });
-    tokenVerifier = builtIn;
-    mapIdentity = options.identityFromAuth ?? builtIn.identityOf;
   }
 
-  const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceServerUrl);
-  const metadataOptions = { oauthMetadata, resourceServerUrl, scopesSupported: advertisedScopes };
-  const granted = new Set([...policy.roles.values()].flat());
+  if (pathname !== resourceServerUrl.pathname) {
+    return new Response(
+      `No MCP endpoint at ${pathname}. This proxy answers on ${resourceServerUrl.pathname}, ` +
+        `which is also the audience its tokens must carry.\n`,
+      { status: 404, headers: { 'Content-Type': 'text/plain' } },
+    );
+  }
 
-  // The ladder, named. Each rung answers with what it produced or with the
-  // refusal it decided on, and `run` stops at the first refusal — so the
-  // order below is the whole authorization story, and a rung cannot be
-  // skipped by forgetting to return its answer.
-  const steps = {
+  // Every 2026-07-28 message is a POST; GET streams and DELETE sessions are gone.
+  if (request.method.toUpperCase() !== 'POST') {
+    return new Response('This proxy accepts MCP 2026-07-28 messages, which are all POSTs.\n', {
+      status: 405,
+      headers: { Allow: 'POST', 'Content-Type': 'text/plain' },
+    });
+  }
+
+  return undefined;
+}
+
+/** A failure no step decided on: the deadline and a departed client are this proxy's to answer, anything else the host's. */
+async function unexpectedFailure(
+  cause: unknown,
+  call: Call,
+  stopped: (cause: unknown) => string,
+): Promise<Response> {
+  await call.finish?.(stopped(cause));
+
+  // The deadline and a departed client are this proxy's own answers, whether
+  // they fell on the request or while it read an answer to screen it.
+  if (call.deadline?.aborted === true) {
+    return jsonRpcError(504, { code: -32_000, message: stopped(cause) }, call.id);
+  }
+
+  if (call.request.signal.aborted) {
+    return jsonRpcError(499, { code: -32_000, message: stopped(cause) }, call.id);
+  }
+
+  // Anything else is an unexpected failure in this process, and belongs to the host's error
+  // handling rather than being flattened into a 500 that says nothing.
+  throw cause;
+}
+
+/**
+ * The ladder, named. Each rung answers with what it produced or with the
+ * refusal it decided on, and `run` stops at the first refusal — so the order
+ * in `createMcpProxy` is the whole authorization story, and a rung cannot be
+ * skipped by forgetting to return its answer.
+ */
+function proxySteps<P extends string>(context: ProxyContext<P>) {
+  const { options, permissions, resources, requiredScopes, maxRequestBytes } = context;
+  const { capabilityScopes, emitter } = options;
+
+  return {
     /** Baseline OAuth: a valid token for this resource, carrying the baseline scopes. */
     verify: async (request: Request): AsyncResult<AuthInfo, Response> => {
       const answer = await requireBearerAuth({
-        verifier: tokenVerifier,
+        verifier: context.tokenVerifier,
         requiredScopes,
-        resourceMetadataUrl,
+        resourceMetadataUrl: context.resourceMetadataUrl,
       })(request);
+
       return answer instanceof Response ? err(answer) : ok(answer);
     },
 
     /** Identity to principal. Nothing granted is a refusal, not an empty pass. */
     authorize: async (auth: AuthInfo): AsyncResult<Principal<P>, Response> => {
       let principal: Principal<P>;
+
       try {
-        principal = policy(mapIdentity(auth));
+        principal = options.policy(context.mapIdentity(auth));
       } catch (error) {
-        if (error instanceof AccessDeniedError) return err(policyDenied(error));
+        if (error instanceof AccessDeniedError) {
+          return err(policyDenied(error));
+        }
+
         throw error;
       }
+
       if (principal.permissions.length === 0) {
-        await emitDecision(options.onDecision, principal, 'deny', 'not_permitted', emitter);
+        await emitDecision(options.onDecision, principal, {
+          decision: 'deny',
+          reason: 'not_permitted',
+          emitter,
+        });
+
         return err(policyDenied(AccessDeniedError.notPermitted(principalLabel(principal))));
       }
-      await emitDecision(options.onDecision, principal, 'allow', undefined, emitter);
+
+      await emitDecision(options.onDecision, principal, { decision: 'allow', emitter });
+
       return ok(principal);
     },
 
@@ -230,7 +393,6 @@ export function createMcpProxy<P extends string = string>(
       auth: AuthInfo,
       principal: Principal<P>,
     ): AsyncResult<TrustedMcpRoute, Response> => {
-      const can = (permission: string): boolean => principal.can(permission as P);
       const result = await runScopedGate({
         request,
         auth,
@@ -244,87 +406,72 @@ export function createMcpProxy<P extends string = string>(
         // credential and left to an upstream that may not look.
         strictClassification: true,
         scopeMap: capabilityScopes,
-        // The map is keyed by label; a read carries a URI. Where several
-        // patterns cover one URI, every one of their scopes is demanded, for
-        // the same reason every one of their permissions is.
-        //
-        // A completion and a subscription reach a prompt or resources without
-        // invoking them, so they are held to the scopes each reached capability
-        // asks for, exactly as a direct request for it would be.
-        resolveCapabilityScopes: (route) => {
-          const reached = reach(route);
-          if (!capabilityScopes || !Array.isArray(reached) || route.method === 'tools/call') return undefined;
-          const baseline = requiredScopes[0] ?? 'mcp';
-          const scopes = reached.flatMap((target) =>
-            target.method === 'resources/read'
-              ? coveringResources(resources, target.name!).flatMap((entry) =>
-                  scopesForCapability(
-                    target.method,
-                    entry.label.slice('resource:'.length),
-                    capabilityScopes,
-                    baseline,
-                  ),
-                )
-              : scopesForCapability(target.method, target.name, capabilityScopes, baseline),
-          );
-          return scopes.length > 0 ? [...new Set(scopes)] : undefined;
-        },
-        resolvePermission: (route) => permissionForFlatMap(permissions, route, resources, can),
+        resolveCapabilityScopes: (route) => reachedScopes(route, context),
+        resolvePermission: (route) =>
+          permissionForFlatMap(permissions, route, { resources, can: granting(principal, permissions) }),
         onDecision: options.onDecision,
-        resourceMetadataUrl,
+        resourceMetadataUrl: context.resourceMetadataUrl,
       });
-      if (!result.ok) return err(result.response);
+
+      if (!result.ok) {
+        return err(result.response);
+      }
+
       // 2026-07-28 or nothing. A request without validated routing headers is
       // one whose capability only the body names, and this forwards on a
       // credential that outranks the caller; there is no older dialect to keep.
-      if (!result.preflight?.headersValidated) {
+      if (result.preflight?.headersValidated !== true) {
         return err(
           jsonRpcError(
             400,
-            -32_600,
-            'This proxy speaks MCP 2026-07-28: send the Mcp-Method and Mcp-Name routing headers.',
+            {
+              code: -32_600,
+              message: 'This proxy speaks MCP 2026-07-28: send the Mcp-Method and Mcp-Name routing headers.',
+            },
             idOf(result.preflight?.route),
           ),
         );
       }
+
       return ok(result.preflight.route);
     },
 
     /** Refuse any method not on the list, and anything unpriced, unpermitted or changed. */
     price: async (principal: Principal<P>, route: TrustedMcpRoute): AsyncResult<undefined, Response> => {
-      const denied = await authorizeMessage({
-        principal,
-        permissions,
-        resources,
-        record,
-        definitions,
-        route,
-        onDecision: options.onDecision,
-        ...(emitter ? { emitter } : {}),
-      });
+      const denied = await authorizeMessage(context, principal, route);
+
       return denied ? err(denied) : ok(undefined);
     },
 
     /** Record the attempt, then swap the caller's credential for the service one and forward. */
     forward: async (
-      request: Request,
+      call: Call,
       route: TrustedMcpRoute,
       principal: Principal<P>,
-      call: Call,
     ): AsyncResult<Response, Response> => {
-      const audited = options.onAudit && auditedCall(route, principal, permissions, resources, emitter);
-      if (audited) {
+      const sink = options.onAudit;
+      const audited = sink === undefined ? undefined : auditedCall(route, principal, context);
+
+      if (sink !== undefined && audited !== undefined) {
         try {
-          await options.onAudit!({ type: 'mcp_authz.audit.v1', ...audited, phase: 'attempt', at: now() });
+          await sink({ type: 'mcp_authz.audit.v1', ...audited, phase: 'attempt', at: now() });
         } catch {
           // An action nobody could record is one that does not happen, as in embed mode.
           return err(
-            jsonRpcError(503, -32_000, 'The audit log refused the write, so the call did not run.', call.id),
+            jsonRpcError(
+              503,
+              { code: -32_000, message: 'The audit log refused the write, so the call did not run.' },
+              call.id,
+            ),
           );
         }
-        call.finish = terminalAudit(audited, options.onAudit!, options.onAuditError);
+
+        call.finish = terminalAudit(audited, sink, options.onAuditError);
       }
-      return ok(await forwardToUpstream(request, upstream, call.deadline, principal));
+
+      return ok(
+        await forwardToUpstream(call.request, options.upstream, { deadline: call.deadline, principal }),
+      );
     },
 
     /** Hide from a listing what the caller could not have called anyway. */
@@ -333,119 +480,121 @@ export function createMcpProxy<P extends string = string>(
       route: TrustedMcpRoute,
       principal: Principal<P>,
     ): AsyncResult<Response, Response> => {
-      const method = route.method;
-      // The upstream's instructions reach the model as a description does, so
-      // they are held to the record the same way.
-      const transform: Transform | undefined = isListingMethod(method)
-        ? (payload) => filterMessage(payload, method, principal, permissions, record)
-        : method === 'server/discover'
-          ? (payload) => holdInstructions(payload, record)
-          : method === 'tools/call'
-            ? (payload, raw) => screenAnswer(payload, raw, route.name!, definitions)
-            : undefined;
-      if (!transform) return ok(response);
-      // A listing filtered for this caller is theirs alone, whatever the
-      // upstream, serving one service account, said about sharing it.
-      const personal = isListingMethod(method);
-      // A tool's answer is held whole to be screened, and answers run larger
-      // than catalogues: an export, a file. Bounded all the same.
-      const cap = method === 'tools/call' ? Math.max(maxRequestBytes, ANSWER_BYTES) : maxRequestBytes;
-      if (isEventStream(response)) {
-        return ok(filterEventStream(response, method, transform, personal, cap, idOf(route)));
+      const transform = transformFor(route, principal, context);
+
+      if (!transform) {
+        return ok(response);
       }
+
+      const { method } = route;
+
+      const rewrite: Rewrite = {
+        transform,
+        method,
+        id: idOf(route),
+        // A listing filtered for this caller is theirs alone, whatever the
+        // upstream, serving one service account, said about sharing it.
+        personal: isListingMethod(method),
+        // A tool's answer is held whole to be screened, and answers run larger
+        // than catalogues: an export, a file. Bounded all the same.
+        maxBytes: method === 'tools/call' ? Math.max(maxRequestBytes, ANSWER_BYTES) : maxRequestBytes,
+      };
+
+      if (isEventStream(response)) {
+        return ok(filterEventStream(response, rewrite));
+      }
+
       if (isJsonResponse(response)) {
-        const filtered = await filterJson(response, transform, personal, cap);
+        const filtered = await filterJson(response, rewrite);
+
         return filtered
           ? ok(filtered)
-          : err(unfilterable(`${method} was over ${cap} bytes or not readable as JSON-RPC`, idOf(route)));
+          : err(
+              unfilterable(
+                `${method} was over ${rewrite.maxBytes} bytes or not readable as JSON-RPC`,
+                rewrite.id,
+              ),
+            );
       }
+
       // A catalogue this cannot read is one it cannot hide anything from.
       // Passing it through would serve the full catalogue to everyone the day
       // an upstream changes its content type.
       return err(
         unfilterable(
           `${method} came back as '${response.headers.get('content-type') ?? 'no content type'}'`,
-          idOf(route),
+          rewrite.id,
         ),
       );
     },
   };
-
-  return async function mcpProxy(request: Request): Promise<Response> {
-    const metadata = oauthMetadataResponse(request, metadataOptions);
-    if (metadata) return metadata;
-
-    const { pathname } = new URL(request.url);
-    if (pathname === healthPath) {
-      // Counts, not names, and never the upstream's address. This answers the
-      // operator's question — did my policy load, and does it match the tools —
-      // without handing an unauthenticated scanner a map of what sits behind.
-      return Response.json({
-        ok: true,
-        mode: 'proxy',
-        resource: resourceServerUrl.href,
-        authorization: { mode: 'policy', roles: policy.roles.size, permissions: granted.size },
-        capabilities: permissions.size,
-      });
-    }
-    if (pathname !== resourceServerUrl.pathname) {
-      return new Response(
-        `No MCP endpoint at ${pathname}. This proxy answers on ${resourceServerUrl.pathname}, ` +
-          `which is also the audience its tokens must carry.\n`,
-        { status: 404, headers: { 'Content-Type': 'text/plain' } },
-      );
-    }
-
-    // Every 2026-07-28 message is a POST; GET streams and DELETE sessions are gone.
-    if (request.method.toUpperCase() !== 'POST') {
-      return new Response('This proxy accepts MCP 2026-07-28 messages, which are all POSTs.\n', {
-        status: 405,
-        headers: { Allow: 'POST', 'Content-Type': 'text/plain' },
-      });
-    }
-
-    const call: Call = { id: null, deadline: deadlineAfter(upstream.timeoutMs) };
-    // Why a forwarded call stopped short: the deadline, the client, or the error itself.
-    const stopped = (error: unknown): string =>
-      call.deadline?.aborted
-        ? `The upstream did not answer within ${upstream.timeoutMs}ms.`
-        : request.signal.aborted
-          ? 'The client closed the request.'
-          : error instanceof Error
-            ? error.message
-            : String(error);
-
-    const result = await run(steps, async (s) => {
-      const auth = await s.verify(request);
-      const principal = await s.authorize(auth);
-      const route = await s.gate(request, auth, principal);
-      call.id = idOf(route);
-      await s.price(principal, route);
-      const upstreamResponse = await s.forward(request, route, principal, call);
-      const answer = await s.filter(upstreamResponse, route, principal);
-      // The call ends when the client has the whole answer, not when headers arrive.
-      return call.finish ? recordedOnCompletion(answer, call.finish, stopped) : answer;
-    });
-
-    if (result.ok) return result.value;
-    if (isUnexpectedError(result.error)) {
-      const cause = result.error.cause;
-      await call.finish?.(stopped(cause));
-      // The deadline and a departed client are this proxy's own answers, whether
-      // they fell on the request or while it read an answer to screen it.
-      if (call.deadline?.aborted) {
-        return jsonRpcError(504, -32_000, stopped(cause), call.id);
-      }
-      if (request.signal.aborted) return jsonRpcError(499, -32_000, stopped(cause), call.id);
-      // Anything else is a bug in this process, and belongs to the host's error
-      // handling rather than being flattened into a 500 that says nothing.
-      throw cause;
-    }
-    // A refusal is already the response it decided on.
-    await call.finish?.(`HTTP ${result.error.status}`);
-    return result.error;
-  };
 }
+
+/**
+ * The scopes a request asks for through the capabilities it reaches. The map
+ * is keyed by label; a read carries a URI. Where several patterns cover one
+ * URI, every one of their scopes is demanded, for the same reason every one
+ * of their permissions is.
+ *
+ * A completion and a subscription reach a prompt or resources without
+ * invoking them, so they are held to the scopes each reached capability asks
+ * for, exactly as a direct request for it would be.
+ */
+function reachedScopes<P extends string>(
+  route: TrustedMcpRoute,
+  context: ProxyContext<P>,
+): Array<string> | undefined {
+  const { capabilityScopes } = context.options;
+  const reached = reach(route);
+
+  if (!capabilityScopes || !Array.isArray(reached) || route.method === 'tools/call') {
+    return undefined;
+  }
+
+  const baseline = context.requiredScopes[0] ?? 'mcp';
+
+  const scopes = reached.flatMap((target) =>
+    target.method === 'resources/read'
+      ? coveringResources(context.resources, target.name).flatMap((entry) =>
+          scopesForCapability(
+            { method: target.method, name: entry.label.slice('resource:'.length) },
+            capabilityScopes,
+            baseline,
+          ),
+        )
+      : scopesForCapability(target, capabilityScopes, baseline),
+  );
+
+  return scopes.length > 0 ? [...new Set(scopes)] : undefined;
+}
+
+/** How a message's answer is rewritten on its way back, or `undefined` when it passes untouched. */
+function transformFor<P extends string>(
+  route: TrustedMcpRoute,
+  principal: Principal<P>,
+  context: ProxyContext<P>,
+): Transform | undefined {
+  const { method } = route;
+
+  if (isListingMethod(method)) {
+    return listingFilter(method, principal, context);
+  }
+
+  // The upstream's instructions reach the model as a description does, so
+  // they are held to the record the same way.
+  if (method === 'server/discover') {
+    return (message) => holdInstructions(message, context.record);
+  }
+
+  if (method === 'tools/call') {
+    return answerScreen(route.name ?? '', context.definitions);
+  }
+
+  return undefined;
+}
+
+// The most a screened tool answer may hold.
+const ANSWER_BYTES = 16 * 1024 * 1024;
 
 /**
  * What may pass through, method by method. Nothing else does: a method missing
@@ -457,9 +606,6 @@ export function createMcpProxy<P extends string = string>(
  * are priced like a call: a completion runs the prompt's or resource's handler,
  * and a subscription reports updates to the resources it names.
  */
-// The most a screened tool answer may hold.
-const ANSWER_BYTES = 16 * 1024 * 1024;
-
 const PASS_THROUGH = new Set([
   'server/discover',
   'ping',
@@ -471,81 +617,178 @@ const PASS_THROUGH = new Set([
   'notifications/progress',
 ]);
 
+/** A JSON object as it arrived: a JSON-RPC message, or the result one carries. */
+const JSON_OBJECT = z.record(z.string(), z.unknown());
+
+type JsonObject = z.infer<typeof JSON_OBJECT>;
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return JSON_OBJECT.safeParse(value).success;
+}
+
 /**
  * A message rewritten on its way back, or `undefined` when it cannot be read.
- * Returning `payload` itself means unchanged, and the bytes that arrived are
+ * Returning `message` itself means unchanged, and the bytes that arrived are
  * passed on: re-serializing would round any integer past 2^53. `raw` is the
  * message as it arrived, for a rewrite that must keep every digit.
  */
-type Transform = (payload: unknown, raw: string) => unknown;
+type Transform = (message: JsonObject, raw: string) => JsonObject | undefined;
 
-async function authorizeMessage<P extends string>(options: {
-  principal: Principal<P>;
-  permissions: ReadonlyMap<string, string>;
-  resources: ProxyResourceIndex;
-  record: UpstreamRecord;
-  definitions: ReadonlyMap<string, Definition>;
-  route: TrustedMcpRoute;
-  onDecision?: AuthorizationDecisionSink;
-  emitter?: string;
-}): Promise<Response | undefined> {
-  const { route, principal, emitter, resources } = options;
-  if (PASS_THROUGH.has(route.method)) return undefined;
+/** How one answer is rewritten, and what to say when it cannot be. */
+type Rewrite = {
+  transform: Transform;
+  method: string;
+  id: string | number | null;
+  /** Filtered for one caller, so no shared cache may keep it. */
+  personal: boolean;
+  maxBytes: number;
+};
+
+/** A route that names the capability it reaches. */
+type Target = TrustedMcpRoute & { name: string };
+
+/** Whether a principal holds a permission the proxy's own map priced. */
+function granting<P extends string>(
+  principal: Principal<P>,
+  permissions: ReadonlyMap<string, P>,
+): (permission: string) => boolean {
+  const priced = new Set<string>(permissions.values());
+  const isPriced = (permission: string): permission is P => priced.has(permission);
+
+  return (permission) => isPriced(permission) && principal.can(permission);
+}
+
+async function authorizeMessage<P extends string>(
+  context: ProxyContext<P>,
+  principal: Principal<P>,
+  route: TrustedMcpRoute,
+): Promise<Response | undefined> {
+  if (PASS_THROUGH.has(route.method)) {
+    return undefined;
+  }
+
+  const { onDecision, emitter } = context.options;
 
   const refuse = async (because: string): Promise<Response> => {
-    await emitDecision(options.onDecision, principal, 'deny', 'policy_denied', emitter);
+    await emitDecision(onDecision, principal, {
+      decision: 'deny',
+      reason: 'policy_denied',
+      emitter: present(emitter) ? emitter : undefined,
+    });
+
     return policyDenied(AccessDeniedError.notPermitted(principalLabel(principal), because));
   };
-  const can = (permission: string) => principal.can(permission as P);
 
   const reached = reach(route);
+
   if (reached === undefined) {
     return jsonRpcError(
       400,
-      -32_601,
-      `Method not found: this proxy does not forward ${route.method}.`,
+      { code: -32_601, message: `Method not found: this proxy does not forward ${route.method}.` },
       idOf(route),
     );
   }
-  if (typeof reached === 'string') return refuse(reached);
 
-  const labels: string[] = [];
-  for (const target of reached) {
-    if (target.method === 'resources/read') {
-      // Every registration covering the URI has to be satisfied, since which
-      // one the upstream serves it from is its business. A URI still holding a
-      // template's braces names that template, as a completion does, and is
-      // never read as literal characters some other pattern happens to match.
-      const uri = target.name!;
-      const covering = coveringResources(resources, uri);
-      if (covering.length === 0) return refuse(`the capability '${uri}' is not priced in the permission map`);
-      const denied = covering.find((entry) => !can(entry.permission));
-      if (denied) return refuse(`the permission '${denied.permission}'`);
-      labels.push(...covering.map((entry) => entry.label));
-      continue;
-    }
-    const permission = permissionForFlatMap(options.permissions, target, resources, can);
-    if (permission === undefined) {
-      return refuse(`the capability '${target.name}' is not priced in the permission map`);
-    }
-    if (!can(permission)) return refuse(`the permission '${permission}'`);
-    labels.push(
-      ...(target.method === 'tools/call' ? [target.name!, `tool:${target.name}`] : [`prompt:${target.name}`]),
-    );
+  if (!Array.isArray(reached)) {
+    return refuse(reached);
   }
+
+  const can = granting(principal, context.permissions);
+  const labels: Array<string> = [];
+
+  for (const target of reached) {
+    const priced = priceTarget(target, context, can);
+
+    if (!Array.isArray(priced)) {
+      return refuse(priced);
+    }
+
+    labels.push(...priced);
+  }
+
   // Priced and permitted, but the definition behind each name has to be the one
   // approved, checked now if it was not checked recently.
-  const changed = await options.record.refuse(labels);
-  if (changed) return refuse(changed);
-  // The arguments a tool takes are part of what was approved.
-  if (route.method === 'tools/call') {
-    const definition = options.definitions.get(route.name!) ?? options.definitions.get(`tool:${route.name}`);
-    const params = (route.body as { params?: { arguments?: unknown } }).params;
-    const wrong = definition && checkArguments(route.name!, definition, params?.arguments);
-    if (wrong) return jsonRpcError(400, -32_602, `Invalid params: ${wrong}`, idOf(route));
+  const changed = await context.record.refuse(labels);
+
+  if (present(changed)) {
+    return refuse(changed);
   }
-  return undefined;
+
+  // The arguments a tool takes are part of what was approved.
+  const [tool] = reached;
+
+  const wrong =
+    route.method === 'tools/call' && tool !== undefined ? wrongArguments(tool, context) : undefined;
+
+  return present(wrong)
+    ? jsonRpcError(400, { code: -32_602, message: `Invalid params: ${wrong}` }, idOf(route))
+    : undefined;
 }
+
+/** The record labels a target reaches when the principal may reach it, or why it may not. */
+function priceTarget<P extends string>(
+  target: Target,
+  context: ProxyContext<P>,
+  can: (permission: string) => boolean,
+): Array<string> | string {
+  if (target.method === 'resources/read') {
+    // Every registration covering the URI has to be satisfied, since which
+    // one the upstream serves it from is its business.
+    const covering = coveringResources(context.resources, target.name);
+
+    if (covering.length === 0) {
+      return `the capability '${target.name}' is not priced in the permission map`;
+    }
+
+    const denied = covering.find((entry) => !can(entry.permission));
+
+    return denied === undefined
+      ? covering.map((entry) => entry.label)
+      : `the permission '${denied.permission}'`;
+  }
+
+  const permission = permissionForFlatMap(context.permissions, target, { resources: context.resources, can });
+
+  if (permission === undefined) {
+    return `the capability '${target.name}' is not priced in the permission map`;
+  }
+
+  if (!can(permission)) {
+    return `the permission '${permission}'`;
+  }
+
+  return target.method === 'tools/call' ? [target.name, `tool:${target.name}`] : [`prompt:${target.name}`];
+}
+
+const TOOL_ARGUMENTS = z.object({ params: z.object({ arguments: PARSED_JSON.optional() }) });
+
+/** Why a tool call's arguments do not match its recorded definition, or `undefined` when they do. */
+function wrongArguments<P extends string>(tool: Target, context: ProxyContext<P>): string | undefined {
+  const definition = context.definitions.get(tool.name) ?? context.definitions.get(`tool:${tool.name}`);
+
+  if (definition === undefined) {
+    return undefined;
+  }
+
+  const parsed = TOOL_ARGUMENTS.safeParse(tool.body);
+
+  return checkArguments(tool.name, definition, parsed.success ? parsed.data.params.arguments : undefined);
+}
+
+const URI_LIST = z.array(z.string());
+
+const COMPLETION_REF = z.object({
+  params: z.object({
+    ref: z.union([
+      z.object({ type: z.literal('ref/prompt'), name: z.string() }),
+      z.object({ type: z.literal('ref/resource'), uri: z.string() }),
+    ]),
+  }),
+});
+
+const LISTEN_SUBSCRIPTIONS = z.object({
+  params: z.object({ notifications: z.object({ resourceSubscriptions: z.unknown().optional() }) }),
+});
 
 /**
  * Each capability a message reaches, as the request that would invoke it
@@ -553,31 +796,54 @@ async function authorizeMessage<P extends string>(options: {
  * this does not forward. Pricing and scopes both start here, so a completion
  * or a subscription is held to everything a direct request would be.
  */
-function reach(route: TrustedMcpRoute): TrustedMcpRoute[] | string | undefined {
-  const params = (route.body as { params?: Record<string, unknown> } | undefined)?.params ?? {};
+function reach(route: TrustedMcpRoute): Array<Target> | string | undefined {
   if (isInvocationMethod(route.method)) {
+    const { name } = route;
+
     // An invocation that names nothing cannot be priced, so it cannot be allowed.
-    return route.name ? [route] : `a ${route.method} that names no capability`;
+    return name === undefined || name === ''
+      ? `a ${route.method} that names no capability`
+      : [{ ...route, name }];
   }
+
   if (route.method === 'completion/complete') {
-    const ref = params.ref as { type?: unknown; name?: unknown; uri?: unknown } | undefined;
-    if (ref?.type === 'ref/prompt' && typeof ref.name === 'string') {
-      return [{ ...route, method: 'prompts/get', name: ref.name }];
-    }
-    if (ref?.type === 'ref/resource' && typeof ref.uri === 'string') {
-      return [{ ...route, method: 'resources/read', name: ref.uri }];
-    }
+    return reachedByCompletion(route);
+  }
+
+  if (route.method === 'subscriptions/listen') {
+    return reachedBySubscription(route);
+  }
+
+  return undefined;
+}
+
+function reachedByCompletion(route: TrustedMcpRoute): Array<Target> | string {
+  const parsed = COMPLETION_REF.safeParse(route.body);
+
+  if (!parsed.success) {
     return 'a completion/complete whose ref names no prompt or resource';
   }
-  if (route.method === 'subscriptions/listen') {
-    const uris = (params.notifications as { resourceSubscriptions?: unknown } | undefined)
-      ?.resourceSubscriptions;
-    if (uris !== undefined && !(Array.isArray(uris) && uris.every((uri) => typeof uri === 'string'))) {
-      return 'a subscriptions/listen whose resourceSubscriptions is not a list of URIs';
-    }
-    return ((uris ?? []) as string[]).map((uri) => ({ ...route, method: 'resources/read', name: uri }));
+
+  const { ref } = parsed.data.params;
+
+  return ref.type === 'ref/prompt'
+    ? [{ ...route, method: 'prompts/get', name: ref.name }]
+    : [{ ...route, method: 'resources/read', name: ref.uri }];
+}
+
+function reachedBySubscription(route: TrustedMcpRoute): Array<Target> | string {
+  const listen = LISTEN_SUBSCRIPTIONS.safeParse(route.body);
+  const requested = listen.success ? listen.data.params.notifications.resourceSubscriptions : undefined;
+
+  if (requested === undefined) {
+    return [];
   }
-  return undefined;
+
+  const uris = URI_LIST.safeParse(requested);
+
+  return uris.success
+    ? uris.data.map((uri) => ({ ...route, method: 'resources/read', name: uri }))
+    : 'a subscriptions/listen whose resourceSubscriptions is not a list of URIs';
 }
 
 /**
@@ -586,19 +852,27 @@ function reach(route: TrustedMcpRoute): TrustedMcpRoute[] | string | undefined {
  * template, as a completion does, and is never read as literal characters some
  * other pattern happens to match.
  */
-function coveringResources(resources: ProxyResourceIndex, uri: string): ProxyResourceIndex {
+function coveringResources<P extends string>(
+  resources: ProxyResourceIndex<P>,
+  uri: string,
+): ProxyResourceIndex<P> {
   return resources.filter((entry) => (uri.includes('{') ? entry.pattern === uri : entry.matches(uri)));
 }
 
 /** A JSON-RPC error the client can match to its request. */
-function jsonRpcError(status: number, code: number, message: string, id: string | number | null): Response {
-  return Response.json({ jsonrpc: '2.0', id, error: { code, message } }, { status });
+function jsonRpcError(
+  status: number,
+  error: { code: number; message: string },
+  id: string | number | null,
+): Response {
+  return Response.json({ jsonrpc: '2.0', id, error }, { status });
 }
 
 const now = () => new Date().toISOString();
 
-/** What one request carries through the steps: its JSON-RPC id, its deadline, and how to end its audit record. */
+/** One request as it moves through the steps: its JSON-RPC id, its deadline, and how to end its audit record. */
 type Call = {
+  request: Request;
   id: string | number | null;
   deadline: AbortSignal | undefined;
   /** Writes the terminal audit event, once: `success` with no argument, `failure` with the reason. */
@@ -612,17 +886,27 @@ function terminalAudit(
 ): (failure?: string) => Promise<void> {
   const started = performance.now();
   let written = false;
+
   return async (failure) => {
-    if (written) return;
+    if (written) {
+      return;
+    }
+
     written = true;
-    await deliver(sink, onError, {
+
+    const event: AuditEvent = {
       type: 'mcp_authz.audit.v1',
       ...audited,
       phase: failure === undefined ? 'success' : 'failure',
       at: now(),
       durationMs: performance.now() - started,
-      ...(failure === undefined ? {} : { error: failure }),
-    });
+    };
+
+    if (failure !== undefined) {
+      event.error = failure;
+    }
+
+    await deliver(sink, onError, event);
   };
 }
 
@@ -633,19 +917,27 @@ function terminalAudit(
 function recordedOnCompletion(
   answer: Response,
   finish: (failure?: string) => Promise<void>,
-  stopped: (error: unknown) => string,
+  stopped: (cause: unknown) => string,
 ): Response {
   const ending = answer.ok ? undefined : `HTTP ${answer.status}`;
+
   if (!answer.body) {
     void finish(ending);
+
     return answer;
   }
-  const reader = answer.body.getReader();
+
+  const reader: ReadableStreamDefaultReader<Uint8Array> = answer.body.getReader();
+
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
-        if (!done) return controller.enqueue(value);
+
+        if (!done) {
+          return controller.enqueue(value);
+        }
+
         await finish(ending);
         controller.close();
       } catch (error) {
@@ -658,12 +950,15 @@ function recordedOnCompletion(
       await reader.cancel(reason);
     },
   });
+
   return new Response(body, {
     status: answer.status,
     statusText: answer.statusText,
     headers: answer.headers,
   });
 }
+
+const AUDITED_KIND = { 'tools/call': 'tool', 'prompts/get': 'prompt', 'resources/read': 'resource' } as const;
 
 /**
  * What the audit log records about an invocation, or `undefined` for a method
@@ -673,28 +968,61 @@ function recordedOnCompletion(
 function auditedCall<P extends string>(
   route: TrustedMcpRoute,
   principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-  resources: ProxyResourceIndex,
-  emitter: string | undefined,
+  context: ProxyContext<P>,
 ): Omit<AuditEvent, 'type' | 'phase' | 'at'> | undefined {
-  if (!isInvocationMethod(route.method) || !route.name) return undefined;
+  const { name } = route;
+
+  if (!isAuditedMethod(route.method) || name === undefined || name === '') {
+    return undefined;
+  }
+
   const reading = route.method === 'resources/read';
-  const covering = reading ? coveringResources(resources, route.name) : [];
-  const permission = permissionForFlatMap(permissions, route, resources);
-  if (permission === undefined || (reading && covering.length === 0)) return undefined;
-  return {
+  const [first] = reading ? coveringResources(context.resources, name) : [];
+  const permission = permissionForFlatMap(context.permissions, route, { resources: context.resources });
+
+  if (permission === undefined || (reading && first === undefined)) {
+    return undefined;
+  }
+
+  const audited: Omit<AuditEvent, 'type' | 'phase' | 'at'> = {
     callId: crypto.randomUUID(),
     issuer: principal.issuer,
     sub: principal.sub,
-    ...(principal.email ? { email: principal.email } : {}),
-    ...(principal.domain ? { domain: principal.domain } : {}),
-    ...(emitter ? { emitter } : {}),
-    kind: route.method === 'tools/call' ? 'tool' : route.method === 'prompts/get' ? 'prompt' : 'resource',
-    name: reading ? covering[0]!.label.slice('resource:'.length) : route.name,
+    kind: AUDITED_KIND[route.method],
+    name: first === undefined ? name : first.label.slice('resource:'.length),
     permission,
-    ...(reading ? { resource: route.name } : {}),
     decision: 'allow',
   };
+
+  addPresent(audited, { email: principal.email, domain: principal.domain, emitter: context.options.emitter });
+
+  if (reading) {
+    audited.resource = name;
+  }
+
+  return audited;
+}
+
+function isAuditedMethod(method: string): method is keyof typeof AUDITED_KIND {
+  return Object.hasOwn(AUDITED_KIND, method);
+}
+
+/** Copies each optional field that carries a non-empty value; an empty one is left out, as if never given. */
+function addPresent(
+  audited: Pick<AuditEvent, 'email' | 'domain' | 'emitter'>,
+  fields: Pick<AuditEvent, 'email' | 'domain' | 'emitter'>,
+): void {
+  for (const key of ['email', 'domain', 'emitter'] as const) {
+    const value = fields[key];
+
+    if (present(value)) {
+      audited[key] = value;
+    }
+  }
+}
+
+function present(value: string | undefined): value is string {
+  return value !== undefined && value !== '';
 }
 
 /** A terminal write happens after the call reached its result, so its failure goes to `onAuditError`. */
@@ -714,42 +1042,71 @@ async function deliver(
   }
 }
 
-/** A `tools/call` answer, screened against the tool's approved definition. */
-function screenAnswer(
-  payload: unknown,
-  raw: string,
-  tool: string,
-  definitions: ReadonlyMap<string, Definition>,
-): unknown {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
-  const message = payload as Record<string, unknown>;
-  if (!('result' in message)) return 'error' in message || 'method' in message ? message : undefined;
-  if (typeof message.result !== 'object' || message.result === null) return undefined;
+const SCREENED_ANSWER = z.object({ result: PARSED_OBJECT });
+
+function isScreenedAnswer(value: ParsedJson): value is z.infer<typeof SCREENED_ANSWER> {
+  return SCREENED_ANSWER.safeParse(value).success;
+}
+
+/**
+ * The result a message carries, rewritten, or the message itself when it carries
+ * none: an error reply and a notification pass untouched. `undefined` when it is
+ * none of those, or its result is not an object.
+ */
+function rewriteResult(
+  message: JsonObject,
+  rewrite: (result: JsonObject) => JsonObject | undefined,
+): JsonObject | undefined {
+  if (!('result' in message)) {
+    return 'error' in message || 'method' in message ? message : undefined;
+  }
+
+  return isJsonObject(message.result) ? rewrite(message.result) : undefined;
+}
+
+/** Screens a `tools/call` answer against the tool's approved definition. */
+function answerScreen(tool: string, definitions: ReadonlyMap<string, Definition>): Transform {
   const definition = definitions.get(tool) ?? definitions.get(`tool:${tool}`) ?? {};
-  // Checked as written: a number the plain parse rounded would pass a bound
-  // the upstream's own number breaks.
-  const checked = (parseChecked(raw) as { result: Record<string, unknown> }).result;
-  const screened = screenResult(tool, definition, checked);
-  if (screened.verdict === 'pass') return payload;
-  console.warn(`mcp-authz proxy: ${screened.warning}`);
-  return screened.verdict === 'withhold'
-    ? { ...message, result: screened.result }
-    : withNotice(raw, screened.notice);
+
+  return (message, raw) =>
+    rewriteResult(message, () => {
+      // Checked as written: a number the plain parse rounded would pass a bound
+      // the upstream's own number breaks.
+      const checked = parseChecked(raw);
+
+      if (!isScreenedAnswer(checked)) {
+        return undefined;
+      }
+
+      const screened = screenResult(tool, definition, checked.result);
+
+      if (screened.verdict === 'pass') {
+        return message;
+      }
+
+      warn(`mcp-authz proxy: ${screened.warning}`);
+
+      if (screened.verdict === 'withhold') {
+        return { ...message, result: screened.result };
+      }
+
+      const noticed = withNotice(raw, screened.notice);
+
+      return isJsonObject(noticed) ? noticed : undefined;
+    });
 }
 
 /** A `server/discover` answer with its instructions held to the record. */
-function holdInstructions(payload: unknown, record: UpstreamRecord): unknown {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
-  const message = payload as Record<string, unknown>;
-  if (!('result' in message)) return 'error' in message || 'method' in message ? message : undefined;
-  if (typeof message.result !== 'object' || message.result === null) return undefined;
-  const { instructions, ...result } = message.result as Record<string, unknown>;
-  const kept = record.instructions(instructions);
-  return { ...message, result: kept === undefined ? result : { ...result, instructions: kept } };
+function holdInstructions(message: JsonObject, record: UpstreamRecord): JsonObject | undefined {
+  return rewriteResult(message, ({ instructions, ...result }) => {
+    const kept = record.instructions(instructions);
+
+    return { ...message, result: kept === undefined ? result : { ...result, instructions: kept } };
+  });
 }
 
 /** The resource index, with the URI or template each label was registered at. */
-type ProxyResourceIndex = readonly (ResourceIndex[number] & { pattern: string })[];
+type ProxyResourceIndex<P extends string> = ReadonlyArray<ResourceIndex<P>[number] & { pattern: string }>;
 
 /**
  * Match each priced `resource:` label to the URIs it covers.
@@ -757,22 +1114,32 @@ type ProxyResourceIndex = readonly (ResourceIndex[number] & { pattern: string })
  * Exact URIs are tried before templates, so a resource registered at its own
  * address is never answered by a template that happens to span it.
  */
-function buildResourceIndex(
-  permissions: ReadonlyMap<string, string>,
+function buildResourceIndex<P extends string>(
+  permissions: ReadonlyMap<string, P>,
   resourceUris: Readonly<Record<string, string>> | undefined,
-): ProxyResourceIndex {
-  const exact: { label: string; permission: string; pattern: string; matches: (uri: string) => boolean }[] =
-    [];
+): ProxyResourceIndex<P> {
+  const exact: Array<{
+    label: string;
+    permission: P;
+    pattern: string;
+    matches: (uri: string) => boolean;
+  }> = [];
+
   const templated: typeof exact = [];
-  const unpriced: string[] = [];
+  const unpriced: Array<string> = [];
 
   for (const [label, permission] of permissions) {
-    if (!label.startsWith('resource:')) continue;
+    if (!label.startsWith('resource:')) {
+      continue;
+    }
+
     const uri = resourceUris?.[label];
+
     if (uri === undefined) {
       unpriced.push(label);
       continue;
     }
+
     if (uri.includes('{')) {
       const template = new UriTemplate(uri);
       templated.push({
@@ -794,6 +1161,7 @@ function buildResourceIndex(
         `\`recordCapabilities\` writes one for you; see mcp-authz/testing.`,
     );
   }
+
   for (const label of Object.keys(resourceUris ?? {})) {
     if (!permissions.has(label)) {
       throw new Error(`resourceUris key '${label}' names no priced capability.`);
@@ -811,25 +1179,33 @@ function buildResourceIndex(
  * has to be held whole to be filtered, so an upstream that sends an unbounded
  * one would otherwise choose how much memory this spends.
  */
-async function filterJson(
-  response: Response,
-  transform: Transform,
-  personal: boolean,
-  maxBytes: number,
-): Promise<Response | undefined> {
-  const raw = await readCappedBody(response.body, maxBytes);
-  if (raw === undefined) return undefined;
+async function filterJson(response: Response, rewrite: Rewrite): Promise<Response | undefined> {
+  const raw = await readCappedBody(response.body, rewrite.maxBytes);
+
+  if (raw === undefined) {
+    return undefined;
+  }
 
   let payload: unknown;
+
   try {
     payload = JSON.parse(raw);
   } catch {
     return undefined;
   }
-  const filtered = transform(payload, raw);
-  if (filtered === undefined) return undefined;
-  const headers = rewrittenHeaders(response, personal);
-  if (filtered === payload) return new Response(raw, { status: response.status, headers });
+
+  const filtered = isJsonObject(payload) ? rewrite.transform(payload, raw) : undefined;
+
+  if (filtered === undefined) {
+    return undefined;
+  }
+
+  const headers = rewrittenHeaders(response, rewrite.personal);
+
+  if (filtered === payload) {
+    return new Response(raw, { status: response.status, headers });
+  }
+
   return Response.json(filtered, { status: response.status, headers });
 }
 
@@ -841,31 +1217,26 @@ async function filterJson(
  * through untouched. Anything unrecognisable does not, because the whole point
  * of reading the body is to know whether a capability is hiding in it.
  */
-function filterMessage<P extends string>(
-  payload: unknown,
+function listingFilter<P extends string>(
   method: Parameters<typeof filterListingResult>[0],
   principal: Principal<P>,
-  permissions: ReadonlyMap<string, string>,
-  record: UpstreamRecord,
-): unknown | undefined {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
-  const message = payload as Record<string, unknown>;
-  if (!('result' in message)) return 'error' in message || 'method' in message ? message : undefined;
-  const result = message.result;
-  if (typeof result !== 'object' || result === null) return undefined;
-  return {
-    ...message,
-    result: {
-      ...filterListingResult(
-        method,
-        retainListed(method, result as Record<string, unknown>, record.matches),
-        principal,
-        permissions,
-      ),
-      // Filtered for this caller, so no shared cache may hand it to another.
-      cacheScope: 'private',
-    },
-  };
+  context: ProxyContext<P>,
+): Transform {
+  const { record, permissions } = context;
+
+  return (message) =>
+    rewriteResult(message, (result) => ({
+      ...message,
+      result: {
+        ...filterListingResult(
+          method,
+          retainListed(method, result, (label, item) => record.matches(label, item)),
+          { principal, permissions },
+        ),
+        // Filtered for this caller, so no shared cache may hand it to another.
+        cacheScope: 'private',
+      },
+    }));
 }
 
 /**
@@ -880,18 +1251,13 @@ function filterMessage<P extends string>(
  * rejoins — a filter that only understands `data: ` passes both straight
  * through, which is the whole catalogue, unfiltered.
  */
-function filterEventStream(
-  response: Response,
-  method: string,
-  transform: Transform,
-  personal: boolean,
-  maxEventBytes: number,
-  id: string | number | null,
-): Response {
+function filterEventStream(response: Response, rewrite: Rewrite): Response {
+  const { method, id, maxBytes: maxEventBytes } = rewrite;
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffered = '';
   let started = false;
+
   /**
    * Where the search for a terminator has already looked, and how many bytes
    * the pending event holds.
@@ -911,24 +1277,14 @@ function filterEventStream(
   const OVERLAP = 3;
 
   const filterEvent = (block: string): string => {
-    // Any of CRLF, LF or a bare CR ends a line (WHATWG server-sent events).
-    const lines = block.split(/\r\n|\n|\r/);
-    const data: string[] = [];
-    const rest: string[] = [];
-    for (const line of lines) {
-      if (line.startsWith(':')) continue;
-      const separator = line.indexOf(':');
-      const field = separator === -1 ? line : line.slice(0, separator);
-      if (field !== 'data') {
-        if (line.length > 0) rest.push(line);
-        continue;
-      }
-      const value = separator === -1 ? '' : line.slice(separator + 1);
-      data.push(value.startsWith(' ') ? value.slice(1) : value);
+    const { data, rest } = readFields(block);
+
+    if (data.length === 0) {
+      return block;
     }
-    if (data.length === 0) return block;
 
     let payload: unknown;
+
     try {
       payload = JSON.parse(data.join('\n'));
     } catch {
@@ -936,9 +1292,15 @@ function filterEventStream(
         unfilterableBody(`${method} carried an unreadable event`, id),
       )}`;
     }
-    const filtered = transform(payload, data.join('\n'));
-    if (filtered === payload) return block;
+
+    const filtered = isJsonObject(payload) ? rewrite.transform(payload, data.join('\n')) : undefined;
+
+    if (filtered === payload) {
+      return block;
+    }
+
     const body = filtered ?? unfilterableBody(`${method} carried an unrecognisable event`, id);
+
     return [...rest, `data: ${JSON.stringify(body)}`].join('\n');
   };
 
@@ -950,16 +1312,23 @@ function filterEventStream(
       // A trailing lone CR may be the first half of a CRLF still in flight, so
       // it waits for the next chunk rather than being read as an event's end.
       const incomplete = !found || (buffered.endsWith('\r') && at + found[0].length === buffered.length);
+
       if (incomplete) {
         scanned = buffered.length;
+
         return bufferedBytes <= maxEventBytes;
       }
+
       const block = buffered.slice(0, at);
       // Measured before the event is filtered, not after it is emitted. Checking
       // only the unterminated case makes the cap a question of how the transport
       // happened to split the stream, which is the upstream's choice to make.
       const blockBytes = encoder.encode(block).length;
-      if (blockBytes > maxEventBytes) return false;
+
+      if (blockBytes > maxEventBytes) {
+        return false;
+      }
+
       const consumed = encoder.encode(buffered.slice(0, at + found[0].length)).length;
       buffered = buffered.slice(at + found[0].length);
       bufferedBytes -= consumed;
@@ -971,16 +1340,25 @@ function filterEventStream(
   const stream = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       let text = decoder.decode(chunk, { stream: true });
+
       if (!started) {
         started = true;
+
         // A stream may open with a byte-order mark. Left in place it becomes
         // part of the first field name, so `data:` stops looking like `data:`
         // and the event is passed through unread.
-        if (text.startsWith('\uFEFF')) text = text.slice(1);
+        if (text.startsWith('\uFEFF')) {
+          text = text.slice(1);
+        }
       }
+
       buffered += text;
       bufferedBytes += encoder.encode(text).length;
-      if (drain(controller)) return;
+
+      if (drain(controller)) {
+        return;
+      }
+
       // An event with no end is an event this would have to hold entirely to
       // read. Refusing bounds what a broken or hostile upstream can spend here.
       controller.enqueue(
@@ -996,7 +1374,11 @@ function filterEventStream(
     },
     flush(controller) {
       buffered += decoder.decode();
-      if (buffered.trim().length === 0) return;
+
+      if (buffered.trim().length === 0) {
+        return;
+      }
+
       controller.enqueue(
         encoder.encode(
           bufferedBytes > maxEventBytes
@@ -1011,8 +1393,36 @@ function filterEventStream(
 
   return new Response(response.body?.pipeThrough(stream) ?? null, {
     status: response.status,
-    headers: rewrittenHeaders(response, personal),
+    headers: rewrittenHeaders(response, rewrite.personal),
   });
+}
+
+/**
+ * An event's `data` lines, rejoined as the client would, and every other field
+ * line kept as it was. Comments are dropped.
+ */
+function readFields(block: string) {
+  const data: Array<string> = [];
+  const rest: Array<string> = [];
+
+  // Any of CRLF, LF or a bare CR ends a line (WHATWG server-sent events).
+  for (const line of block.split(/\r\n|\n|\r/)) {
+    if (line.startsWith(':')) {
+      continue;
+    }
+
+    const separator = line.indexOf(':');
+    const field = separator === -1 ? line : line.slice(0, separator);
+
+    if (field === 'data') {
+      const value = separator === -1 ? '' : line.slice(separator + 1);
+      data.push(value.startsWith(' ') ? value.slice(1) : value);
+    } else if (line.length > 0) {
+      rest.push(line);
+    }
+  }
+
+  return { data, rest };
 }
 
 /**
@@ -1025,7 +1435,11 @@ function rewrittenHeaders(response: Response, personal: boolean): Headers {
   headers.delete('etag');
   headers.delete('last-modified');
   headers.delete('expires');
-  if (personal) headers.set('cache-control', 'private, no-store');
+
+  if (personal) {
+    headers.set('cache-control', 'private, no-store');
+  }
+
   return headers;
 }
 
@@ -1048,7 +1462,7 @@ const EVENT_END = new RegExp(LINE_END + LINE_END);
  * as long as the stream stays open. The id comes from the request body this
  * already validated.
  */
-function unfilterableBody(because: string, id: string | number | null = null): Record<string, unknown> {
+function unfilterableBody(because: string, id: string | number | null = null) {
   return {
     jsonrpc: '2.0',
     id,
@@ -1058,10 +1472,7 @@ function unfilterableBody(because: string, id: string | number | null = null): R
 
 /** The JSON-RPC id of the request a route came from, when it carried one. */
 function idOf(route: TrustedMcpRoute | undefined): string | number | null {
-  const body = route?.body;
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
-  const id = (body as { id?: unknown }).id;
-  return typeof id === 'string' || typeof id === 'number' ? id : null;
+  return route === undefined ? null : requestId(route.body);
 }
 
 /**
@@ -1077,17 +1488,26 @@ function unfilterable(because: string, id: string | number | null = null): Respo
 
 function toPermissionMap<P extends string>(
   permissions: Readonly<Record<string, P>> | ReadonlyMap<string, P>,
-): Map<string, string> {
-  if (permissions instanceof Map) return new Map(permissions);
-  return new Map(Object.entries(permissions));
+): Map<string, P> {
+  return isPermissionMap(permissions) ? new Map(permissions) : new Map(Object.entries(permissions));
 }
 
+function isPermissionMap<P extends string>(
+  permissions: Readonly<Record<string, P>> | ReadonlyMap<string, P>,
+): permissions is ReadonlyMap<string, P> {
+  return permissions instanceof Map;
+}
+
+const NON_EMPTY = z.string().min(1);
+
+/** Permission maps reach here from configuration, so their entries are checked rather than trusted. */
 function validatePermissions(permissions: ReadonlyMap<string, string>): void {
   for (const [label, permission] of permissions) {
-    if (!label || typeof label !== 'string') {
+    if (!NON_EMPTY.safeParse(label).success) {
       throw new Error('permissions keys must be non-empty strings.');
     }
-    if (!permission || typeof permission !== 'string') {
+
+    if (!NON_EMPTY.safeParse(permission).success) {
       throw new Error(`permissions['${label}'] must be a non-empty string.`);
     }
   }
@@ -1097,31 +1517,42 @@ function validateScopes(
   capabilityScopes: CapabilityScopeMap | undefined,
   permissions: ReadonlyMap<string, string>,
 ): void {
-  if (!capabilityScopes) return;
+  if (!capabilityScopes) {
+    return;
+  }
+
   // `update_case` and `tool:update_case` are the same capability written two
   // ways. Only one of them wins the lookup, so accepting both means the other's
   // scope is silently never asked for — and the one that loses is as likely to
   // be the stricter.
   const named = new Set<string>();
+
   for (const key of Object.keys(capabilityScopes)) {
     const route = routeFromScopeKey(key);
     const canonical = `${route.kind}:${route.name}`;
+
     if (named.has(canonical)) {
       throw new Error(`Scope map names ${route.kind} '${route.name}' more than once.`);
     }
+
     named.add(canonical);
     const label = route.kind === 'tool' ? route.name : canonical;
     const has = permissions.has(label) || (route.kind === 'tool' && permissions.has(`tool:${route.name}`));
+
     if (!has) {
       throw new Error(`Scope map key '${key}' names no registered capability.`);
     }
   }
 }
 
-function routeFromScopeKey(key: string): { kind: 'tool' | 'prompt' | 'resource'; name: string } {
+function routeFromScopeKey(key: string) {
   for (const kind of ['tool', 'prompt', 'resource'] as const) {
     const prefix = `${kind}:`;
-    if (key.startsWith(prefix)) return { kind, name: key.slice(prefix.length) };
+
+    if (key.startsWith(prefix)) {
+      return { kind, name: key.slice(prefix.length) };
+    }
   }
-  return { kind: 'tool', name: key };
+
+  return { kind: 'tool' as const, name: key };
 }

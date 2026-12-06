@@ -1,11 +1,11 @@
-import {
-  OAuthError,
-  OAuthErrorCode,
-  type AuthInfo,
-  type OAuthMetadata,
-  type OAuthTokenVerifier,
-} from '@modelcontextprotocol/server';
+import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
+import type { AuthInfo, OAuthMetadata, OAuthTokenVerifier } from '@modelcontextprotocol/server';
 import type { Provider } from './providers';
+
+/** What createMcpFetch or createMcpProxy needs to sign people in through a provider. */
+export type ProviderLogin = { oauthMetadata: OAuthMetadata; tokenVerifier: OAuthTokenVerifier };
+
+const invalid = (why: string) => new OAuthError(OAuthErrorCode.InvalidToken, why);
 
 /**
  * Puts a provider's sign-in in front of mcp-authz, with no authorization server
@@ -28,23 +28,33 @@ export function providerLogin(
     cacheMs = 60_000,
   }: { resourceServerUrl: URL; allowUnboundTokens?: boolean; cacheMs?: number },
   { fetch = globalThis.fetch, now = Date.now }: { fetch?: typeof globalThis.fetch; now?: () => number } = {},
-): { oauthMetadata: OAuthMetadata; tokenVerifier: OAuthTokenVerifier } {
+): ProviderLogin {
   if (!provider.issuedHere && !allowUnboundTokens) {
     throw new Error(
       `${provider.name} has no issuedHere check. ` +
         'Pass allowUnboundTokens: true to accept any token it issues to the person.',
     );
   }
-  const invalid = (why: string) => new OAuthError(OAuthErrorCode.InvalidToken, why);
+
   const verified = new Map<string, { info: AuthInfo; until: number }>();
 
-  async function verify(token: string): Promise<AuthInfo> {
+  async function verify(token: string): Promise<AuthInfo & { expiresAt: number }> {
     const issued = provider.issuedHere ? await provider.issuedHere(token, fetch) : {};
-    if (!issued) throw invalid('Token was not issued for this server.');
-    if (issued.expiresAt !== undefined && issued.expiresAt * 1000 <= now())
+
+    if (!issued) {
+      throw invalid('Token was not issued for this server.');
+    }
+
+    if (issued.expiresAt !== undefined && issued.expiresAt * 1000 <= now()) {
       throw invalid('Token has expired.');
+    }
+
     const who = await provider.whoIs(token, fetch);
-    if (!who) throw invalid(`${provider.name} did not recognise the token.`);
+
+    if (!who) {
+      throw invalid(`${provider.name} did not recognise the token.`);
+    }
+
     return {
       token,
       clientId: provider.name,
@@ -70,16 +80,27 @@ export function providerLogin(
     tokenVerifier: {
       async verifyAccessToken(token) {
         const cached = verified.get(token);
-        if (cached && cached.until > now()) return cached.info;
+
+        if (cached && cached.until > now()) {
+          return cached.info;
+        }
+
         verified.delete(token);
         const info = await verify(token);
+
         if (cacheMs > 0) {
           // Drop lapsed entries once the map grows, so it tracks live tokens only.
           if (verified.size >= 10_000) {
-            for (const [key, entry] of verified) if (entry.until <= now()) verified.delete(key);
+            for (const [key, entry] of verified) {
+              if (entry.until <= now()) {
+                verified.delete(key);
+              }
+            }
           }
-          verified.set(token, { info, until: Math.min(now() + cacheMs, info.expiresAt! * 1000) });
+
+          verified.set(token, { info, until: Math.min(now() + cacheMs, info.expiresAt * 1000) });
         }
+
         return info;
       },
     },

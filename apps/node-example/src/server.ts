@@ -1,4 +1,5 @@
-import { authz, type AuditEvent } from 'mcp-authz';
+import { authz } from 'mcp-authz';
+import type { AuditEvent } from 'mcp-authz';
 import { instrumentMcpServer } from 'autotel-mcp-instrumentation/server';
 import { createOtelAuditSink } from 'mcp-authz/otel';
 import { z } from 'zod';
@@ -22,7 +23,7 @@ export const tools = [
       description: 'Return the verified caller and what they may do',
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
-    async (_args, { principal }) => ({
+    (_args, { principal }) => ({
       content: [
         {
           type: 'text' as const,
@@ -45,7 +46,7 @@ export const tools = [
       annotations: { readOnlyHint: true },
       audit: ({ id }) => `case:${id}`,
     },
-    async ({ id }) => ({
+    ({ id }) => ({
       content: [{ type: 'text' as const, text: JSON.stringify(cases.get(id) ?? null, null, 2) }],
     }),
   ),
@@ -60,8 +61,9 @@ export const tools = [
     },
     // No permission check in here. An editor got this tool registered; a reader
     // never saw it. The handler only does the work.
-    async ({ id, title }) => {
+    ({ id, title }) => {
       cases.set(id, { id, title });
+
       return { content: [{ type: 'text' as const, text: `Updated ${id}` }] };
     },
   ),
@@ -76,7 +78,7 @@ export const tools = [
       argsSchema: z.object({ id: z.string() }),
       audit: ({ id }) => `case:${id}`,
     },
-    async ({ id }) => ({
+    ({ id }) => ({
       messages: [
         {
           role: 'user' as const,
@@ -98,7 +100,7 @@ export const tools = [
       description: 'Every case this caller may read',
       mimeType: 'application/json',
     },
-    async (uri) => ({
+    (uri) => ({
       contents: [{ uri: uri.href, text: JSON.stringify([...cases.values()], null, 2) }],
     }),
   ),
@@ -109,7 +111,7 @@ export const tools = [
  * account; this says which person was behind the call, and which case.
  */
 function logDecision(event: AuditEvent): void {
-  console.log(JSON.stringify(event));
+  process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
 const onAudit = createOtelAuditSink({ hashKey: process.env.AUDIT_HASH_KEY });
@@ -120,6 +122,7 @@ const createServer = server(tools, {
   emitter: 'mcp-authz-node-example',
   onAudit: (event) => {
     logDecision(event);
+
     return onAudit(event);
   },
 });

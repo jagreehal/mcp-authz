@@ -5,11 +5,17 @@ import { policy } from './policy';
 
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];
-  if (!value) throw new Error(`${name} is required.`);
+
+  if (value === undefined || value === '') {
+    throw new Error(`${name} is required.`);
+  }
+
   return value;
 }
 
-export function proxyFromEnv(env: Record<string, string | undefined> = process.env) {
+export function proxyFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): (request: Request) => Promise<Response> {
   const { onAudit, onDecision } = createOtelAuthzSinks({ hashKey: env.AUDIT_HASH_KEY });
   const resourceServerUrl = new URL(required(env, 'MCP_PUBLIC_URL'));
   const issuer = required(env, 'OAUTH_ISSUER');

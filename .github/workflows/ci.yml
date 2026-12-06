@@ -59,6 +59,18 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter mcp-authz exec vitest run src/wrap.story.test.ts src/windows-job.test.ts src/journey.story.test.ts --testTimeout=30000 --hookTimeout=30000
 
+  python-ratchet:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jagreehal/autoratchet@v0.7.0
+        with:
+          path: packages/mcp-authz-python apps/python-example
+
   python-quality:
     needs: changes
     if: needs.changes.outputs.python == 'true'

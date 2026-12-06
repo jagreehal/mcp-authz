@@ -1,13 +1,21 @@
-import type { McpServer } from '@modelcontextprotocol/server';
+import type {
+  CallToolResult,
+  GetPromptResult,
+  JSONObject,
+  McpServer,
+  ReadResourceResult,
+  RegisteredPrompt,
+  RegisteredResource,
+  RegisteredResourceTemplate,
+  RegisteredTool,
+  ResourceMetadata,
+  ResourceTemplate,
+  ServerContext,
+  Variables,
+} from '@modelcontextprotocol/server';
 import type { Principal } from './policy';
-import {
-  approvalPredicate,
-  guarding,
-  type ApprovalSink,
-  type AuditErrorSink,
-  type AuditSink,
-  type Capability,
-} from './tools';
+import { approvalPredicate, guarding } from './tools';
+import type { ApprovalSink, AuditErrorSink, AuditSink, Capability } from './tools';
 
 /**
  * Gate a server somebody else builds.
@@ -26,7 +34,7 @@ import {
  * const server = options.wrap ? options.wrap(new McpServer(info, opts)) : new McpServer(info, opts);
  *
  * // in your connector
- * buildServer(config, { wrap: (server) => gate(server, principal, PERMISSIONS) })
+ * buildServer(config, { wrap: (server) => gate(server, principal, { permissions: PERMISSIONS }) })
  * ```
  *
  * Unpermitted registrations are registered and immediately disabled rather than
@@ -34,7 +42,9 @@ import {
  * SDK does the list-filtering and the refusal.
  */
 
-export type GateOptions = {
+export type GateOptions<P extends string = string> = {
+  /** The permission each capability costs. A registration it does not name fails the boot. */
+  permissions: PermissionMap<P>;
   /** Same event as `authz`, for tools this package did not define. */
   onAudit?: AuditSink;
   /** Names this deployment on every event it emits. See `ServerOptions`. */
@@ -45,13 +55,13 @@ export type GateOptions = {
    * Name the thing a call touched, keyed by the same label as `permissions`.
    * Their tool, your domain knowledge.
    */
-  audit?: Readonly<Record<string, (args: never) => string | undefined>>;
+  audit?: Readonly<Record<string, ArgsReader<string | undefined>>>;
   /**
    * Ask a person before one of their tools runs, keyed by the same label. The
    * one thing worth adding to somebody else's destructive tool without touching
    * their code.
    */
-  approval?: Readonly<Record<string, boolean | ((args: never) => boolean)>>;
+  approval?: Readonly<Record<string, boolean | ArgsReader<boolean>>>;
   /** Awaited human decision. Required when `approval` names anything. */
   onApproval?: ApprovalSink;
   /** Silence is a refusal after this long. Defaults to 45s, as in `authz`. */
@@ -61,96 +71,180 @@ export type GateOptions = {
 /** Bare name for a tool, `prompt:`/`resource:` prefixed for the rest. */
 export type PermissionMap<P extends string> = Readonly<Record<string, P>> | ReadonlyMap<string, P>;
 
+/** What the SDK hands a callback first: parsed arguments, a URI, or the request context. */
+type CallbackArg = JSONObject | URL | ServerContext | Variables;
+
+/**
+ * Reads a capability's arguments. Method syntax, so a reader typed for its own
+ * tool's arguments is still assignable here.
+ */
+type ArgsReader<R> = { read(args: CallbackArg): R }['read'];
+
+type Registered = RegisteredTool | RegisteredPrompt | RegisteredResource | RegisteredResourceTemplate;
+
+type CallbackResult = CallToolResult | GetPromptResult | ReadResourceResult;
+
+type Callback<R extends CallbackResult> = (
+  this: Registered,
+  first: CallbackArg,
+  ...rest: Array<CallbackArg>
+) => R | Promise<R>;
+
+type RegistrationConfig = { title?: string; description?: string };
+
+/** What a register method returns. `gate` only needs to switch it off. */
+type Handle = { disable?: () => void } | undefined;
+
+/**
+ * The three register methods, as `gate` calls them. Optional because a server
+ * somebody else built need not have all three; calling a missing one throws.
+ */
+type Registrar = {
+  registerTool?(name: string, config: RegistrationConfig, callback: Callback<CallToolResult>): Handle;
+  registerPrompt?(name: string, config: RegistrationConfig, callback: Callback<GetPromptResult>): Handle;
+  registerResource?(
+    name: string,
+    uri: string | ResourceTemplate,
+    config: ResourceMetadata,
+    callback: Callback<ReadResourceResult>,
+  ): Handle;
+};
+
+type Gating<P extends string> = {
+  principal: Principal<P>;
+  required: ReadonlyMap<string, P>;
+  options: Omit<GateOptions<P>, 'permissions'>;
+};
+
+/** A registration `gate` has priced, and whether it asks a person first. */
+type Admitted<P extends string> = {
+  kind: Capability;
+  name: string;
+  label: string;
+  permission: P;
+  needsApproval: ArgsReader<boolean> | undefined;
+};
+
 export function gate<P extends string>(
   server: McpServer,
   principal: Principal<P>,
-  permissions: PermissionMap<P>,
-  options: GateOptions = {},
+  { permissions, ...options }: GateOptions<P>,
 ): McpServer {
-  const required = isMapLike<P>(permissions)
-    ? new Map(permissions)
-    : new Map(Object.entries(permissions as Record<string, P>));
+  // A plain record has no Symbol.iterator; every ReadonlyMap does.
+  const required: ReadonlyMap<string, P> =
+    Symbol.iterator in permissions ? new Map(permissions) : new Map(Object.entries(permissions));
 
-  const wrap = (kind: Capability, register: (...args: never[]) => unknown) =>
-    function gated(this: unknown, ...args: unknown[]) {
-      const name = String(args[0]);
-      const label = kind === 'tool' ? name : `${kind}:${name}`;
-      const permission = required.get(label);
+  const gating: Gating<P> = { principal, required, options };
+  const registrar: Registrar = server;
+  const registerTool = registrar.registerTool?.bind(server);
+  const registerPrompt = registrar.registerPrompt?.bind(server);
+  const registerResource = registrar.registerResource?.bind(server);
 
-      if (permission === undefined) {
-        // Deny by default, loudly. Dropping it silently is how a tool nobody
-        // priced ends up reachable by everyone, or by nobody, with no error.
-        throw new Error(
-          `gate(): no permission declared for ${kind} '${name}'. ` +
-            `Add '${label}' to the permission map, or stop registering it.`,
-        );
-      }
+  const gated = <R extends CallbackResult>(
+    admitted: Admitted<P>,
+    callback: Callback<R>,
+    register: (guarded: Callback<R>) => Handle,
+  ): Handle => settle(principal, admitted, register(guard(gating, admitted, callback)));
 
-      const approval = options.approval?.[label] as boolean | ((args: unknown) => boolean) | undefined;
-      if (approval && !options.onApproval) {
-        throw new Error(`gate(): ${kind} '${name}' asks for approval, but no 'onApproval' was passed.`);
-      }
-
-      // The handler is the last argument for all three register methods.
-      const last = args.length - 1;
-      const handler = args[last];
-      if ((options.onAudit || approval) && typeof handler === 'function') {
-        // The same wrapper `authz` capabilities use, so a gated tool and a
-        // defined one cannot emit subtly different events or ask differently.
-        const record = guarding<unknown>(
-          kind,
-          name,
-          permission,
-          options.audit?.[label] as ((args: unknown) => string | undefined) | undefined,
-          principal,
-          {
-            onAudit: options.onAudit,
-            onAuditError: options.onAuditError,
-            onApproval: options.onApproval,
-            approvalTimeoutMs: options.approvalTimeoutMs ?? 45_000,
-            needsApproval: approvalPredicate(approval),
-            ...(options.emitter ? { emitter: options.emitter } : {}),
-          },
-        );
-        const inner = handler as (...called: unknown[]) => unknown;
-        args[last] = async function guarded(this: unknown, ...called: unknown[]) {
-          return record(called[0], () => inner.apply(this, called));
-        };
-      }
-
-      const registered = register.apply(server, args as never[]) as { disable?: () => void };
-      if (!principal.can(permission)) {
-        if (typeof registered?.disable !== 'function') {
-          throw new Error(`gate(): SDK registration for ${kind} '${name}' cannot be disabled safely.`);
-        }
-        registered.disable();
-      }
-      return registered;
-    };
-
-  const gatedMethods: Record<string, unknown> = {
-    registerTool: wrap('tool', server.registerTool as never),
-    registerPrompt: wrap('prompt', server.registerPrompt as never),
-    registerResource: wrap('resource', server.registerResource as never),
+  const methods: Registrar = {
+    registerTool: (name, config, callback) =>
+      gated(admit(gating, 'tool', name), callback, (guarded) => present(registerTool)(name, config, guarded)),
+    registerPrompt: (name, config, callback) =>
+      gated(admit(gating, 'prompt', name), callback, (guarded) =>
+        present(registerPrompt)(name, config, guarded),
+      ),
+    // The SDK's own four parameters, taken whole.
+    registerResource: (name, ...[uri, config, callback]) =>
+      gated(admit(gating, 'resource', name), callback, (guarded) =>
+        present(registerResource)(name, uri, config, guarded),
+      ),
   };
 
-  return new Proxy(server, {
-    get(target, property) {
-      const gatedMethod = gatedMethods[property as string];
-      if (gatedMethod) return gatedMethod;
-      // Read off the target and bind to it: a class with private fields throws
-      // if its methods run with the proxy as `this`.
-      const value = target[property as keyof McpServer];
-      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
-    },
-  });
+  // Own properties shadow the prototype's methods, so every other method still
+  // runs on the server itself, private fields and all.
+  for (const [method, value] of Object.entries(methods)) {
+    Object.defineProperty(server, method, { value, writable: true, configurable: true });
+  }
+
+  return server;
 }
 
-function isMapLike<P extends string>(value: PermissionMap<P>): value is ReadonlyMap<string, P> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as ReadonlyMap<string, P>).get === 'function' &&
-    Symbol.iterator in value
-  );
+function present<F>(register: F | undefined): F {
+  if (register === undefined) {
+    throw new TypeError('gate(): the server has no such register method.');
+  }
+
+  return register;
+}
+
+function admit<P extends string>(
+  { required, options }: Gating<P>,
+  kind: Capability,
+  name: string,
+): Admitted<P> {
+  const label = kind === 'tool' ? name : `${kind}:${name}`;
+  const permission = required.get(label);
+
+  if (permission === undefined) {
+    // Deny by default, loudly. Dropping it silently is how a tool nobody
+    // priced ends up reachable by everyone, or by nobody, with no error.
+    throw new Error(
+      `gate(): no permission declared for ${kind} '${name}'. ` +
+        `Add '${label}' to the permission map, or stop registering it.`,
+    );
+  }
+
+  const needsApproval = approvalPredicate(options.approval?.[label]);
+
+  if (needsApproval !== undefined && options.onApproval === undefined) {
+    throw new Error(`gate(): ${kind} '${name}' asks for approval, but no 'onApproval' was passed.`);
+  }
+
+  return { kind, name, label, permission, needsApproval };
+}
+
+/** The callback, wrapped to audit and ask when the options call for either. */
+function guard<P extends string, R extends CallbackResult>(
+  { principal, options }: Gating<P>,
+  admitted: Admitted<P>,
+  callback: Callback<R>,
+): Callback<R> {
+  if (options.onAudit === undefined && admitted.needsApproval === undefined) {
+    return callback;
+  }
+
+  const { kind, name, label, permission, needsApproval } = admitted;
+
+  // The same wrapper `authz` capabilities use, so a gated tool and a
+  // defined one cannot emit subtly different events or ask differently.
+  const record = guarding<CallbackArg>({ kind, name, permission, audit: options.audit?.[label] }, principal, {
+    onAudit: options.onAudit,
+    onAuditError: options.onAuditError,
+    onApproval: options.onApproval,
+    approvalTimeoutMs: options.approvalTimeoutMs ?? 45_000,
+    needsApproval,
+    emitter: options.emitter === '' ? undefined : options.emitter,
+  });
+
+  return async function guarded(this: Registered, first: CallbackArg, ...rest: Array<CallbackArg>) {
+    return record(first, () => callback.call(this, first, ...rest));
+  };
+}
+
+function settle<P extends string>(
+  principal: Principal<P>,
+  admitted: Admitted<P>,
+  registered: Handle,
+): Handle {
+  if (!principal.can(admitted.permission)) {
+    if (registered?.disable === undefined) {
+      throw new TypeError(
+        `gate(): SDK registration for ${admitted.kind} '${admitted.name}' cannot be disabled safely.`,
+      );
+    }
+
+    registered.disable();
+  }
+
+  return registered;
 }

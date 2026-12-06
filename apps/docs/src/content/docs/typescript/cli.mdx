@@ -76,6 +76,11 @@ npx mcp-authz record \
   --out permissions.ts
 ```
 
+Each capability starts priced `TODO:unassigned`. A tool that annotates itself
+read-only or destructive gets a `// the server claims: read-only` (or
+`destructive`) comment beside its line, to help whoever prices it. The claim
+is a hint and prices nothing.
+
 The module carries `PERMISSIONS`, `DEFINITIONS` (each capability's definition as
 served, and the server's instructions as `'server:instructions'` when it gives
 any) and, when the server has resources, `RESOURCE_URIS`.
@@ -93,11 +98,26 @@ show as `~ server instructions`. A priced capability that `DEFINITIONS` has no
 record of fails too (`? name … priced, but DEFINITIONS has no record of it`), so
 a map with no `DEFINITIONS` fails.
 
+Each difference is marked, and the report lists the worst first:
+
+| Severity    | Means                                                                                                                              |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `dangerous` | more can reach the server or the model: an input that accepts more, reworded text, a withdrawn `readOnlyHint`, a gap in the record |
+| `breaking`  | something that worked stops: a capability removed, an input that rejects calls it took, an output shaped differently               |
+| `additive`  | a new capability, refused until it is priced                                                                                       |
+
+`--fail-on dangerous` (or `breaking`) fails only at that level or worse;
+`--fail-on any` is the default. Severity decides the exit code only: the proxy
+hides every changed capability until it is re-recorded, whatever its level.
+Schema changes are classified keyword by keyword. A keyword the classifier
+does not model counts as `dangerous` on an input, and so does any change to
+the prose inside a schema, however deep.
+
 ## `tools` and `wrap`
 
 ```bash
 npx mcp-authz tools --out some.jsonc [--client-out .mcp.json] -- npx -y some-mcp
-npx mcp-authz tools --check some.jsonc
+npx mcp-authz tools --check some.jsonc [--fail-on dangerous]
 npx mcp-authz tools --refresh some.jsonc
 npx mcp-authz wrap some.jsonc
 ```
@@ -106,6 +126,31 @@ Save a stdio server's tools as a config, check it against the server, and run
 the server with only the tools it lists. `wrap <file>` and `tools --check`
 refuse to start without the record `tools` writes beside the config. See
 [Trim a server's tools](/mcp-authz/wrap/).
+
+## `init` and `doctor`
+
+```bash
+npx mcp-authz init [--from .mcp.json] [--out-dir mcp-authz] [--apply]
+npx mcp-authz doctor [--from .mcp.json] [--offline]
+```
+
+`init` saves a wrap config for each stdio server in your client's MCP config,
+and `--apply` switches the client config over. `doctor` checks Node, each
+wrapped server's config and record, and (unless `--offline`) the live server,
+and warns about servers that still run bare. See
+[Trim a server's tools](/mcp-authz/wrap/#every-server-your-client-already-runs).
+
+## Agent skills
+
+```bash
+npx mcp-authz init --skills [--skills-dir .claude/skills]
+```
+
+The package ships two [agent skills](https://agentskills.io):
+`mcp-authz-wrap` (wrapping stdio servers and reading `tools --check`) and
+`mcp-authz-proxy` (recording, pricing and drift for `createMcpProxy`).
+`--skills` links them into `.claude/skills`, leaving any already there, so an
+agent working in your project knows how to use the CLI.
 
 ## In code
 

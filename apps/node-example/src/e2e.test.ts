@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { devAuthEnv, mintToken, withDevAuth } from './dev-auth';
 import { mcpFromEnv } from './mcp';
 
@@ -18,11 +19,16 @@ beforeAll(() => {
   // The connector fetches its own JWKS over HTTP. In `pnpm dev` that is a live
   // localhost route; here it is the same route, called directly.
   const real = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
-    if (url.startsWith(`http://localhost:${PORT}/`)) return server(new Request(url, init));
-    return real(input as never, init);
-  }) as typeof fetch;
+
+    if (url.startsWith(`http://localhost:${PORT}/`)) {
+      return server(new Request(url, init));
+    }
+
+    return real(input, init);
+  };
+
   restoreFetch = () => {
     globalThis.fetch = real;
   };
@@ -42,43 +48,84 @@ const META = {
   'io.modelcontextprotocol/clientCapabilities': {},
 };
 
-const rpc = async (
-  token: string,
-  body: { method?: string; params?: Record<string, unknown> },
-  headers: Record<string, string> = {},
-  modern = true,
-) => {
-  const params = modern ? { ...(body.params ?? {}), _meta: META } : body.params;
-  const name =
-    typeof params?.name === 'string' ? params.name : typeof params?.uri === 'string' ? params.uri : undefined;
-  const response = await server(
-    new Request(env.MCP_PUBLIC_URL!, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        Authorization: `Bearer ${token}`,
-        ...(modern
-          ? {
-              'MCP-Protocol-Version': '2026-07-28',
-              ...(body.method ? { 'Mcp-Method': body.method } : {}),
-              ...(name ? { 'Mcp-Name': name } : {}),
-            }
-          : {}),
-        ...headers,
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...body, ...(params ? { params } : {}) }),
-    }),
-  );
-  const text = await response.text();
-  // Streamable HTTP may answer as SSE; the payload is the same either way.
-  const json = text.includes('data: ') ? text.slice(text.indexOf('data: ') + 6).split('\n')[0]! : text;
-  return { status: response.status, headers: response.headers, body: json ? JSON.parse(json) : undefined };
+type RpcCall = {
+  method: string;
+  params: { name?: string; uri?: string; arguments?: Record<string, string> };
 };
 
-const toolNames = async (token: string): Promise<string[]> => {
-  const { body } = await rpc(token, { method: 'tools/list', params: {} }, { 'Mcp-Method': 'tools/list' });
-  return (body?.result?.tools ?? []).map((tool: { name: string }) => tool.name).sort();
+/** `modern: false` sends a request with no routing headers of its own, as an older client does. */
+type RpcOptions = { headers?: Record<string, string>; modern?: boolean };
+
+/** The parts of a JSON-RPC answer or an HTTP error body these tests read. */
+const rpcBody = z.looseObject({
+  error: z.union([z.string(), z.looseObject({ code: z.number() })]).optional(),
+  reason: z.string().optional(),
+  error_description: z.string().optional(),
+  result: z
+    .looseObject({
+      tools: z.array(z.looseObject({ name: z.string() })).optional(),
+      prompts: z.array(z.looseObject({ name: z.string() })).optional(),
+      resources: z.array(z.looseObject({ uri: z.string() })).optional(),
+    })
+    .optional(),
+});
+
+const auditLine = z.looseObject({ kind: z.string() });
+
+function requestHeaders(token: string, call: RpcCall, { headers = {}, modern = true }: RpcOptions): Headers {
+  const result = new Headers({
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    Authorization: `Bearer ${token}`,
+  });
+
+  if (modern) {
+    result.set('MCP-Protocol-Version', '2026-07-28');
+    result.set('Mcp-Method', call.method);
+    const name = call.params.name ?? call.params.uri;
+
+    if (name !== undefined && name !== '') {
+      result.set('Mcp-Name', name);
+    }
+  }
+
+  for (const [key, value] of Object.entries(headers)) {
+    result.set(key, value);
+  }
+
+  return result;
+}
+
+const rpc = async (token: string, call: RpcCall, options: RpcOptions = {}) => {
+  const params = (options.modern ?? true) ? { ...call.params, _meta: META } : call.params;
+
+  const response = await server(
+    new Request(env.MCP_PUBLIC_URL, {
+      method: 'POST',
+      headers: requestHeaders(token, call, options),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: call.method, params }),
+    }),
+  );
+
+  const text = await response.text();
+  // Streamable HTTP may answer as SSE; the payload is the same either way.
+  const json = text.includes('data: ') ? (text.slice(text.indexOf('data: ') + 6).split('\n')[0] ?? '') : text;
+
+  return {
+    status: response.status,
+    headers: response.headers,
+    body: json === '' ? undefined : rpcBody.parse(JSON.parse(json)),
+  };
+};
+
+const toolNames = async (token: string): Promise<Array<string>> => {
+  const { body } = await rpc(
+    token,
+    { method: 'tools/list', params: {} },
+    { headers: { 'Mcp-Method': 'tools/list' } },
+  );
+
+  return (body?.result?.tools ?? []).map((tool) => tool.name).toSorted();
 };
 
 describe('The demo, end to end', () => {
@@ -98,6 +145,7 @@ describe('The demo, end to end', () => {
       port: PORT,
       claims: { 'https://acme.com/groups': ['qa-leads'] },
     });
+
     expect(await toolNames(lead)).toContain('update_case');
   });
 
@@ -106,9 +154,9 @@ describe('The demo, end to end', () => {
     const { status, body } = await rpc(outsider, { method: 'tools/list', params: {} });
 
     expect(status).toBe(403);
-    expect(body.error).toBe('forbidden');
-    expect(body.reason).toBe('policy_denied');
-    expect(body.error_description).toContain('sam@other.com');
+    expect(body?.error).toBe('forbidden');
+    expect(body?.reason).toBe('policy_denied');
+    expect(body?.error_description).toContain('sam@other.com');
   });
 
   it('refuses a token minted for a different resource', async () => {
@@ -121,8 +169,9 @@ describe('The demo, end to end', () => {
   it('challenges for a scope the token lacks instead of failing the tool', async () => {
     const editor = await mintToken({ email: 'alice@acme.com', port: PORT, scope: 'mcp' });
     expect(await toolNames(editor)).toContain('update_case');
+
     const response = await server(
-      new Request(env.MCP_PUBLIC_URL!, {
+      new Request(env.MCP_PUBLIC_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -150,6 +199,7 @@ describe('The demo, end to end', () => {
 
   it('refuses policy before suggesting a futile scope upgrade', async () => {
     const reader = await mintToken({ email: 'dana@acme.com', port: PORT, scope: 'mcp' });
+
     const response = await rpc(reader, {
       method: 'tools/call',
       params: { name: 'update_case', arguments: { id: 'C1234', title: 'Must not run' } },
@@ -165,45 +215,46 @@ describe('The demo, end to end', () => {
     ['dishonest', { 'Mcp-Method': 'tools/call', 'Mcp-Name': 'get_case' }],
   ])('never lets %s routing headers downgrade a write scope', async (_label, headers) => {
     const editor = await mintToken({ email: 'alice@acme.com', port: PORT, scope: 'mcp' });
+
     const { status, body } = await rpc(
       editor,
       {
         method: 'tools/call',
         params: { name: 'update_case', arguments: { id: 'C1234', title: 'Must not run' } },
       },
-      headers,
-      false,
+      { headers, modern: false },
     );
 
     expect(status).toBe(400);
-    expect(body.error.code).toBe(-32020);
+    expect(body).toMatchObject({ error: { code: -32_020 } });
   });
 
   it('decodes a Base64 Mcp-Name before choosing the scope', async () => {
     const editor = await mintToken({ email: 'alice@acme.com', port: PORT, scope: 'mcp' });
+
     const { status } = await rpc(
       editor,
       {
         method: 'tools/call',
         params: { name: 'update_case', arguments: { id: 'C1234', title: 'Must not run' } },
       },
-      { 'Mcp-Method': 'tools/call', 'Mcp-Name': '=?base64?dXBkYXRlX2Nhc2U=?=' },
+      { headers: { 'Mcp-Method': 'tools/call', 'Mcp-Name': '=?base64?dXBkYXRlX2Nhc2U=?=' } },
     );
 
     expect(status).toBe(403);
   });
 
   it('audits the person and the case, not just the tool name', async () => {
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const editor = await mintToken({ email: 'alice@acme.com', port: PORT });
 
     await rpc(
       editor,
       { method: 'tools/call', params: { name: 'update_case', arguments: { id: 'C1234', title: 'Renamed' } } },
-      { 'Mcp-Method': 'tools/call', 'Mcp-Name': 'update_case' },
+      { headers: { 'Mcp-Method': 'tools/call', 'Mcp-Name': 'update_case' } },
     );
 
-    const events = log.mock.calls.map(([line]) => JSON.parse(String(line)));
+    const events = write.mock.calls.map(([line]) => auditLine.parse(JSON.parse(String(line))));
     expect(events).toContainEqual(
       expect.objectContaining({
         email: 'alice@acme.com',
@@ -223,11 +274,14 @@ describe('The demo, end to end', () => {
 
     const promptNames = async (token: string) => {
       const { body } = await rpc(token, { method: 'prompts/list', params: {} });
-      return (body?.result?.prompts ?? []).map((prompt: { name: string }) => prompt.name);
+
+      return (body?.result?.prompts ?? []).map((prompt) => prompt.name);
     };
+
     const resourceUris = async (token: string) => {
       const { body } = await rpc(token, { method: 'resources/list', params: {} });
-      return (body?.result?.resources ?? []).map((entry: { uri: string }) => entry.uri);
+
+      return (body?.result?.resources ?? []).map((entry) => entry.uri);
     };
 
     // triage_case composes the rename, so it costs what the rename costs.
@@ -244,7 +298,8 @@ describe('The demo, end to end', () => {
       method: 'prompts/get',
       params: { name: 'triage_case', arguments: { id: 'C1234' } },
     });
-    expect(direct.body.result).toBeUndefined();
+
+    expect(direct.body?.result).toBeUndefined();
     expect(direct.status).toBe(403);
     expect(direct.body).toMatchObject({ error: 'forbidden', reason: 'policy_denied' });
     expect(direct.headers.has('WWW-Authenticate')).toBe(false);

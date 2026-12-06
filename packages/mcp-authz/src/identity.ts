@@ -1,3 +1,8 @@
+import { z } from 'zod';
+
+/** A verified claim's value: whatever JSON the token carried. */
+export type ClaimValue = z.infer<ReturnType<typeof z.json>>;
+
 /**
  * What the token verifier proved about the caller.
  *
@@ -22,8 +27,43 @@ export type Identity = {
    * The remaining verified claims, so policy can match on groups an IdP already
    * maintains rather than a list somebody has to keep in step by hand.
    */
-  claims: Record<string, unknown>;
+  claims: Record<string, ClaimValue>;
 };
+
+const CLAIM_SCALAR = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+const CLAIM_RECORD = z.record(z.string(), z.unknown());
+
+// Checked, not copied: z.record's copy would drop a claim named __proto__.
+const CLAIM_OBJECT = z.custom<object>((value) => CLAIM_RECORD.safeParse(value).success);
+
+const CLAIM_MAP = CLAIM_OBJECT.transform((claims): Record<string, ClaimValue> =>
+  Object.fromEntries(
+    Object.entries(claims).flatMap(([name, value]) => {
+      const kept = CLAIM.safeParse(value);
+
+      return kept.success ? [[name, kept.data]] : [];
+    }),
+  ),
+);
+
+// A list keeps its length, so a dotted path into it still finds the same item.
+const CLAIM: z.ZodType<ClaimValue> = z.lazy(() =>
+  z.union([
+    CLAIM_SCALAR,
+    z.array(z.unknown()).transform((items) => items.map((item) => CLAIM.safeParse(item).data ?? null)),
+    CLAIM_MAP,
+  ]),
+);
+
+/**
+ * Verified claims as JSON, judged one value at a time: a value JSON cannot
+ * carry (undefined, a bigint, Infinity) is left out alone, so it never takes
+ * the claims beside it, and the deny rules matching them, along with it.
+ */
+export const VERIFIED_CLAIMS = z.union([
+  CLAIM_MAP,
+  z.unknown().transform((): Record<string, ClaimValue> => ({})),
+]);
 
 /** Why a verified caller was refused. */
 export type DenialReason = 'not_permitted' | 'no_credential';

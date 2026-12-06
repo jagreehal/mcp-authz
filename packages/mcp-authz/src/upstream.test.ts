@@ -25,10 +25,11 @@ describe('forwardToUpstream', () => {
       {
         url: 'https://upstream.example/mcp',
         bearer: 'svc',
-        fetch: (async (input: string | URL | Request) => {
-          seen = (input as Request).headers;
+        fetch: async (input: string | URL | Request) => {
+          seen = new Request(input).headers;
+
           return new Response('{}');
-        }) as typeof fetch,
+        },
       },
     );
 

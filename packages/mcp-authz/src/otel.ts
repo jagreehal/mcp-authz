@@ -2,8 +2,9 @@
  * OpenTelemetry sinks for mcp-authz. Depends on `@opentelemetry/api` only, so it
  * runs on Node and Workers. You initialise the SDK yourself.
  */
-import { context, propagation, trace, type Attributes, type Span } from '@opentelemetry/api';
-import type { AuditSink } from './tools.js';
+import { context, propagation, trace } from '@opentelemetry/api';
+import type { Attributes, Span } from '@opentelemetry/api';
+import type { AuditEvent, AuditSink } from './tools.js';
 import type { AuthorizationDecisionSink } from './decision.js';
 
 /** Autotel tail-sampling attributes that keep authz spans through sampling. */
@@ -27,6 +28,11 @@ export type OtelSinkOptions = {
 
 type Hasher = (value: string) => Promise<string>;
 
+/** Whether a string is there to record: an empty one counts as absent. */
+function present(value: string | undefined): value is string {
+  return value !== undefined && value !== '';
+}
+
 function forceKeepSpan(span: Span): void {
   span.setAttribute(TAIL_EVALUATED, true);
   span.setAttribute(TAIL_KEEP, true);
@@ -40,6 +46,7 @@ function forceKeepSpan(span: Span): void {
  */
 export function createIdentifierHasher(hashKey: string): Hasher {
   const encoder = new TextEncoder();
+
   const key = crypto.subtle.importKey(
     'raw',
     encoder.encode(hashKey),
@@ -47,12 +54,21 @@ export function createIdentifierHasher(hashKey: string): Hasher {
     false,
     ['sign'],
   );
+
   return async (value) => {
     const signature = await crypto.subtle.sign('HMAC', await key, encoder.encode(value));
+
     return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0'))
       .join('')
       .slice(0, 32);
   };
+}
+
+/** The digest function the options ask for; none without a key, as with an empty one. */
+function hasherFor(options: OtelSinkOptions | undefined): Hasher | undefined {
+  const hashKey = options?.hashKey;
+
+  return present(hashKey) ? createIdentifierHasher(hashKey) : undefined;
 }
 
 async function actorAttrs(
@@ -60,56 +76,110 @@ async function actorAttrs(
   hash: Hasher | undefined,
 ): Promise<Attributes> {
   const attrs: Attributes = { 'mcp_authz.issuer': event.issuer };
-  if (hash) {
+
+  if (hash !== undefined) {
     const sub = await hash(event.sub);
     attrs['mcp_authz.sub.hash'] = sub;
     attrs['enduser.id'] = sub;
-    if (event.email) attrs['mcp_authz.email.hash'] = await hash(event.email);
+
+    if (present(event.email)) {
+      attrs['mcp_authz.email.hash'] = await hash(event.email);
+    }
   }
-  if (event.domain) attrs['mcp_authz.domain'] = event.domain;
-  if (event.emitter) attrs['mcp_authz.emitter'] = event.emitter;
+
+  if (present(event.domain)) {
+    attrs['mcp_authz.domain'] = event.domain;
+  }
+
+  if (present(event.emitter)) {
+    attrs['mcp_authz.emitter'] = event.emitter;
+  }
+
   return attrs;
+}
+
+/** The audit-specific attributes of an event. */
+async function auditAttrs(
+  event: AuditEvent,
+  { hash, options }: { hash: Hasher | undefined; options: OtelSinkOptions | undefined },
+): Promise<Attributes> {
+  return {
+    'mcp_authz.event': event.type,
+    'mcp_authz.audit.call_id': event.callId,
+    'mcp_authz.audit.kind': event.kind,
+    'mcp_authz.audit.name': event.name,
+    'mcp_authz.audit.permission': event.permission,
+    'mcp_authz.audit.phase': event.phase,
+    'mcp_authz.audit.decision': event.decision,
+    'security.event': `mcp_authz.audit.${event.phase}`,
+    'security.category': 'authorization',
+    'security.outcome': auditFailed(event) ? 'failure' : 'success',
+    ...(await optionalAuditAttrs(event, { hash, options })),
+  };
+}
+
+/** The audit attributes an event carries only sometimes. */
+async function optionalAuditAttrs(
+  event: AuditEvent,
+  { hash, options }: { hash: Hasher | undefined; options: OtelSinkOptions | undefined },
+): Promise<Attributes> {
+  const attrs: Attributes = {};
+
+  if (present(event.resource)) {
+    attrs['mcp_authz.audit.resource'] = event.resource;
+  }
+
+  if (present(event.approvedBy) && hash !== undefined) {
+    attrs['mcp_authz.audit.approved_by.hash'] = await hash(event.approvedBy);
+  }
+
+  if (event.durationMs !== undefined) {
+    attrs['mcp_authz.audit.duration_ms'] = event.durationMs;
+  }
+
+  if (present(event.error) && options?.captureErrors === true) {
+    attrs['mcp_authz.audit.error'] = event.error.slice(0, 500);
+  }
+
+  return attrs;
+}
+
+function auditFailed(event: AuditEvent): boolean {
+  return event.decision === 'deny' || event.phase === 'failure' || event.phase === 'refused';
 }
 
 /** Writes `mcp_authz.audit.v1` onto the active span, if there is one. */
 export function createOtelAuditSink(options?: OtelSinkOptions): AuditSink {
-  const hash = options?.hashKey ? createIdentifierHasher(options.hashKey) : undefined;
+  const hash = hasherFor(options);
+
   return async (event) => {
     const span = trace.getActiveSpan();
-    if (!span) return;
 
-    const attrs: Attributes = {
+    if (!span) {
+      return;
+    }
+
+    span.setAttributes({
       ...(await actorAttrs(event, hash)),
-      'mcp_authz.event': event.type,
-      'mcp_authz.audit.call_id': event.callId,
-      'mcp_authz.audit.kind': event.kind,
-      'mcp_authz.audit.name': event.name,
-      'mcp_authz.audit.permission': event.permission,
-      'mcp_authz.audit.phase': event.phase,
-      'mcp_authz.audit.decision': event.decision,
-      'security.event': `mcp_authz.audit.${event.phase}`,
-      'security.category': 'authorization',
-      'security.outcome':
-        event.decision === 'deny' || event.phase === 'failure' || event.phase === 'refused'
-          ? 'failure'
-          : 'success',
-    };
-    if (event.resource) attrs['mcp_authz.audit.resource'] = event.resource;
-    if (event.approvedBy && hash) attrs['mcp_authz.audit.approved_by.hash'] = await hash(event.approvedBy);
-    if (event.durationMs !== undefined) attrs['mcp_authz.audit.duration_ms'] = event.durationMs;
-    if (event.error && options?.captureErrors) attrs['mcp_authz.audit.error'] = event.error.slice(0, 500);
+      ...(await auditAttrs(event, { hash, options })),
+    });
 
-    span.setAttributes(attrs);
-    if (options?.forceKeep !== false) forceKeepSpan(span);
+    if (options?.forceKeep !== false) {
+      forceKeepSpan(span);
+    }
   };
 }
 
 /** Writes `mcp_authz.decision.v1` onto the active span, if there is one. */
 export function createOtelDecisionSink(options?: OtelSinkOptions): AuthorizationDecisionSink {
-  const hash = options?.hashKey ? createIdentifierHasher(options.hashKey) : undefined;
+  const hash = hasherFor(options);
+
   return async (event) => {
     const span = trace.getActiveSpan();
-    if (!span) return;
+
+    if (!span) {
+      return;
+    }
 
     const attrs: Attributes = {
       ...(await actorAttrs(event, hash)),
@@ -122,22 +192,27 @@ export function createOtelDecisionSink(options?: OtelSinkOptions): Authorization
       'security.outcome': event.decision === 'allow' ? 'success' : 'failure',
       'security.severity': event.decision === 'allow' ? 'info' : 'warning',
     };
-    if (event.reason) attrs['mcp_authz.decision.reason'] = event.reason;
+
+    if (present(event.reason)) {
+      attrs['mcp_authz.decision.reason'] = event.reason;
+    }
 
     span.setAttributes(attrs);
-    if (options?.forceKeep !== false) forceKeepSpan(span);
+
+    if (options?.forceKeep !== false) {
+      forceKeepSpan(span);
+    }
   };
 }
 
+export type OtelAuthzSinks = { onAudit: AuditSink; onDecision: AuthorizationDecisionSink };
+
 /** Both sinks for `onAudit` (server) and `onDecision` (fetch/proxy). */
-export function createOtelAuthzSinks(options?: OtelSinkOptions): {
-  onAudit: AuditSink;
-  onDecision: AuthorizationDecisionSink;
-} {
-  return {
-    onAudit: createOtelAuditSink(options),
-    onDecision: createOtelDecisionSink(options),
-  };
+export function createOtelAuthzSinks(options?: OtelSinkOptions): OtelAuthzSinks {
+  const onAudit = createOtelAuditSink(options);
+  const onDecision = createOtelDecisionSink(options);
+
+  return { onAudit, onDecision };
 }
 
 /** A `fetch` that injects W3C trace context. Pass it as `upstream.fetch` to `createMcpProxy`. */
@@ -149,6 +224,7 @@ export function createTracedFetch(baseFetch: typeof fetch = fetch): typeof fetch
         carrier.set(key, value);
       },
     });
+
     return baseFetch(input, { ...init, headers });
   };
 }

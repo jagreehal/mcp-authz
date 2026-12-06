@@ -1,12 +1,15 @@
 export { discoverOAuth, type DiscoverOptions } from './discovery';
 export { gate, type GateOptions, type PermissionMap } from './gate';
+
 export {
   createMcpFetch,
   type AuthorizationDecisionEvent,
   type AuthorizationDecisionSink,
   type McpFetchOptions,
 } from './handler';
+
 export { AccessDeniedError, type DenialReason, type Identity } from './identity';
+
 export {
   definePolicy,
   definePermissions,
@@ -22,6 +25,7 @@ export {
   type Principal,
   type Rule,
 } from './policy';
+
 export {
   scopesFromMcpHeaders,
   scopesForCapability,
@@ -30,7 +34,9 @@ export {
   type ScopeRequirement,
   type ToolScopeMap,
 } from './scopes';
+
 export type { TrustedMcpRoute } from './routing';
+
 export {
   authz,
   ApprovalRefusedError,
@@ -48,4 +54,5 @@ export {
   type ServerOptions,
   type ToolConfig,
 } from './tools';
+
 export { identityFromAuth, jwksVerifier, type VerifierOptions } from './verifier';

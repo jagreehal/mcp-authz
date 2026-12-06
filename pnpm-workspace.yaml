@@ -2,6 +2,8 @@ packages:
   - 'packages/*'
   - 'apps/*'
 
+minimumReleaseAge: 1440
+
 minimumReleaseAgeExclude:
   - executable-stories-vitest
   - executable-stories-formatters
@@ -10,8 +12,11 @@ minimumReleaseAgeExclude:
   - autotel-cloudflare
   - autotel-edge
   - autotel-mcp-instrumentation
+  - auto-anti-slop
+  - autoratchet
 
 allowBuilds:
+  '@ffmpeg-installer/darwin-arm64': false
   esbuild: true
   protobufjs: false
   workerd: true

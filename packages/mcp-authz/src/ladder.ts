@@ -14,24 +14,27 @@
  * The same shape has surfaced twice more: a resource is named by label in a
  * permission map and by URI on the wire, and a listing filter that cannot read
  * a response has to withhold it rather than pass it on. A shared rung that
- * silently picks one caller's default is the bug, not the sharing.
+ * silently picks one caller's default is the risk, not the sharing.
  */
 import {
   bearerAuthChallengeResponse,
   isJsonContentType,
   OAuthError,
   OAuthErrorCode,
-  type AuthInfo,
 } from '@modelcontextprotocol/server';
+import type { AuthInfo } from '@modelcontextprotocol/server';
 import { AccessDeniedError } from './identity';
 import type { Principal } from './policy';
-import { emitDecision, policyDenied, principalLabel, type AuthorizationDecisionSink } from './decision';
-import { classifyScopedRequest, routeFromBody, type TrustedMcpRoute } from './routing';
-import { scopesForCapability, type CapabilityScopeMap } from './scopes';
+import { emitDecision, policyDenied, principalLabel } from './decision';
+import type { AuthorizationDecisionSink } from './decision';
+import { classifyScopedRequest, requestId, routeFromBody } from './routing';
+import type { RejectedMcpRoute, RequestBody, TrustedMcpRoute } from './routing';
+import { scopesForCapability } from './scopes';
+import type { CapabilityScopeMap } from './scopes';
 import { readCappedBody } from './upstream';
 
 export type ScopedPreflight = {
-  body: unknown;
+  body: RequestBody;
   route: TrustedMcpRoute;
   /**
    * Whether the 2026 routing headers were present and agreed with the body.
@@ -56,16 +59,35 @@ export function permissionForRoute(
   permissions: ReadonlyMap<string, string> | undefined,
   route: TrustedMcpRoute,
 ): string | undefined {
-  if (!route.name || (!resolver && !permissions)) return undefined;
-  const kind =
-    route.method === 'tools/call'
-      ? 'tool'
-      : route.method === 'prompts/get'
-        ? 'prompt'
-        : route.method === 'resources/read'
-          ? 'resource'
-          : undefined;
-  return kind ? (resolver?.(kind, route.name) ?? permissions?.get(`${kind}:${route.name}`)) : undefined;
+  const { name } = route;
+  const kind = capabilityKind(route.method);
+
+  if (name === undefined || name === '' || kind === undefined) {
+    return undefined;
+  }
+
+  return resolver?.(kind, name) ?? permissions?.get(`${kind}:${name}`);
+}
+
+/** The kind of capability a method invokes, or `undefined` for one that invokes none. */
+function capabilityKind(method: string): 'tool' | 'prompt' | 'resource' | undefined {
+  switch (method) {
+    case 'tools/call': {
+      return 'tool';
+    }
+
+    case 'prompts/get': {
+      return 'prompt';
+    }
+
+    case 'resources/read': {
+      return 'resource';
+    }
+
+    default: {
+      return undefined;
+    }
+  }
 }
 
 /**
@@ -73,11 +95,11 @@ export function permissionForRoute(
  * the two cannot be looked up in the same table. Each entry knows the URIs its
  * label covers, whether that is one address or a template's worth.
  */
-export type ResourceIndex = readonly {
+export type ResourceIndex<P extends string = string> = ReadonlyArray<{
   label: string;
-  permission: string;
+  permission: P;
   matches: (uri: string) => boolean;
-}[];
+}>;
 
 /**
  * Resolve a permission from a flat map whose tool keys are bare names.
@@ -87,35 +109,56 @@ export type ResourceIndex = readonly {
  * never `case` — so it is answered from the resource index rather than by
  * looking up a name the request never sent.
  */
-export function permissionForFlatMap(
-  permissions: ReadonlyMap<string, string>,
+export function permissionForFlatMap<P extends string>(
+  permissions: ReadonlyMap<string, P>,
   route: TrustedMcpRoute,
-  resources: ResourceIndex = [],
-  can: (permission: string) => boolean = () => true,
-): string | undefined {
-  if (!route.name) return undefined;
-  if (route.method === 'tools/call') {
-    return permissions.get(route.name) ?? permissions.get(`tool:${route.name}`);
-  }
-  if (route.method === 'prompts/get') return permissions.get(`prompt:${route.name}`);
-  if (route.method !== 'resources/read') return undefined;
+  {
+    resources = [],
+    can = () => true,
+  }: { resources?: ResourceIndex<P>; can?: (permission: P) => boolean } = {},
+): P | undefined {
+  const { name } = route;
 
+  if (name === undefined || name === '') {
+    return undefined;
+  }
+
+  if (route.method === 'tools/call') {
+    return permissions.get(name) ?? permissions.get(`tool:${name}`);
+  }
+
+  if (route.method === 'prompts/get') {
+    return permissions.get(`prompt:${name}`);
+  }
+
+  return route.method === 'resources/read' ? resourcePermission(name, resources, can) : undefined;
+}
+
+function resourcePermission<P extends string>(
+  uri: string,
+  resources: ResourceIndex<P>,
+  can: (permission: P) => boolean,
+): P | undefined {
   // Patterns can overlap, and which registration an upstream routes a URI to is
   // its business, not something to guess from the order of a permission map. So
   // every pattern that covers this URI has to be satisfied: report the first
   // one the caller fails, and only then the first one at all.
-  const matches = resources.filter((entry) => entry.matches(route.name!));
-  if (matches.length === 0) return undefined;
+  const matches = resources.filter((entry) => entry.matches(uri));
+
+  if (matches.length === 0) {
+    return undefined;
+  }
+
   return (matches.find((entry) => !can(entry.permission)) ?? matches[0])?.permission;
 }
 
-export async function runScopedGate<P extends string>(options: {
+export type ScopedGateOptions<P extends string> = {
   request: Request;
   auth: AuthInfo;
   /** Absent in resolver mode, where the resolver decides access for itself. */
   principal: Principal<P> | undefined;
   maxRequestBytes: number;
-  requiredScopes: string[];
+  requiredScopes: Array<string>;
   scoped: boolean;
   routed: boolean;
   /**
@@ -140,31 +183,72 @@ export async function runScopedGate<P extends string>(options: {
    * knows the registrations resolves it — and where several registrations cover
    * one URI, it returns what all of them ask for.
    */
-  resolveCapabilityScopes?: (route: TrustedMcpRoute) => string[] | undefined;
-  scopesForRequest?: (request: Request, route: TrustedMcpRoute) => string[];
-  resolvePermission: (route: TrustedMcpRoute) => string | undefined;
+  resolveCapabilityScopes?: (route: TrustedMcpRoute) => Array<string> | undefined;
+  scopesForRequest?: (request: Request, route: TrustedMcpRoute) => Array<string>;
+  resolvePermission: (route: TrustedMcpRoute) => P | undefined;
   onDecision?: AuthorizationDecisionSink;
   /** Names this deployment on the decisions this rung emits. */
   emitter?: string;
   resourceMetadataUrl: string;
-}): Promise<ScopedGateResult> {
-  const {
-    request,
-    auth,
-    principal,
-    maxRequestBytes,
-    requiredScopes,
-    scoped,
-    routed,
-    strictClassification = false,
-    scopeMap,
-    resolveCapabilityScopes,
-    scopesForRequest,
-    resolvePermission,
-    onDecision,
-    emitter,
-    resourceMetadataUrl,
-  } = options;
+};
+
+export async function runScopedGate<P extends string>(
+  options: ScopedGateOptions<P>,
+): Promise<ScopedGateResult> {
+  const { auth, principal, scoped } = options;
+  const preflight = await gatePreflight(options);
+
+  if (preflight instanceof Response) {
+    return { ok: false, response: preflight };
+  }
+
+  // No principal means resolver mode, where the caller resolves its own context
+  // and `authz()` enforces at registration instead. There is nothing to ask
+  // here, so this rung is skipped rather than crashed through.
+  const denied =
+    preflight === undefined || principal === undefined
+      ? undefined
+      : await policyRefusal(options, { preflight, principal });
+
+  if (denied !== undefined) {
+    return { ok: false, response: denied };
+  }
+
+  // Permission before scope, so an unpermitted caller is never prompted through
+  // a step-up for an action the policy will refuse anyway.
+  const scopes =
+    preflight !== undefined && scoped ? capabilityScopes(options, preflight) : options.requiredScopes;
+
+  const missingScopes = scopes.filter((scope) => !auth.scopes.includes(scope));
+
+  if (missingScopes.length > 0) {
+    return {
+      ok: false,
+      response: bearerAuthChallengeResponse(
+        new OAuthError(OAuthErrorCode.InsufficientScope, 'Insufficient scope'),
+        { requiredScopes: scopes, resourceMetadataUrl: options.resourceMetadataUrl },
+      ),
+    };
+  }
+
+  const passed: ScopedGateResult = { ok: true };
+
+  if (preflight !== undefined) {
+    passed.preflight = preflight;
+  }
+
+  return passed;
+}
+
+/**
+ * The classified request a gate decides on, the refusal it ends in, or
+ * `undefined` when there is nothing to classify or a lenient gate lets an
+ * unclassifiable request through.
+ */
+async function gatePreflight<P extends string>(
+  options: ScopedGateOptions<P>,
+): Promise<ScopedPreflight | Response | undefined> {
+  const { scoped, strictClassification = false } = options;
 
   // One classification serves both remaining checks, because both are about a
   // named capability. Its routing inputs go through the 2026 body-header
@@ -173,77 +257,74 @@ export async function runScopedGate<P extends string>(options: {
   //
   // Only a POST carries a body to check the headers against. Anything else is
   // held to the baseline rather than to what its unvalidated headers claim.
-  const classified =
-    (scoped || routed) && request.method.toUpperCase() === 'POST'
-      ? await preflightScopedRequest(request, maxRequestBytes)
-      : undefined;
-  if (classified instanceof Response && (scoped || strictClassification)) {
-    return { ok: false, response: classified };
+  const classified = classifies(options)
+    ? await preflightScopedRequest(options.request, options.maxRequestBytes)
+    : undefined;
+
+  if (classified instanceof Response) {
+    return scoped || strictClassification ? classified : undefined;
   }
-  const preflight = classified instanceof Response ? undefined : classified;
 
   // A scope is chosen from the capability's name, so it may only be chosen from
   // a name the headers and the body agree on. Pricing a permission has no such
   // requirement: it reads the body, which is what the server will act on.
-  if (scoped && preflight && !preflight.headersValidated) {
-    return {
-      ok: false,
-      response: protocolError(
-        400,
-        -32_020,
-        'Per-capability scopes require a 2026-07-28 request with matching MCP routing headers.',
-        undefined,
-        requestId(preflight.body),
-      ),
-    };
+  if (scoped && classified !== undefined && !classified.headersValidated) {
+    return protocolError(400, {
+      code: -32_020,
+      message: 'Per-capability scopes require a 2026-07-28 request with matching MCP routing headers.',
+      id: requestId(classified.body),
+    });
   }
 
-  // No principal means resolver mode, where the caller resolves its own context
-  // and `authz()` enforces at registration instead. There is nothing to ask
-  // here, so this rung is skipped rather than crashed through.
-  const routePermission = preflight ? resolvePermission(preflight.route) : undefined;
-  if (routePermission && principal && !principal.can(routePermission as P)) {
-    await emitDecision(onDecision, principal, 'deny', 'policy_denied', emitter);
-    return {
-      ok: false,
-      response: policyDenied(
-        AccessDeniedError.notPermitted(principalLabel(principal), `the permission '${routePermission}'`),
-      ),
-    };
+  return classified;
+}
+
+function classifies<P extends string>({ request, scoped, routed }: ScopedGateOptions<P>): boolean {
+  return (scoped || routed) && request.method.toUpperCase() === 'POST';
+}
+
+/** The refusal for a route the principal's policy does not permit, or `undefined` when it does. */
+async function policyRefusal<P extends string>(
+  options: ScopedGateOptions<P>,
+  { preflight, principal }: { preflight: ScopedPreflight; principal: Principal<P> },
+): Promise<Response | undefined> {
+  const routePermission = options.resolvePermission(preflight.route);
+
+  if (routePermission === undefined || routePermission === '' || principal.can(routePermission)) {
+    return undefined;
   }
 
-  // Permission before scope, so an unpermitted caller is never prompted through
-  // a step-up for an action the policy will refuse anyway.
-  const scopes =
-    preflight && scoped
-      ? scopeMap
-        ? [
-            ...new Set([
-              ...requiredScopes,
-              ...(resolveCapabilityScopes?.(preflight.route) ??
-                scopesForCapability(
-                  preflight.route.method,
-                  preflight.route.name,
-                  scopeMap,
-                  requiredScopes[0] ?? 'mcp',
-                )),
-            ]),
-          ]
-        : scopesForRequest!(request, preflight.route)
-      : requiredScopes;
+  await emitDecision(options.onDecision, principal, {
+    decision: 'deny',
+    reason: 'policy_denied',
+    emitter: options.emitter,
+  });
 
-  const missingScopes = scopes.filter((scope) => !auth.scopes.includes(scope));
-  if (missingScopes.length > 0) {
-    return {
-      ok: false,
-      response: bearerAuthChallengeResponse(
-        new OAuthError(OAuthErrorCode.InsufficientScope, 'Insufficient scope'),
-        { requiredScopes: scopes, resourceMetadataUrl },
-      ),
-    };
+  return policyDenied(
+    AccessDeniedError.notPermitted(principalLabel(principal), `the permission '${routePermission}'`),
+  );
+}
+
+/** Every scope a capability call needs: the baseline and whatever the capability adds. */
+function capabilityScopes<P extends string>(
+  options: ScopedGateOptions<P>,
+  preflight: ScopedPreflight,
+): Array<string> {
+  const { requiredScopes, scopeMap } = options;
+
+  if (scopeMap === undefined) {
+    if (options.scopesForRequest === undefined) {
+      throw new Error('A scoped gate needs a scopeMap or scopesForRequest.');
+    }
+
+    return options.scopesForRequest(options.request, preflight.route);
   }
 
-  return { ok: true, ...(preflight ? { preflight } : {}) };
+  const added =
+    options.resolveCapabilityScopes?.(preflight.route) ??
+    scopesForCapability(preflight.route, scopeMap, requiredScopes[0] ?? 'mcp');
+
+  return [...new Set([...requiredScopes, ...added])];
 }
 
 export async function preflightScopedRequest(
@@ -255,73 +336,73 @@ export async function preflightScopedRequest(
   // gate has already run by the time this does, so the cap bounds an
   // authenticated caller rather than anyone who can reach the port.
   if (!isJsonContentType(request.headers.get('content-type'))) {
-    return protocolError(415, -32_000, 'Per-capability scopes require an application/json body.');
+    return protocolError(415, {
+      code: -32_000,
+      message: 'Per-capability scopes require an application/json body.',
+    });
   }
 
   const raw = await readCapped(request, maxBytes);
+
   if (raw === undefined) {
-    return protocolError(413, -32_000, `Request body exceeds the ${maxBytes} byte limit.`);
+    return protocolError(413, { code: -32_000, message: `Request body exceeds the ${maxBytes} byte limit.` });
   }
 
-  let body: unknown;
+  let body;
+
   try {
     // Exact, so an integer past 2^53 is priced and checked as the upstream will
     // read the bytes forwarded to it, not as JavaScript would round it.
     body = parseChecked(raw);
   } catch {
-    return protocolError(400, -32_700, 'Parse error: the request body is not valid JSON');
+    return protocolError(400, { code: -32_700, message: 'Parse error: the request body is not valid JSON' });
   }
+
   // Authorized as this parser reads it, acted on as the upstream's reads it:
   // a repeated key is where those two can disagree about what is being asked.
   if (hasDuplicateKey(raw)) {
-    return protocolError(
-      400,
-      -32_600,
-      'Invalid Request: the body repeats a key, which parsers resolve differently.',
-      undefined,
-      requestId(body),
-    );
+    return protocolError(400, {
+      code: -32_600,
+      message: 'Invalid Request: the body repeats a key, which parsers resolve differently.',
+      id: requestId(body),
+    });
   }
 
   const route = classifyScopedRequest(request, body);
+
   // A rejection means the headers and the body disagree. That is never a
   // request to reason about further — one of the two is lying about what it
   // does, and neither answer can be trusted over the other.
   if (route.kind === 'reject') {
-    return protocolError(route.httpStatus, route.code, route.message, route.data, route.id);
+    return protocolError(route.httpStatus, route);
   }
+
   if (route.kind !== 'modern') {
     const derived = routeFromBody(body);
+
     return derived === undefined
-      ? protocolError(
-          400,
-          -32_600,
-          'Invalid Request: no JSON-RPC method to route on.',
-          undefined,
-          requestId(body),
-        )
+      ? protocolError(400, {
+          code: -32_600,
+          message: 'Invalid Request: no JSON-RPC method to route on.',
+          id: requestId(body),
+        })
       : { body, route: derived, headersValidated: false };
   }
+
   return { body, route, headersValidated: true };
 }
 
-function requestId(body: unknown): string | number | null {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
-  const id = (body as { id?: unknown }).id;
-  return typeof id === 'string' || typeof id === 'number' ? id : null;
-}
+/** A JSON-RPC error: what went wrong, and the request it answers when that is known. */
+type ProtocolFailure = Pick<RejectedMcpRoute, 'code' | 'message' | 'data'> & { id?: RejectedMcpRoute['id'] };
 
-function protocolError(
-  status: number,
-  code: number,
-  message: string,
-  data?: unknown,
-  id: string | number | null = null,
-): Response {
-  return Response.json(
-    { jsonrpc: '2.0', error: { code, message, ...(data === undefined ? {} : { data }) }, id },
-    { status },
-  );
+function protocolError(status: number, { code, message, data, id = null }: ProtocolFailure): Response {
+  const error: Pick<RejectedMcpRoute, 'code' | 'message' | 'data'> = { code, message };
+
+  if (data !== undefined) {
+    error.data = data;
+  }
+
+  return Response.json({ jsonrpc: '2.0', error, id }, { status });
 }
 
 /**
@@ -333,7 +414,11 @@ function protocolError(
  */
 async function readCapped(request: Request, maxBytes: number): Promise<string | undefined> {
   const declared = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) return undefined;
+
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    return undefined;
+  }
+
   return readCappedBody(request.clone().body, maxBytes);
 }
 
@@ -344,4 +429,5 @@ export {
   type AuthorizationDecisionEvent,
   type AuthorizationDecisionSink,
 } from './decision';
+
 import { hasDuplicateKey, parseChecked } from './strict-json';

@@ -1,7 +1,8 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { story } from 'executable-stories-vitest';
-import { exportJWK, generateKeyPair, SignJWT, type JWK, type KeyObject } from 'jose';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import type { JWK, KeyObject } from 'jose';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createMcpFetch } from './handler';
@@ -38,7 +39,7 @@ let restoreFetch: (() => void) | undefined;
 
 beforeAll(async () => {
   const pair = await generateKeyPair('RS256', { extractable: true });
-  privateKey = pair.privateKey as KeyObject;
+  privateKey = pair.privateKey;
   publicJwk = await exportJWK(pair.publicKey);
   publicJwk.kid = 'e2e-key';
   publicJwk.alg = 'RS256';
@@ -55,15 +56,17 @@ afterEach(() => {
  */
 function stubJwks() {
   const real = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    if (String(input).includes('/jwks')) {
+  globalThis.fetch = async (input: string | URL | Request) => {
+    if ((input instanceof Request ? input.url : input.toString()).includes('/jwks')) {
       return new Response(JSON.stringify({ keys: [publicJwk] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
+
     return new Response('unexpected', { status: 502 });
-  }) as typeof fetch;
+  };
+
   restoreFetch = () => {
     globalThis.fetch = real;
   };
@@ -113,6 +116,7 @@ function caseTrackerServer(options: TheirOptions = {}): McpServer {
     { name: 'case-tracker', version: '3.2.0' },
     { capabilities: { tools: {}, prompts: {}, resources: {} } },
   );
+
   const server = options.wrap ? options.wrap(built) : built;
 
   server.registerTool('search_cases', { description: 'Find cases' }, async () => ({
@@ -120,12 +124,12 @@ function caseTrackerServer(options: TheirOptions = {}): McpServer {
   }));
   server.registerTool(
     'get_case',
-    { description: 'One case', inputSchema: { id: z.string() } },
+    { description: 'One case', inputSchema: z.object({ id: z.string() }) },
     async ({ id }) => ({ content: [{ type: 'text' as const, text: `case ${id}` }] }),
   );
   server.registerTool(
     'update_case',
-    { description: 'Change a case', inputSchema: { id: z.string() } },
+    { description: 'Change a case', inputSchema: z.object({ id: z.string() }) },
     async ({ id }) => ({ content: [{ type: 'text' as const, text: `updated ${id}` }] }),
   );
   server.registerPrompt('triage', { description: 'Walk a failure' }, () => ({
@@ -141,11 +145,12 @@ function caseTrackerServer(options: TheirOptions = {}): McpServer {
     async (uri) => ({ contents: [{ uri: uri.href, text: 'one case' }] }),
   );
 
-  if (options.extraTool) {
+  if (options.extraTool === true) {
     server.registerTool('close_run', { description: 'Irreversible' }, async () => ({
       content: [{ type: 'text' as const, text: 'closed' }],
     }));
   }
+
   return server;
 }
 
@@ -162,12 +167,13 @@ const PERMISSIONS = {
 /** A real client, on a real transport, whose only unusual property is where its fetch goes. */
 async function connect(handler: (request: Request) => Promise<Response>, bearer: string) {
   const transport = new StreamableHTTPClientTransport(RESOURCE, {
-    fetch: ((url: string | URL, init?: RequestInit) =>
-      handler(new Request(String(url), init))) as unknown as typeof fetch,
+    fetch: async (url, init) => handler(new Request(url, init)),
     authProvider: { token: async () => bearer },
   });
+
   const client = new Client({ name: 'e2e-client', version: '1.0.0' });
   await client.connect(transport);
+
   return client;
 }
 
@@ -198,11 +204,20 @@ function gatedHandler(
     policy: options.policy ?? POLICY,
     permissions: new Map(Object.entries(PERMISSIONS)),
     createServer: (principal) =>
-      caseTrackerServer({ ...options, wrap: (server) => gate(server, principal, PERMISSIONS) }),
+      caseTrackerServer({
+        ...options,
+        wrap: (server) => gate(server, principal, { permissions: PERMISSIONS }),
+      }),
   });
 }
 
-const names = <T extends { name: string }>(list: T[]) => list.map((entry) => entry.name).sort();
+const names = (list: ReadonlyArray<{ name: string }>) => list.map((entry) => entry.name).toSorted();
+
+const textContent = z.array(z.looseObject({ text: z.string().optional() }));
+
+/** The text of a tool result's first content block. */
+const firstText = (result: Awaited<ReturnType<Client['callTool']>>) =>
+  textContent.parse(result.content)[0]?.text;
 
 /** What a caller can actually reach, as a snapshot the report can diff. */
 const catalogueOf = async (client: Client) => {
@@ -212,6 +227,7 @@ const catalogueOf = async (client: Client) => {
     client.listResources(),
     client.listResourceTemplates(),
   ]);
+
   return {
     tools: names(tools.tools),
     prompts: names(prompts.prompts),
@@ -223,6 +239,7 @@ const catalogueOf = async (client: Client) => {
 const messageOf = async (call: Promise<unknown>) => {
   try {
     await call;
+
     return 'no error — the call went through';
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
@@ -281,10 +298,10 @@ describe('A published server somebody else wrote, gated per person', () => {
     const result = await client.callTool({ name: 'get_case', arguments: { id: 'C1' } });
     story.code({
       label: 'get_case C1',
-      content: (result.content as { text: string }[])[0]?.text ?? '',
+      content: firstText(result) ?? '',
       lang: 'text',
     });
-    expect((result.content as { text: string }[])[0]?.text).toBe('case C1');
+    expect(firstText(result)).toBe('case C1');
     await client.close();
   });
 
@@ -304,7 +321,9 @@ describe('A published server somebody else wrote, gated per person', () => {
     story.code({ label: 'What the client got back', content: message, lang: 'text' });
 
     story.then('the server refuses it, so the hidden entry was never what protected the write');
-    await expect(client.callTool({ name: 'update_case', arguments: { id: 'C1' } })).rejects.toThrow();
+    await expect(client.callTool({ name: 'update_case', arguments: { id: 'C1' } })).rejects.toThrow(
+      'Tool update_case disabled',
+    );
     await client.close();
   });
 
@@ -334,7 +353,7 @@ describe('A published server somebody else wrote, gated per person', () => {
 
     story.and('it runs, so the extra grant is real and not a listing artefact');
     const result = await leadClient.callTool({ name: 'update_case', arguments: { id: 'C9' } });
-    expect((result.content as { text: string }[])[0]?.text).toBe('updated C9');
+    expect(firstText(result)).toBe('updated C9');
     await leadClient.close();
   });
 
@@ -386,6 +405,7 @@ describe('The same guarantees on the seam you own', () => {
     });
     stubJwks();
     const { tool, server } = authz(POLICY);
+
     const handler = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -424,7 +444,9 @@ describe('The same guarantees on the seam you own', () => {
     expect(names(tools)).toEqual(['get_case']);
 
     story.and('and the write tool is refused here too');
-    await expect(client.callTool({ name: 'update_case', arguments: { id: 'C1' } })).rejects.toThrow();
+    await expect(client.callTool({ name: 'update_case', arguments: { id: 'C1' } })).rejects.toThrow(
+      'Tool update_case not found',
+    );
     await client.close();
   });
 });
@@ -450,7 +472,9 @@ describe('A client from before this protocol version', () => {
     story.code({ label: 'What the client is told', content: refusal, lang: 'text' });
 
     story.then("it is turned away, because `legacy: 'reject'` is the default");
-    await expect(connect(gatedHandler({ legacy: 'reject' }), bearer)).rejects.toThrow();
+    await expect(connect(gatedHandler({ legacy: 'reject' }), bearer)).rejects.toThrow(
+      'Error POSTing to endpoint',
+    );
 
     story.and('the refusal names the setting that would serve it');
     story.note(
@@ -464,7 +488,9 @@ describe('A client from before this protocol version', () => {
     expect(names((await relaxed.listTools()).tools)).toEqual(['get_case', 'search_cases']);
 
     story.but('the gate still holds on that path — an older handshake is not a way around it');
-    await expect(relaxed.callTool({ name: 'update_case', arguments: { id: 'C1' } })).rejects.toThrow();
+    await expect(relaxed.callTool({ name: 'update_case', arguments: { id: 'C1' } })).rejects.toThrow(
+      'Tool update_case disabled',
+    );
     await relaxed.close();
   });
 });
@@ -487,15 +513,17 @@ describe('A client that cannot prove who it is', () => {
     const handler = gatedHandler();
 
     story.when('a client connects with it');
+
     const message = await messageOf(
       connect(handler, await token('dana@acme.com', { audience: 'https://elsewhere.example' })),
     );
+
     story.code({ label: 'What the client is told', content: message, lang: 'text' });
 
     story.then('the connection fails, rather than degrading to an anonymous session');
     await expect(
       connect(handler, await token('dana@acme.com', { audience: 'https://elsewhere.example' })),
-    ).rejects.toThrow();
+    ).rejects.toThrow('Unauthorized');
   });
 });
 
@@ -512,7 +540,7 @@ describe('An agent that signs in as itself', () => {
 
     story.when('it connects to a server with the default verifier');
     story.then('the connection fails: the verifier maps people, and this is not one');
-    await expect(connect(gatedHandler(), await agentToken(agent))).rejects.toThrow();
+    await expect(connect(gatedHandler(), await agentToken(agent))).rejects.toThrow('Unauthorized');
   });
 
   it('is served as the subject a rule names, once the deployment opts in', async ({ task }) => {
@@ -553,6 +581,7 @@ describe('An agent that signs in as itself', () => {
       roles: { reader: ['cases:read'], lead: ['cases:read', 'cases:write'] },
       rules: [{ match: { domain: 'acme.com' }, role: 'lead' }],
     });
+
     const handler = gatedHandler({ requireEmail: false, policy });
 
     story.when('a person from acme.com connects, and then the agent');
@@ -561,7 +590,7 @@ describe('An agent that signs in as itself', () => {
     await person.close();
 
     story.then('the person is served and the agent is refused: it has no domain to match');
-    await expect(connect(handler, await agentToken(agent))).rejects.toThrow();
+    await expect(connect(handler, await agentToken(agent))).rejects.toThrow('Error POSTing to endpoint');
   });
 
   it('is admitted by a rule with no match, which means every verified caller', async ({ task }) => {
@@ -603,6 +632,6 @@ describe('Building the map this file gates with', () => {
 
     story.then('they are precisely the labels PERMISSIONS gives a price to');
     story.note('The two vocabularies are written by different code. This is what keeps them one.');
-    expect(names).toEqual(Object.keys(PERMISSIONS).sort());
+    expect(names).toEqual(Object.keys(PERMISSIONS).toSorted());
   });
 });

@@ -1,14 +1,26 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { story } from 'executable-stories-vitest';
-import { exportJWK, generateKeyPair, SignJWT, type JWK, type KeyObject } from 'jose';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import type { JWK, JWTPayload, KeyObject } from 'jose';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { AccessDeniedError } from './identity';
-import { createMcpFetch, type AuthorizationDecisionEvent } from './handler';
-import { createPrincipal, definePermissions, definePolicy, type Principal } from './policy';
+import { createMcpFetch } from './handler';
+import type { AuthorizationDecisionEvent } from './handler';
+import { createPrincipal, definePermissions, definePolicy } from './policy';
+import type { Principal } from './policy';
 import { discoverOAuth } from './discovery';
 import { gate } from './gate';
-import { authz, type ApprovalRequest, type ApprovalSink, type AuditEvent, type AuditSink } from './tools';
+import { authz } from './tools';
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  ApprovalSink,
+  AuditErrorSink,
+  AuditEvent,
+  AuditSink,
+} from './tools';
 import type { CapabilityScopeMap } from './scopes';
 
 /**
@@ -20,6 +32,7 @@ const RESOURCE = new URL('https://mcp.acme.com/mcp');
 const ISSUER = 'https://auth.acme.com';
 
 const ACCESS = new Set(['dana@acme.com']);
+
 const REQUEST_META = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
   'io.modelcontextprotocol/clientCapabilities': {},
@@ -31,7 +44,7 @@ let restoreFetch: (() => void) | undefined;
 
 beforeAll(async () => {
   const pair = await generateKeyPair('RS256', { extractable: true });
-  privateKey = pair.privateKey as KeyObject;
+  privateKey = pair.privateKey;
   publicJwk = await exportJWK(pair.publicKey);
   publicJwk.kid = 'test-key';
   publicJwk.alg = 'RS256';
@@ -44,15 +57,17 @@ afterEach(() => {
 
 function stubJwks() {
   const real = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    if (String(input).includes('/jwks')) {
+  globalThis.fetch = async (input: string | URL | Request) => {
+    if ((input instanceof Request ? input.url : input.toString()).includes('/jwks')) {
       return new Response(JSON.stringify({ keys: [publicJwk] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     }
+
     return new Response('unexpected', { status: 502 });
-  }) as typeof fetch;
+  };
+
   restoreFetch = () => {
     globalThis.fetch = real;
   };
@@ -69,13 +84,20 @@ type TokenOverrides = {
 
 async function token(overrides: TokenOverrides = {}) {
   const hd = overrides.hd === undefined ? 'acme.com' : overrides.hd;
-  return new SignJWT({
+
+  const claims: JWTPayload = {
     email: overrides.email ?? 'dana@acme.com',
     email_verified: overrides.emailVerified ?? true,
-    ...(hd === null ? {} : { hd }),
-    scope: overrides.scope ?? 'mcp',
-    client_id: 'claude',
-  })
+  };
+
+  if (hd !== null) {
+    claims.hd = hd;
+  }
+
+  claims.scope = overrides.scope ?? 'mcp';
+  claims.client_id = 'claude';
+
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'RS256', kid: 'test-key' })
     .setSubject(`auth0|${overrides.email ?? 'dana@acme.com'}`)
     .setIssuer(overrides.issuer ?? ISSUER)
@@ -106,41 +128,97 @@ function server() {
     },
     toolScopes: { echo: 'mcp', mutate: 'write' },
     resolve: async (identity) => {
-      if (!identity.email || !ACCESS.has(identity.email.toLowerCase())) {
+      if (identity.email === undefined || !ACCESS.has(identity.email.toLowerCase())) {
         throw AccessDeniedError.notPermitted(identity.email ?? `${identity.issuer}#${identity.sub}`);
       }
+
       return { email: identity.email };
     },
     createServer: () => stubServer(),
   });
 }
 
-const call = (
-  auth?: string,
-  headers: Record<string, string> = {},
-  message: { method: string; params?: Record<string, unknown> } = { method: 'tools/list', params: {} },
-) => {
-  const params: Record<string, unknown> = { ...(message.params ?? {}), _meta: REQUEST_META };
-  const name =
-    typeof params.name === 'string' ? params.name : typeof params.uri === 'string' ? params.uri : undefined;
+type Json = z.infer<ReturnType<typeof z.json>>;
+
+type RpcMessage = {
+  method: string;
+  params?: { name?: string; uri?: string; [key: string]: Json | undefined };
+};
+
+type RoutingHeaders = {
+  'Content-Type': string;
+  Accept: string;
+  'MCP-Protocol-Version': string;
+  'Mcp-Method': string;
+  Authorization?: string;
+  'Mcp-Name'?: string;
+};
+
+/** The parts of a tools/call reply these stories read. */
+const toolCallBody = z.looseObject({
+  result: z
+    .looseObject({
+      content: z.array(z.looseObject({ text: z.string() })).optional(),
+      isError: z.boolean().optional(),
+    })
+    .optional(),
+  error: z.looseObject({ message: z.string() }).optional(),
+});
+
+const LIST_TOOLS: RpcMessage = { method: 'tools/list', params: {} };
+
+/** An authorization server that publishes no metadata at either well-known location. */
+const notFound: typeof fetch = async () => new Response('', { status: 404 });
+
+const call = (auth?: string, headers: Record<string, string> = {}, message: RpcMessage = LIST_TOOLS) => {
+  const params = { ...message.params, _meta: REQUEST_META };
+  const name = params.name ?? params.uri;
+
+  const routing: RoutingHeaders = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'MCP-Protocol-Version': '2026-07-28',
+    'Mcp-Method': message.method,
+  };
+
+  if (auth !== undefined && auth !== '') {
+    routing.Authorization = auth;
+  }
+
+  if (name !== undefined && name !== '') {
+    routing['Mcp-Name'] = name;
+  }
+
   return new Request(RESOURCE.href, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-      ...(auth ? { Authorization: auth } : {}),
-      'MCP-Protocol-Version': '2026-07-28',
-      'Mcp-Method': message.method,
-      ...(name ? { 'Mcp-Name': name } : {}),
-      ...headers,
-    },
+    headers: { ...routing, ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...message, params }),
   });
 };
 
+const resolverWithScopes = (options: {
+  capabilityScopes?: CapabilityScopeMap;
+  requiredScopes?: Array<string>;
+  supportedScopes?: Array<string>;
+}) =>
+  createMcpFetch({
+    resourceServerUrl: RESOURCE,
+    oauthMetadata: {
+      issuer: ISSUER,
+      authorization_endpoint: `${ISSUER}/authorize`,
+      token_endpoint: `${ISSUER}/token`,
+      response_types_supported: ['code'],
+    },
+    verifier: { jwksUri: `${ISSUER}/jwks` },
+    resolve: () => ({}),
+    createServer: () => stubServer(),
+    ...options,
+  });
+
 describe('Connecting Claude through Google', () => {
   it('accepts a custom opaque-token verifier and identity mapper without JWKS', async () => {
     const policy = definePolicy({ roles: { reader: ['cases:read'] }, rules: [{ role: 'reader' }] });
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -163,11 +241,12 @@ describe('Connecting Claude through Google', () => {
         sub: String(auth.extra?.opaqueSubject),
         email: String(auth.extra?.mail),
         emailVerified: true,
-        claims: auth.extra ?? {},
+        claims: z.record(z.string(), z.json()).parse(auth.extra ?? {}),
       }),
       policy,
       createServer: () => stubServer(),
     });
+
     const body = {
       jsonrpc: '2.0',
       id: 1,
@@ -199,8 +278,11 @@ describe('Connecting Claude through Google', () => {
 
   it('lets an async authorizer grant permissions and passes rich context to handlers', async () => {
     const catalogue = definePermissions(['cases:read'] as const);
+
     type Context = { principal: Principal<'cases:read'>; tenant: string };
+
     const { tool, server } = authz(catalogue, { principal: (context: Context) => context.principal });
+
     const createServer = server(
       [
         tool('tenant', { permission: 'cases:read' }, async (_args, context) => ({
@@ -209,7 +291,9 @@ describe('Connecting Claude through Google', () => {
       ],
       { name: 'context-test', version: '1.0.0' },
     );
-    const decisions: AuthorizationDecisionEvent[] = [];
+
+    const decisions: Array<AuthorizationDecisionEvent> = [];
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -238,6 +322,7 @@ describe('Connecting Claude through Google', () => {
       onDecision: (event) => decisions.push(event),
       createServer,
     });
+
     const body = {
       jsonrpc: '2.0',
       id: 1,
@@ -266,7 +351,10 @@ describe('Connecting Claude through Google', () => {
         body: JSON.stringify(body),
       }),
     );
-    const result = (await response.json()) as { result: { content: { text: string }[] } };
+
+    const result = z
+      .object({ result: z.object({ content: z.array(z.object({ text: z.string() })) }) })
+      .parse(await response.json());
 
     expect(response.status).toBe(200);
     expect(result.result.content[0]?.text).toBe('acme');
@@ -287,6 +375,7 @@ describe('Connecting Claude through Google', () => {
       roles: { reader: ['cases:read'] },
       rules: [{ match: { claim: { groups: 'qa' } }, role: 'reader' }],
     });
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -334,17 +423,22 @@ describe('Connecting Claude through Google', () => {
     story.init(task, { tags: ['security', 'audit'], covers: ['src/handler.ts'] });
 
     story.given('a server whose tools declare permissions, and no scope step-up map');
+
     const policy = definePolicy({
       roles: { reader: ['cases:read'], editor: ['cases:read', 'cases:write'] },
       rules: [{ match: { email: 'dana@acme.com' }, role: 'reader' }],
     });
+
     const { tool, server } = authz(policy);
+
     const createServer = server(
       [tool('update_case', { permission: 'cases:write' }, async () => ({ content: [] }))],
       { name: 'test', version: '1.0.0' },
     );
-    const decisions: AuthorizationDecisionEvent[] = [];
+
+    const decisions: Array<AuthorizationDecisionEvent> = [];
     stubJwks();
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -360,6 +454,7 @@ describe('Connecting Claude through Google', () => {
     });
 
     story.when('a reader names the tool it was never shown');
+
     const response = await fetch(
       new Request(RESOURCE, {
         method: 'POST',
@@ -419,6 +514,7 @@ describe('Connecting Claude through Google', () => {
     stubJwks();
 
     story.when('it fetches the protected resource metadata');
+
     const response = await server()(
       new Request('https://mcp.acme.com/.well-known/oauth-protected-resource/mcp'),
     );
@@ -428,11 +524,15 @@ describe('Connecting Claude through Google', () => {
       'Advertise a different host and a conforming client never attaches its token, so the flow ' +
         'loops forever with a valid token it refuses to use. No error says "wrong host".',
     );
-    const body = (await response.json()) as {
-      resource: string;
-      authorization_servers: string[];
-      scopes_supported: string[];
-    };
+
+    const body = z
+      .object({
+        resource: z.string(),
+        authorization_servers: z.array(z.string()),
+        scopes_supported: z.array(z.string()),
+      })
+      .parse(await response.json());
+
     expect(body.resource).toBe(RESOURCE.href);
     expect(body.authorization_servers).toContain(ISSUER);
     expect(body.scopes_supported).toEqual(expect.arrayContaining(['mcp', 'write']));
@@ -492,7 +592,7 @@ describe('Connecting Claude through Google', () => {
         'so the reason never reaches the caller. Resolve before handing off.',
     );
     expect(response.status).toBe(403);
-    const body = (await response.json()) as { error_description: string };
+    const body = z.object({ error_description: z.string() }).parse(await response.json());
     expect(body.error_description).toContain('leo@acme.com');
   });
 
@@ -504,6 +604,7 @@ describe('Connecting Claude through Google', () => {
     const dana = await token({ scope: 'mcp' });
 
     story.when('she calls a tool that needs write, named on Mcp-Name');
+
     const response = await server()(
       call(`Bearer ${dana}`, {}, { method: 'tools/call', params: { name: 'mutate', arguments: {} } }),
     );
@@ -516,28 +617,10 @@ describe('Connecting Claude through Google', () => {
     expect(response.headers.get('WWW-Authenticate')).toMatch(/insufficient_scope/);
   });
 
-  const resolverWithScopes = (options: {
-    capabilityScopes?: CapabilityScopeMap;
-    requiredScopes?: string[];
-    supportedScopes?: string[];
-  }) =>
-    createMcpFetch({
-      resourceServerUrl: RESOURCE,
-      oauthMetadata: {
-        issuer: ISSUER,
-        authorization_endpoint: `${ISSUER}/authorize`,
-        token_endpoint: `${ISSUER}/token`,
-        response_types_supported: ['code'],
-      },
-      verifier: { jwksUri: `${ISSUER}/jwks` },
-      resolve: () => ({}),
-      createServer: () => stubServer(),
-      ...options,
-    });
-
   it('refuses a scope map that names no registered capability', () => {
     const policy = definePolicy({ roles: { editor: ['cases:write'] }, rules: [{ role: 'editor' }] });
     const { tool, server } = authz(policy);
+
     const createServer = server(
       [tool('update_case', { permission: 'cases:write' }, async () => ({ content: [] }))],
       { name: 'test', version: '1.0.0' },
@@ -623,13 +706,14 @@ describe('Asking a person before a permitted action runs', () => {
     roles: { editor: ['cases:read', 'cases:delete'] },
     rules: [{ match: { domain: 'acme.com' }, role: 'editor' }],
   });
+
   const build = (
     onApproval: ApprovalSink,
-    onAudit?: AuditSink,
-    approvalTimeoutMs?: number,
-    onAuditError?: (failure: { error: unknown; event: AuditEvent }) => unknown,
+    options: { onAudit?: AuditSink; approvalTimeoutMs?: number; onAuditError?: AuditErrorSink } = {},
   ) => {
+    const { onAudit, approvalTimeoutMs, onAuditError } = options;
     const { tool, server } = authz(policy);
+
     const createServer = server(
       [
         tool('get_case', { permission: 'cases:read' }, async () => ({ content: [] })),
@@ -650,7 +734,9 @@ describe('Asking a person before a permitted action runs', () => {
       ],
       { name: 'test', version: '0.0.0', onApproval, onAudit, approvalTimeoutMs, onAuditError },
     );
+
     stubJwks();
+
     return createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -666,7 +752,7 @@ describe('Asking a person before a permitted action runs', () => {
   };
 
   /** Over HTTP, the way a client reaches it — no SDK internals reached into. */
-  const callTool = async (fetch: ReturnType<typeof build>, name: string, args: Record<string, unknown>) => {
+  const callTool = async (fetch: ReturnType<typeof build>, name: string, args: Record<string, Json>) => {
     const response = await fetch(
       call(
         `Bearer ${await token({ email: 'alice@acme.com' })}`,
@@ -677,10 +763,8 @@ describe('Asking a person before a permitted action runs', () => {
         },
       ),
     );
-    return (await response.json()) as {
-      result?: { content?: { text: string }[]; isError?: boolean };
-      error?: { message: string };
-    };
+
+    return toolCallBody.parse(await response.json());
   };
 
   const errorText = (body: Awaited<ReturnType<typeof callTool>>) =>
@@ -694,14 +778,16 @@ describe('Asking a person before a permitted action runs', () => {
       'Approval is not the permission check again. Alice is permitted; the question is ' +
         'whether this particular call should happen, and that is a second person’s to answer.',
     );
-    const asked: ApprovalRequest[] = [];
-    const audit: AuditEvent[] = [];
+    const asked: Array<ApprovalRequest> = [];
+    const audit: Array<AuditEvent> = [];
+
     const factory = build(
       (request) => {
         asked.push(request);
+
         return { approved: true, by: 'sam@acme.com' };
       },
-      (event) => void audit.push(event),
+      { onAudit: (event) => void audit.push(event) },
     );
 
     story.when('she deletes with force, which this tool says needs a person');
@@ -733,18 +819,19 @@ describe('Asking a person before a permitted action runs', () => {
   });
 
   it('returns a completed action when the terminal audit write fails', async () => {
-    const failed: { error: unknown; event: AuditEvent }[] = [];
-    const factory = build(
-      () => ({ approved: true, by: 'sam@acme.com' }),
-      (event) => {
-        if (event.phase === 'success') throw new Error('audit store unavailable');
+    const failed: Array<{ error: unknown; event: AuditEvent }> = [];
+
+    const factory = build(() => ({ approved: true, by: 'sam@acme.com' }), {
+      onAudit: (event) => {
+        if (event.phase === 'success') {
+          throw new Error('audit store unavailable');
+        }
       },
-      undefined,
-      (failure) => {
+      onAuditError: (failure) => {
         failed.push(failure);
         throw new Error('audit error reporter unavailable');
       },
-    );
+    });
 
     const result = await callTool(factory, 'delete_case', { id: 'C1234', force: true });
 
@@ -755,15 +842,16 @@ describe('Asking a person before a permitted action runs', () => {
   });
 
   it('preserves a handler failure when the failure-audit write also fails', async () => {
-    const failed: { error: unknown; event: AuditEvent }[] = [];
-    const factory = build(
-      () => ({ approved: true, by: 'sam@acme.com' }),
-      (event) => {
-        if (event.phase === 'failure') throw new Error('audit store unavailable');
+    const failed: Array<{ error: unknown; event: AuditEvent }> = [];
+
+    const factory = build(() => ({ approved: true, by: 'sam@acme.com' }), {
+      onAudit: (event) => {
+        if (event.phase === 'failure') {
+          throw new Error('audit store unavailable');
+        }
       },
-      undefined,
-      (failure) => void failed.push(failure),
-    );
+      onAuditError: (failure) => void failed.push(failure),
+    });
 
     const result = await callTool(factory, 'fail_case', {});
 
@@ -776,11 +864,14 @@ describe('Asking a person before a permitted action runs', () => {
     story.init(task, { tags: ['approval', 'security'], covers: ['src/tools.ts'] });
 
     story.given('an untyped approval adapter that accidentally returns yes without a name');
-    const audit: AuditEvent[] = [];
-    const anonymous = build(
-      (() => ({ approved: true })) as unknown as ApprovalSink,
-      (event) => void audit.push(event),
-    );
+    const audit: Array<AuditEvent> = [];
+
+    // What an untyped adapter amounts to: a decision TypeScript never checked.
+    const unchecked = z.custom<ApprovalDecision>();
+
+    const anonymous = build(() => unchecked.parse({ approved: true }), {
+      onAudit: (event) => void audit.push(event),
+    });
 
     story.when('a destructive call asks that adapter');
     const result = await callTool(anonymous, 'delete_case', { id: 'C1234', force: true });
@@ -795,11 +886,11 @@ describe('Asking a person before a permitted action runs', () => {
     story.init(task, { tags: ['approval', 'security'], covers: ['src/tools.ts'] });
 
     story.given('an approver who declines');
-    const audit: AuditEvent[] = [];
-    const declined = build(
-      () => ({ approved: false, by: 'sam@acme.com', reason: 'not during the freeze' }),
-      (event) => void audit.push(event),
-    );
+    const audit: Array<AuditEvent> = [];
+
+    const declined = build(() => ({ approved: false, by: 'sam@acme.com', reason: 'not during the freeze' }), {
+      onAudit: (event) => void audit.push(event),
+    });
 
     story.when('the call is made');
     story.then('the handler never runs, and the reason reaches the caller');
@@ -815,15 +906,17 @@ describe('Asking a person before a permitted action runs', () => {
         'a process that dies mid-question takes the open request with it and the action ' +
         'correctly did not happen.',
     );
-    const stalled = build(() => new Promise<never>(() => {}), undefined, 20);
+    const stalled = build(() => new Promise<never>(() => {}), { approvalTimeoutMs: 20 });
     expect(errorText(await callTool(stalled, 'delete_case', { id: 'C1234', force: true }))).toMatch(
       'no answer within',
     );
 
     story.and('a sink that throws refuses rather than letting the action through');
+
     const broken = build(() => {
       throw new Error('slack is down');
     });
+
     expect(errorText(await callTool(broken, 'delete_case', { id: 'C1234', force: true }))).toMatch(
       'slack is down',
     );
@@ -837,10 +930,15 @@ describe('Asking a person before a permitted action runs', () => {
       'A duration that stopped at the handler would say a destructive call took a ' +
         'millisecond, when it actually held a connection open while somebody decided.',
     );
-    const audit: AuditEvent[] = [];
+    const audit: Array<AuditEvent> = [];
+
     const slow = build(
-      () => new Promise((resolve) => setTimeout(() => resolve({ approved: true, by: 'sam@acme.com' }), 30)),
-      (event) => void audit.push(event),
+      async () => {
+        await sleep(30);
+
+        return { approved: true, by: 'sam@acme.com' };
+      },
+      { onAudit: (event) => void audit.push(event) },
     );
 
     story.when('the call is approved');
@@ -863,9 +961,11 @@ describe('Asking a person before a permitted action runs', () => {
     story.init(task, { tags: ['approval'], covers: ['src/tools.ts'] });
 
     story.given('the same tool called without force, and a tool that never asks');
-    const asked: ApprovalRequest[] = [];
+    const asked: Array<ApprovalRequest> = [];
+
     const factory = build((request) => {
       asked.push(request);
+
       return { approved: true, by: 'sam@acme.com' };
     });
 
@@ -886,8 +986,9 @@ describe('Asking a person before a permitted action runs', () => {
       'Gating the tool alone leaves the prompt as a way to reach the same action without ' +
         'a person. A prompt costs what the call it composes costs, approval included.',
     );
-    const asked: ApprovalRequest[] = [];
+    const asked: Array<ApprovalRequest> = [];
     const { prompt, server } = authz(policy);
+
     const createServer = server(
       [
         prompt(
@@ -901,11 +1002,14 @@ describe('Asking a person before a permitted action runs', () => {
         version: '0.0.0',
         onApproval: (request) => {
           asked.push(request);
+
           return { approved: false, by: 'sam@acme.com', reason: 'not through a prompt either' };
         },
       },
     );
+
     stubJwks();
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -920,6 +1024,7 @@ describe('Asking a person before a permitted action runs', () => {
     });
 
     story.when('the prompt is fetched');
+
     const response = await fetch(
       call(
         `Bearer ${await token({ email: 'alice@acme.com' })}`,
@@ -942,10 +1047,14 @@ describe('Asking a person before a permitted action runs', () => {
       'Fail closed. A yes that arrives after the caller has been told no would run an ' +
         'action nobody is still watching, and the audit trail would disagree with itself.',
     );
+
     const late = build(
-      () => new Promise((resolve) => setTimeout(() => resolve({ approved: true, by: 'sam@acme.com' }), 60)),
-      undefined,
-      20,
+      async () => {
+        await sleep(60);
+
+        return { approved: true, by: 'sam@acme.com' };
+      },
+      { approvalTimeoutMs: 20 },
     );
 
     story.when('the call is made');
@@ -984,6 +1093,7 @@ describe('Gating everything a caller can reach', () => {
       'MCP exposes tools, prompts and resources. Gating tools alone leaves two doors open, ' +
         'and a prompt is a tool call somebody else already wrote.',
     );
+
     const policy = definePolicy({
       roles: { reader: ['cases:read'], editor: ['cases:read', 'cases:write'] },
       rules: [
@@ -991,6 +1101,7 @@ describe('Gating everything a caller can reach', () => {
         { match: { email: 'alice@acme.com' }, role: 'editor' },
       ],
     });
+
     const { tool, prompt, resource, server } = authz(policy);
 
     const build = server(
@@ -1005,6 +1116,7 @@ describe('Gating everything a caller can reach', () => {
     );
 
     story.when('each of them connects');
+
     const reader = policy({
       issuer: ISSUER,
       sub: 'u1',
@@ -1012,6 +1124,7 @@ describe('Gating everything a caller can reach', () => {
       emailVerified: true,
       claims: {},
     });
+
     const editor = policy({
       issuer: ISSUER,
       sub: 'u2',
@@ -1021,7 +1134,7 @@ describe('Gating everything a caller can reach', () => {
     });
 
     story.then('the boot-time check counts all three, keyed so a prompt cannot shadow a tool');
-    expect([...build.permissions.keys()].sort()).toEqual([
+    expect([...build.permissions.keys()].toSorted()).toEqual([
       'get_case',
       'prompt:triage_case',
       'resource:cases',
@@ -1043,7 +1156,9 @@ describe('Gating everything a caller can reach', () => {
       roles: { reader: ['cases:read'] },
       rules: [{ role: 'reader' }],
     });
+
     const { resource, server } = authz(policy);
+
     const build = server(
       [
         resource('case', { permission: 'cases:read', uri: 'case://{caseId}' }, async (uri) => ({
@@ -1065,11 +1180,14 @@ describe('Starting up with a policy that does not match the tools', () => {
     });
 
     story.given('a policy whose roles have drifted from the registered tools');
+
     const policy = definePolicy({
       roles: { lead: ['cases:read'] },
       rules: [{ match: { domain: 'acme.com' }, role: 'lead' }],
     });
+
     const { tool, server } = authz(policy);
+
     const createServer = server(
       [
         tool('get_case', { permission: 'cases:read' }, async () => ({ content: [] })),
@@ -1085,6 +1203,7 @@ describe('Starting up with a policy that does not match the tools', () => {
       'The compiler already rejects the permission name; this is the same check for a ' +
         'policy loaded from JSON or YAML, where there was never a literal to check.',
     );
+
     const boot = () =>
       createMcpFetch({
         resourceServerUrl: RESOURCE,
@@ -1110,11 +1229,14 @@ describe('Starting up with a policy that does not match the tools', () => {
     });
 
     story.given('a context richer than the principal, so createServer wraps the built server');
+
     const policy = definePolicy({
       roles: { lead: ['cases:read'] },
       rules: [{ match: { domain: 'acme.com' }, role: 'lead' }],
     });
+
     const { tool, server } = authz(policy);
+
     const servers = server(
       [
         // @ts-expect-error no role grants this, which is the point
@@ -1124,6 +1246,7 @@ describe('Starting up with a policy that does not match the tools', () => {
     );
 
     story.when('the wrapper is handed the permissions map the wrapping hid');
+
     const boot = (permissions?: ReadonlyMap<string, string>) => () =>
       createMcpFetch({
         resourceServerUrl: RESOURCE,
@@ -1162,19 +1285,26 @@ describe('Configuring against a real authorization server', () => {
       'RFC 8414 puts the well-known segment before the issuer path and OIDC appends it. ' +
         'Trying one path only works for about half of the providers people actually use.',
     );
+
     const document = {
       issuer: ISSUER,
       authorization_endpoint: `${ISSUER}/authorize`,
       token_endpoint: `${ISSUER}/oauth/token`,
       jwks_uri: `${ISSUER}/.well-known/jwks.json`,
     };
-    const asked: string[] = [];
-    const stub = (async (input: string | URL | Request) => {
-      const url = String(input);
+
+    const asked: Array<string> = [];
+
+    const stub: typeof fetch = async (input) => {
+      const url = input instanceof Request ? input.url : input.toString();
       asked.push(url);
-      if (!url.endsWith('/.well-known/openid-configuration')) return new Response('', { status: 404 });
+
+      if (!url.endsWith('/.well-known/openid-configuration')) {
+        return new Response('', { status: 404 });
+      }
+
       return Response.json(document);
-    }) as typeof fetch;
+    };
 
     story.when('the application discovers it at boot');
     const metadata = await discoverOAuth(ISSUER, { fetch: stub });
@@ -1190,21 +1320,29 @@ describe('Configuring against a real authorization server', () => {
 
     story.and('a document claiming a different issuer is refused rather than trusted');
     story.note('Endpoints from somebody else’s server would send your users there to sign in.');
-    const impostor = (async () =>
-      Response.json({ ...document, issuer: 'https://evil.example' })) as typeof fetch;
+
+    const impostor: typeof fetch = async () => Response.json({ ...document, issuer: 'https://evil.example' });
+
     await expect(discoverOAuth(ISSUER, { fetch: impostor })).rejects.toThrow('declares issuer');
 
     story.and('an AS that publishes nothing fails the boot naming what was tried');
-    const missing = (async () => new Response('', { status: 404 })) as typeof fetch;
-    await expect(discoverOAuth(ISSUER, { fetch: missing })).rejects.toThrow('oauth-authorization-server');
+    await expect(discoverOAuth(ISSUER, { fetch: notFound })).rejects.toThrow('oauth-authorization-server');
   });
 });
+
+const theirBuilder = (server: McpServer) => {
+  server.registerTool('get_case', { description: 'read' }, async () => ({ content: [] }));
+  server.registerTool('delete_run', { description: 'write' }, async () => ({ content: [] }));
+
+  return server;
+};
 
 describe('Putting a policy in front of a server somebody else wrote', () => {
   it('reports a terminal audit failure without changing a gated tool result', async () => {
     const policy = definePolicy({ roles: { reader: ['cases:read'] }, rules: [{ role: 'reader' }] });
-    const failures: { error: unknown; event: AuditEvent }[] = [];
+    const failures: Array<{ error: unknown; event: AuditEvent }> = [];
     stubJwks();
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -1220,17 +1358,21 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
         const server = gate(
           new McpServer({ name: 'theirs', version: '1.0.0' }, { capabilities: { tools: {} } }),
           principal,
-          { get_case: 'cases:read' },
           {
+            permissions: { get_case: 'cases:read' },
             onAudit: (event) => {
-              if (event.phase === 'success') throw new Error('audit store unavailable');
+              if (event.phase === 'success') {
+                throw new Error('audit store unavailable');
+              }
             },
             onAuditError: (failure) => void failures.push(failure),
           },
         );
+
         server.registerTool('get_case', {}, async () => ({
           content: [{ type: 'text' as const, text: 'case' }],
         }));
+
         return server;
       },
     });
@@ -1238,7 +1380,8 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
     const response = await fetch(
       call(`Bearer ${await token()}`, {}, { method: 'tools/call', params: { name: 'get_case' } }),
     );
-    const body = (await response.json()) as { result?: { content?: { text: string }[] } };
+
+    const body = toolCallBody.parse(await response.json());
 
     expect(body.result?.content?.[0]?.text).toBe('case');
     expect(failures).toHaveLength(1);
@@ -1256,22 +1399,28 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
         'their tools cost; naming one here says which of them wants a second person too.',
     );
     let ran = false;
+
     const theirBuilder = (server: McpServer) => {
       server.registerTool('delete_run', { description: 'write' }, async () => {
         ran = true;
+
         return { content: [] };
       });
+
       return server;
     };
+
     const leadPolicy = definePolicy({
       roles: { lead: ['testrail:delete'] },
       rules: [{ match: { domain: 'acme.com' }, role: 'lead' }],
     });
+
     const PERMISSIONS = { delete_run: 'testrail:delete' } as const;
-    const asked: ApprovalRequest[] = [];
+    const asked: Array<ApprovalRequest> = [];
 
     story.when('a permitted lead calls it');
     stubJwks();
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -1288,17 +1437,19 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
           gate(
             new McpServer({ name: 'theirs', version: '1.0.0' }, { capabilities: { tools: {} } }),
             principal,
-            PERMISSIONS,
             {
+              permissions: PERMISSIONS,
               approval: { delete_run: true },
               onApproval: (request) => {
                 asked.push(request);
+
                 return { approved: false, reason: 'not on a Friday' };
               },
             },
           ),
         ),
     });
+
     const response = await fetch(
       call(
         `Bearer ${await token({ email: 'lead@acme.com' })}`,
@@ -1323,8 +1474,7 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
           ['lead'],
           ['testrail:delete'],
         ),
-        PERMISSIONS,
-        { approval: { delete_run: true } },
+        { permissions: PERMISSIONS, approval: { delete_run: true } },
       ).registerTool('delete_run', {}, async () => ({ content: [] })),
     ).toThrow(/asks for approval/);
   });
@@ -1337,11 +1487,6 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
       'The SDK keeps a built server’s tool list private, so nothing can filter what it ' +
         'never saw. Gating the server before it registers needs one hook from its builder.',
     );
-    const theirBuilder = (server: McpServer) => {
-      server.registerTool('get_case', { description: 'read' }, async () => ({ content: [] }));
-      server.registerTool('delete_run', { description: 'write' }, async () => ({ content: [] }));
-      return server;
-    };
 
     const policy = definePolicy({
       roles: { reader: ['testrail:read'], lead: ['testrail:read', 'testrail:delete'] },
@@ -1350,11 +1495,13 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
         { match: { email: 'lead@acme.com' }, role: 'lead' },
       ],
     });
+
     const PERMISSIONS = { get_case: 'testrail:read', delete_run: 'testrail:delete' } as const;
 
     story.when('a reader connects through the gate');
     stubJwks();
-    const audited: AuditEvent[] = [];
+    const audited: Array<AuditEvent> = [];
+
     const fetch = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -1371,9 +1518,9 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
           gate(
             new McpServer({ name: 'theirs', version: '1.0.0' }, { capabilities: { tools: {} } }),
             principal,
-            PERMISSIONS,
             {
-              onAudit: (event) => audited.push(event),
+              permissions: PERMISSIONS,
+              onAudit: (event) => void audited.push(event),
             },
           ),
         ),
@@ -1383,7 +1530,12 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
       const response = await fetch(call(`Bearer ${await token({ email })}`));
       const text = await response.text();
       const json = text.includes('data: ') ? text.slice(text.indexOf('data: ') + 6).split('\n')[0]! : text;
-      return (JSON.parse(json).result?.tools ?? []).map((tool: { name: string }) => tool.name).sort();
+
+      const listed = z
+        .object({ result: z.object({ tools: z.array(z.object({ name: z.string() })) }).optional() })
+        .parse(JSON.parse(json));
+
+      return (listed.result?.tools ?? []).map((tool) => tool.name).toSorted();
     };
 
     story.then('their write tool is absent from tools/list for the reader');
@@ -1416,16 +1568,25 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
     );
 
     story.and('a tool nobody priced fails loudly rather than defaulting either way');
+
     const unpriced = () =>
       gate(
         new McpServer({ name: 't', version: '1' }, { capabilities: { tools: {} } }),
         policy({ issuer: ISSUER, sub: 'u', email: 'dana@acme.com', emailVerified: true, claims: {} }),
-        {},
+        { permissions: {} },
       ).registerTool('surprise', {}, async () => ({ content: [] }));
+
     expect(unpriced).toThrow("no permission declared for tool 'surprise'");
 
     story.and('an SDK handle that cannot be disabled fails closed');
-    const unsafeServer = { registerTool: () => ({}) } as unknown as McpServer;
+
+    const unsafeServer = Object.assign(
+      new McpServer({ name: 't', version: '1' }, { capabilities: { tools: {} } }),
+      {
+        registerTool: () => ({}),
+      },
+    );
+
     const denied = policy({
       issuer: ISSUER,
       sub: 'u',
@@ -1433,43 +1594,49 @@ describe('Putting a policy in front of a server somebody else wrote', () => {
       emailVerified: true,
       claims: {},
     });
+
     const cannotDisable = () =>
-      gate(unsafeServer, denied, { get_case: 'testrail:read' }).registerTool('get_case', {}, async () => ({
-        content: [],
-      }));
+      gate(unsafeServer, denied, { permissions: { get_case: 'testrail:read' } }).registerTool(
+        'get_case',
+        {},
+        async () => ({
+          content: [],
+        }),
+      );
+
     expect(cannotDisable).toThrow('cannot be disabled safely');
   });
 });
 
+const scoped = () =>
+  createMcpFetch({
+    resourceServerUrl: RESOURCE,
+    oauthMetadata: {
+      issuer: ISSUER,
+      authorization_endpoint: `${ISSUER}/authorize`,
+      token_endpoint: `${ISSUER}/token`,
+      response_types_supported: ['code'],
+    },
+    verifier: { jwksUri: `${ISSUER}/jwks`, allowedDomain: 'acme.com' },
+    capabilityScopes: { update_case: 'write' },
+    maxRequestBytes: 256,
+    policy: definePolicy({
+      roles: { reader: ['cases:read'] },
+      rules: [{ match: { domain: 'acme.com' }, role: 'reader' }],
+    }),
+    createServer: () => stubServer(),
+  });
+
+const post = (body: string, headers: Record<string, string> = {}) =>
+  scoped()(
+    new Request(RESOURCE.href, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body,
+    }),
+  );
+
 describe('Reading the body that names the capability', () => {
-  const scoped = () =>
-    createMcpFetch({
-      resourceServerUrl: RESOURCE,
-      oauthMetadata: {
-        issuer: ISSUER,
-        authorization_endpoint: `${ISSUER}/authorize`,
-        token_endpoint: `${ISSUER}/token`,
-        response_types_supported: ['code'],
-      },
-      verifier: { jwksUri: `${ISSUER}/jwks`, allowedDomain: 'acme.com' },
-      capabilityScopes: { update_case: 'write' },
-      maxRequestBytes: 256,
-      policy: definePolicy({
-        roles: { reader: ['cases:read'] },
-        rules: [{ match: { domain: 'acme.com' }, role: 'reader' }],
-      }),
-      createServer: () => stubServer(),
-    });
-
-  const post = (body: string, headers: Record<string, string> = {}) =>
-    scoped()(
-      new Request(RESOURCE.href, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body,
-      }),
-    );
-
   it('never parses a body for a caller it has not authenticated', async ({ task }) => {
     story.init(task, { tags: ['security', 'operations'], covers: ['src/handler.ts'] });
 
@@ -1489,23 +1656,27 @@ describe('Reading the body that names the capability', () => {
 
     story.and('the cap still bounds an authenticated caller');
     const bearer = { Authorization: `Bearer ${await token()}` };
+
     const authenticated = await post(
       JSON.stringify({ jsonrpc: '2.0', id: 1, pad: 'x'.repeat(4096) }),
       bearer,
     );
+
     expect(authenticated.status).toBe(413);
 
     story.and('a body that is not JSON at all is a 415 rather than a parse error');
     story.note('The SDK asks hand-wired compositions to answer 415 themselves.');
+
     const wrongType = await post('id=1', {
       ...bearer,
       'Content-Type': 'application/x-www-form-urlencoded',
     });
+
     expect(wrongType.status).toBe(415);
 
     story.and('malformed JSON within the cap is still a parse error');
     const malformed = await post('{ not json', bearer);
-    const failure = (await malformed.json()) as { error: { code: number } };
+    const failure = z.object({ error: z.object({ code: z.number() }) }).parse(await malformed.json());
     expect(failure.error.code).toBe(-32_700);
   });
 
@@ -1516,6 +1687,7 @@ describe('Reading the body that names the capability', () => {
     stubJwks();
 
     story.when('it arrives claiming a cheap capability');
+
     const response = await scoped()(
       new Request(RESOURCE.href, {
         method: 'GET',
@@ -1536,11 +1708,14 @@ describe('Reading the body that names the capability', () => {
     stubJwks();
 
     story.given('a server whose capabilities carry route permissions');
+
     const policy = definePolicy({
       roles: { editor: ['cases:write'] },
       rules: [{ role: 'editor' }],
     });
+
     const { tool, server } = authz(policy);
+
     const createServer = server(
       [
         tool('update_case', { permission: 'cases:write' }, async () => ({
@@ -1551,6 +1726,7 @@ describe('Reading the body that names the capability', () => {
     );
 
     story.and('a gate wired in resolver mode, which decides access itself and has no principal');
+
     const fetchHandler = createMcpFetch({
       resourceServerUrl: RESOURCE,
       oauthMetadata: {
@@ -1570,6 +1746,7 @@ describe('Reading the body that names the capability', () => {
     });
 
     story.when('somebody calls the routed tool');
+
     const response = await fetchHandler(
       call(
         `Bearer ${await token()}`,
@@ -1590,11 +1767,14 @@ describe('Reading the body that names the capability', () => {
     stubJwks();
 
     story.given('a templated resource priced for a scope beyond the baseline');
+
     const policy = definePolicy({
       roles: { reader: ['cases:read'] },
       rules: [{ match: { email: 'dana@acme.com' }, role: 'reader' }],
     });
+
     const { resource, server } = authz(policy);
+
     const createServer = server(
       [
         resource(
@@ -1624,6 +1804,7 @@ describe('Reading the body that names the capability', () => {
     });
 
     story.when('a reader holding only the baseline scope reads one instance of it');
+
     const response = await fetchHandler(
       call(
         `Bearer ${await token()}`,
@@ -1634,6 +1815,7 @@ describe('Reading the body that names the capability', () => {
         },
       ),
     );
+
     story.code({
       label: 'Challenge',
       content: response.headers.get('WWW-Authenticate') ?? '(none)',

@@ -40,7 +40,7 @@ flowchart TD
 The middle rung is the one people miss. A package you install, whose tools you
 did not write, still works here as long as its builder hands you the server
 before returning it. That hook is two lines, it is worth asking an upstream
-maintainer for, and [`gate()`](#gateserver-principal-permissions) shows both
+maintainer for, and [`gate()`](#gateserver-principal-options) shows both
 sides of it. Without the hook nothing in this package can help: the SDK keeps a
 built server's tool list private, so no code can filter what it never saw.
 
@@ -570,7 +570,7 @@ rather than something you run.
 keyed exactly like `permissions`, plus `onApproval`. Adding a person in front of
 somebody else's destructive tool is the best reason to reach for it.
 
-### `gate(server, principal, permissions)`
+### `gate(server, principal, options)`
 
 For an MCP server you already have, from another package or one you are not ready
 to change, whose tools were never declared with a permission.
@@ -582,7 +582,8 @@ const server = options.wrap ? options.wrap(new McpServer(info, opts)) : new McpS
 // your connector
 createServer: (principal) =>
   buildServer(config, {
-    wrap: (server) => gate(server, principal, { get_case: 'testrail:read', delete_run: 'testrail:delete' }),
+    wrap: (server) =>
+      gate(server, principal, { permissions: { get_case: 'testrail:read', delete_run: 'testrail:delete' } }),
   }),
 ```
 
@@ -623,7 +624,8 @@ you a map missing exactly the capabilities that most need a price.
 `TODO:unassigned`, which no role grants, so reconciliation refuses the boot until
 a person has decided what each one costs. Permissions are never guessed from
 `readOnlyHint`: the specification says annotations are hints and that tool-use
-decisions must not be made from them.
+decisions must not be made from them. A tool that claims read-only or
+destructive gets a comment saying so beside its line, for whoever prices it.
 
 `gate()` already refuses to start on a capability with no price, which covers a
 dependency that adds a tool. `definitions` covers the one it cannot see — a
@@ -711,7 +713,10 @@ export default createMcpProxy({
 Record the upstream with `recordUpstream` or `mcp-authz record --upstream`, which
 connect as a 2026-07-28 client, price the map, deploy the proxy. `record --check`
 exits 1 when the upstream drifts, when its instructions change, and when a priced
-capability has no entry in `DEFINITIONS`.
+capability has no entry in `DEFINITIONS`. Each difference is marked `dangerous`
+(more can reach the server or the model), `breaking` or `additive`, and
+`--fail-on dangerous` fails CI only on the first; the proxy hides every changed
+capability either way.
 
 The proxy speaks MCP 2026-07-28 only: anything but a POST is a 405, and a
 request without validated `Mcp-Method` and `Mcp-Name` routing headers is a 400.
@@ -989,6 +994,12 @@ what changed on the server since you saved, and `tools --refresh cases.jsonc`
 records it, keeping your choices. For a quick trial, `wrap --deny
 a,b -- <command>` takes the list as arguments. For a remote server, wrap the
 bridge: `-- npx -y mcp-remote https://…`.
+
+`mcp-authz init` does this for every stdio server in `.mcp.json`,
+`.cursor/mcp.json`, `.vscode/mcp.json` or Claude Desktop's config (`--apply`
+switches the client config over), and `mcp-authz doctor` reports servers still
+running bare and wrapped ones that drifted. `init --skills` links the agent
+skills the package ships into `.claude/skills`.
 
 `wrap` limits one session; scope the key itself where the service supports it.
 When the client disconnects, `wrap` stops the whole process tree, `npx` and the

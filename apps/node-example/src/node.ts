@@ -18,12 +18,7 @@ const env = devAuth ? { ...devAuthEnv(port), ...process.env } : process.env;
 
 const fetch = devAuth ? withDevAuth(mcpFromEnv(env), port) : mcpFromEnv(env);
 
-await listenMcp(fetch, {
-  port,
-  name: 'mcp-authz-node-example',
-  info: {
-    resource: env.MCP_PUBLIC_URL,
-    issuer: env.OAUTH_ISSUER,
-    ...(devAuth ? { auth: 'DEV — tokens minted locally, not a real login' } : {}),
-  },
-});
+const urls = { resource: env.MCP_PUBLIC_URL, issuer: env.OAUTH_ISSUER };
+const info = devAuth ? { ...urls, auth: 'DEV — tokens minted locally, not a real login' } : urls;
+
+await listenMcp(fetch, { port, name: 'mcp-authz-node-example', info });

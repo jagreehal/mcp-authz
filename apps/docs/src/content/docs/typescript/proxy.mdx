@@ -200,7 +200,8 @@ removes them from the `server/discover` answer, with a `console.warn`, when they
 differ from the record or none were recorded.
 
 Re-recording is how a change is approved. Run `mcp-authz record --check` to see
-the old and new text side by side, then re-record when it is expected. See
+the old and new text side by side, each change marked `dangerous`, `breaking`
+or `additive`, then re-record when it is expected. See
 [Building the permission map](/mcp-authz/typescript/permission-map/#what-the-definitions-catch).
 
 ### Arguments and answers
