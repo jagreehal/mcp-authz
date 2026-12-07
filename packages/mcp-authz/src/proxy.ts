@@ -13,15 +13,20 @@ import type { Identity } from './identity';
 import { emitDecision, permissionForFlatMap, policyDenied, principalLabel, runScopedGate } from './ladder';
 import type { AuthorizationDecisionSink, ResourceIndex } from './ladder';
 import { filterListingResult, isInvocationMethod, isListingMethod, retainListed } from './catalogue';
-import { missingDefinitions } from './definitions';
-import type { Definition } from './definitions';
-import { outputScreened, securityReporter } from './security-event';
-import type { SecurityEventSink, SecurityReport } from './security-event';
+import {
+  checkArguments,
+  missingDefinitions,
+  outputScreened,
+  parseChecked,
+  PARSED_JSON,
+  PARSED_OBJECT,
+  screenResult,
+  securityReporter,
+  withNotice,
+} from 'mcp-contract';
+import type { Definition, ParsedJson, SecurityEventSink, SecurityReport } from 'mcp-contract';
 import { holdToRecord } from './upstream-record';
 import type { UpstreamRecord } from './upstream-record';
-import { checkArguments, screenResult, withNotice } from './screen';
-import { parseChecked, PARSED_JSON, PARSED_OBJECT } from './strict-json';
-import type { ParsedJson } from './strict-json';
 import { scopesForCapability } from './scopes';
 import type { CapabilityScopeMap } from './scopes';
 import { reconcile } from './policy';
@@ -91,7 +96,7 @@ export type McpProxyOptions<P extends string = string> = {
   /** Receives a terminal event the sink refused, for a retry queue or an alert. */
   onAuditError?: AuditErrorSink;
   /**
-   * An `mcp_authz.security.v1` event each time the proxy hides a capability or
+   * An `mcp_contract.security.v1` event each time the proxy hides a capability or
    * the upstream's instructions because they changed since they were recorded,
    * withholds a tool answer that breaks its outputSchema, or flags one as
    * addressed to the model. Not awaited: a sink that throws is logged, and the

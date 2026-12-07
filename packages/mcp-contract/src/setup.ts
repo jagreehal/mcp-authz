@@ -14,16 +14,16 @@ import { readWrapConfig } from './wrap-config';
 
 /**
  * `init` and `doctor`: the client config a project already has, as the place
- * to start from and the thing to check. They drive the `tools` commands
+ * to start from and the thing to check. They drive the `record` and `check` commands
  * rather than repeat them, so those are handed in.
  */
 export type ToolCommands = {
-  /** `tools --out`: discover a server and save its config, optionally into a client config. */
+  /** `record`: discover a server and save its config, optionally into a client config. */
   save(
     command: ReadonlyArray<string>,
     flags: { out: string; 'client-out'?: string; env: Record<string, string> },
   ): number | Promise<number>;
-  /** `tools --check` at `--fail-on any`: 0 when the server matches its record. */
+  /** `check` at `--fail-on any`: 0 when the server matches its record. */
   check(config: string, env: Record<string, string>): Promise<number>;
 };
 
@@ -71,7 +71,7 @@ export async function init(flags: InitFlags, tools: ToolCommands): Promise<numbe
     return 1;
   }
 
-  const outDir = flags['out-dir'] ?? 'mcp-authz';
+  const outDir = flags['out-dir'] ?? 'mcp-contract';
   let code = 0;
 
   mkdirSync(outDir, { recursive: true });
@@ -133,7 +133,7 @@ async function initOne(
     case 'remote': {
       process.stderr.write(
         `remote (${plan.url}). Put createMcpProxy in front of it, or wrap the bridge: ` +
-          `mcp-authz tools --out ${out} -- npx -y mcp-remote ${plan.url}\n`,
+          `mcp-contract record ${out} -- npx -y mcp-remote ${plan.url}\n`,
       );
 
       return 0;
@@ -209,7 +209,7 @@ export async function doctor(
 
   say(
     major >= 24 ? 'ok' : 'FAIL',
-    `Node ${process.versions.node}${major >= 24 ? '' : ', but mcp-authz needs 24 or newer'}`,
+    `Node ${process.versions.node}${major >= 24 ? '' : ', but mcp-contract needs 24 or newer'}`,
   );
 
   const sources = findClientConfigs(flags.from);
@@ -307,7 +307,7 @@ async function examine(
     }
 
     case 'stdio': {
-      return ['warn', 'runs bare, so the model sees every tool; run mcp-authz init'];
+      return ['warn', 'runs bare, so the model sees every tool; run mcp-contract init'];
     }
 
     case 'skip': {

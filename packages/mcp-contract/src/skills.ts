@@ -3,7 +3,7 @@ import { join, relative, resolve } from 'node:path';
 
 /**
  * The agent skills shipped in the package's `skills/`, linked into a project
- * so an agent there knows how to use mcp-authz. One directory per skill, each
+ * so an agent there knows how to use mcp-contract. One directory per skill, each
  * with a SKILL.md.
  */
 

@@ -430,4 +430,4 @@ export {
   type AuthorizationDecisionSink,
 } from './decision';
 
-import { hasDuplicateKey, parseChecked } from './strict-json';
+import { hasDuplicateKey, parseChecked } from 'mcp-contract';

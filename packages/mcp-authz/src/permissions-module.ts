@@ -1,5 +1,5 @@
-import { hintOf, INSTRUCTIONS } from './definitions';
-import type { Definition } from './definitions';
+import { hintOf, INSTRUCTIONS } from 'mcp-contract';
+import type { Definition } from 'mcp-contract';
 import { z } from 'zod';
 
 /**

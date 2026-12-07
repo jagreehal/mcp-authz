@@ -22,7 +22,7 @@ Plenty of good tools solve the neighbouring problems. Take one of them when its 
 | OAuth plumbing                 | official SDK, mcp-auth | Authentication and resource-server mechanics, with no permission model |
 | Embedded dependency            | **mcp-authz**          | One package, and a policy engine that stays small by design            |
 
-Two cases need none of this. A stdio server on one laptop already has the OS account as its boundary. A server where every caller gets identical access wants one service credential and no policy. To have that stdio server show the model fewer tools, [`mcp-authz wrap`](#mcp-authz-wrap-fewer-tools-from-a-stdio-server) does that with no policy ([walkthrough](https://jagreehal.github.io/mcp-authz/wrap/)).
+Two cases need none of this. A stdio server on one laptop already has the OS account as its boundary. A server where every caller gets identical access wants one service credential and no policy. To have that stdio server show the model fewer tools, [`mcp-contract wrap`](https://jagreehal.github.io/mcp-authz/wrap/) does that with no policy.
 
 ### You need one integration seam
 
@@ -947,65 +947,12 @@ and on an invalid policy, and 0 on an unused permission, which stays a warning
 because granting a role ahead of the tool that will use it is how a staged
 rollout works.
 
-### `mcp-authz wrap`: fewer tools from a stdio server
+### Stdio servers
 
-`wrap` sits in front of any stdio MCP server and hides the tools you leave out,
-so a model reaches less than your API key allows.
-
-```bash
-npx -y mcp-authz tools --out cases.jsonc -- npx -y @acme/cases-mcp
-```
-
-`tools` saves the server's tools to `cases.jsonc`, one line each with what the
-tool does, what the server says about it and roughly how many tokens its
-definition costs the model. Only tools the server marks read-only start switched
-on; destructive, unknown and flagged ones start commented out, and a tool that
-claims both read-only and destructive counts as destructive. The marks are the
-server's claims, shown to help you choose, not an approval.
-A schema beside it gives your editor completion and typo checks, and records
-each tool's definition and the server's instructions; `wrap` will not start
-without it. `tools` also
-prints the `mcpServers` entry to paste, or writes it into a client config file
-with `--client-out .mcp.json`:
-
-```json
-"cases": {
-  "command": "npx",
-  "args": ["-y", "mcp-authz@0.9.0", "wrap", "/Users/you/mcp/cases.jsonc"],
-  "env": { "CASES_API_KEY": "..." }
-}
-```
-
-`wrap` drops unlisted tools from `tools/list` and answers a call to one with an
-error that names it, so the server never receives it. Tools the server adds
-later stay hidden until you list them. So does a tool whose description or
-schema has changed since you saved it, which stops a rug pull: a server can't
-keep an approved name and rewrite what it tells the model. A call to a tool
-`wrap` has not yet checked waits while `wrap` lists the server itself, so a
-client that calls without listing cannot skip the check, and a
-`list_changed` from the server means every tool is checked again. Instructions
-that differ from the record are removed from the server's reply. Arguments that
-break the recorded `inputSchema` are refused, `structuredContent` that breaks
-the `outputSchema` is withheld, and output carrying text addressed to the model
-arrives after a notice to treat it as data. The notice catches only obvious
-injections, and nothing checks what a tool actually does.
-`mcp-authz tools --check cases.jsonc` reports
-what changed on the server since you saved, and `tools --refresh cases.jsonc`
-records it, keeping your choices. For a quick trial, `wrap --deny
-a,b -- <command>` takes the list as arguments. For a remote server, wrap the
-bridge: `-- npx -y mcp-remote https://…`.
-
-`mcp-authz init` does this for every stdio server in `.mcp.json`,
-`.cursor/mcp.json`, `.vscode/mcp.json` and Claude Desktop's config (`--apply`
-switches each client config over), and `mcp-authz doctor` reports servers still
-running bare and wrapped ones that drifted. Both warn about risky launch
-commands in project configs and start those servers only with `--trust-launch`. `init --skills` links the agent
-skills the package ships into `.claude/skills`.
-
-`wrap` limits one session; scope the key itself where the service supports it.
-When the client disconnects, `wrap` stops the whole process tree, `npx` and the
-server it started. The [walkthrough](https://jagreehal.github.io/mcp-authz/wrap/)
-covers the rest.
+Pinning a stdio server's tools, checking them for drift and hiding the ones
+you leave out is [mcp-contract](https://www.npmjs.com/package/mcp-contract), a
+separate package: `npx -y mcp-contract record cases.jsonc -- npx -y @acme/cases-mcp`.
+See [Pin a server's tools](https://jagreehal.github.io/mcp-authz/wrap/).
 
 ### `mcp-authz/policy`
 

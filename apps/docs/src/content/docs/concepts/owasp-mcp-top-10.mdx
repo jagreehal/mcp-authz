@@ -1,33 +1,36 @@
 ---
 title: OWASP MCP Top 10
-description: Which of the OWASP MCP Top 10 risks mcp-authz enforces against, which it narrows, and which need another control.
+description: Which of the OWASP MCP Top 10 risks mcp-authz and mcp-contract enforce against, which they narrow, and which need another control.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
 The [OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/) lists the
 ten risks that come up most when an MCP server sits between a model and real
-systems. This page maps each one to what mcp-authz does about it. mcp-authz
-enforces at runtime: it refuses the call, hides the tool or withholds the
-answer, and records what it did.
+systems. This page maps each one to what two packages do about it.
+mcp-authz decides who may call what: token checks, policy, the proxy and
+audit. mcp-contract pins a server's tool definitions: drift checks, `wrap` for
+stdio servers, and launch checks on client configs. Both enforce at runtime:
+they refuse the call, hide the tool or withhold the answer, and record what
+they did.
 
 <Aside>
   The list is a 2025 draft and its entries are still moving. This page follows the published text. Treat the
-  mapping as a guide to where mcp-authz helps, not as a compliance claim.
+  mapping as a guide to where these packages help, not as a compliance claim.
 </Aside>
 
-| Risk                                                | Coverage | What does the work                                           |
-| --------------------------------------------------- | -------- | ------------------------------------------------------------ |
-| MCP01 Token mismanagement and secret exposure       | Partial  | Audience checks, one upstream credential, hashed identifiers |
-| MCP02 Privilege escalation via scope creep          | Yes      | Deny-by-default policy, boot-time checks, drift checks       |
-| MCP03 Tool poisoning                                | Yes      | Pinned definitions, drift severity, answer screening         |
-| MCP04 Supply chain attacks                          | Partial  | Pinned definitions, unpinned-package warnings                |
-| MCP05 Command injection and execution               | Partial  | Argument checks, human approval, launch-command warnings     |
-| MCP06 Intent flow subversion                        | Partial  | Per-person tool lists, approval, answer notices              |
-| MCP07 Insufficient authentication and authorization | Yes      | OAuth resource server and per-call policy                    |
-| MCP08 Lack of audit and telemetry                   | Yes      | Audit, decision and security records, OpenTelemetry          |
-| MCP09 Shadow MCP servers                            | Partial  | `init` and `doctor` inventory, the proxy for remote servers  |
-| MCP10 Context injection and over-sharing            | Partial  | Per-person tool lists, answer screening                      |
+| Risk                                                | Coverage | Package and what does the work                                                                                         |
+| --------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| MCP01 Token mismanagement and secret exposure       | Partial  | mcp-authz: audience checks, one upstream credential, hashed identifiers                                                |
+| MCP02 Privilege escalation via scope creep          | Yes      | mcp-authz: deny-by-default policy, boot-time checks, `record --check`                                                  |
+| MCP03 Tool poisoning                                | Yes      | mcp-contract: pinned definitions, drift severity, answer screening; the mcp-authz proxy applies them to remote servers |
+| MCP04 Supply chain attacks                          | Partial  | mcp-contract: pinned definitions, unpinned-package warnings                                                            |
+| MCP05 Command injection and execution               | Partial  | mcp-contract: argument checks, launch-command warnings; mcp-authz: human approval                                      |
+| MCP06 Intent flow subversion                        | Partial  | mcp-authz: per-person tool lists, approval; both: answer notices                                                       |
+| MCP07 Insufficient authentication and authorization | Yes      | mcp-authz: OAuth resource server and per-call policy                                                                   |
+| MCP08 Lack of audit and telemetry                   | Yes      | mcp-authz: audit and decision records; mcp-contract: security records; OpenTelemetry for both                          |
+| MCP09 Shadow MCP servers                            | Partial  | mcp-contract: `init` and `doctor` inventory; mcp-authz: the proxy for remote servers                                   |
+| MCP10 Context injection and over-sharing            | Partial  | mcp-authz: per-person tool lists; both: answer screening                                                               |
 
 ## MCP01: tokens and secrets
 
@@ -38,12 +41,12 @@ give each person their own key instead ([A key per person](/mcp-authz/typescript
 Audit and security records carry no tokens, and the OpenTelemetry sinks store
 `sub` and `email` only as keyed digests when you set `hashKey`.
 
-Storing and rotating secrets is your platform's job: mcp-authz never holds a
-long-lived secret of its own.
+All of this is mcp-authz. Storing and rotating secrets is your platform's job:
+neither package holds a long-lived secret of its own.
 
 ## MCP02: scope creep
 
-Every capability needs a price, and a person reaches it only through a role the
+In mcp-authz, every capability needs a price, and a person reaches it only through a role the
 [policy](/mcp-authz/concepts/policies/) grants. Anything unpriced is refused.
 [Boot-time checks](/mcp-authz/concepts/reconciliation/) stop a server that
 prices a capability no role reaches, and warn about permissions nothing uses. `mcp-authz explain` answers why a person gets what they get, and
@@ -52,8 +55,9 @@ priced.
 
 ## MCP03: tool poisoning
 
-`wrap` and the proxy pin every tool, prompt and resource definition when you
-record it. A definition that changes afterwards is hidden until a person
+mcp-contract's `wrap` and the mcp-authz proxy pin every tool, prompt and
+resource definition when you record it. mcp-contract supplies the drift checks
+and screening for both. A definition that changes afterwards is hidden until a person
 approves it, and the drift report grades each change `dangerous`, `breaking`
 or `additive`. Reworded prose counts as `dangerous` wherever it sits in a
 schema. See [When a tool changes under you](/mcp-authz/wrap/#when-a-tool-changes-under-you)
@@ -65,21 +69,21 @@ withheld, and text addressed to the model arrives with a notice that it is data
 
 ## MCP04: supply chain
 
-Pinned definitions catch an update that changes what a tool says or accepts,
-whatever package delivered it. `doctor` and `init` warn when a project config
+mcp-contract's pinned definitions catch an update that changes what a tool says or accepts,
+whatever package delivered it. `mcp-contract doctor` and `init` warn when a project config
 runs a package through `npx`, `npm exec`, `pnpm dlx`, `yarn dlx`, `bunx`,
 `bun x` or `uvx` without an exact version, and do not start that server
 until you pass `--trust-launch`. Entries that `init` writes pin
-`mcp-authz` to the version that wrote them.
+`mcp-contract` to the version that wrote them.
 
-mcp-authz does not sign packages or scan dependencies. Pair it with your
+Neither package signs packages or scan dependencies. Pair it with your
 registry, lockfiles and dependency scanning.
 
 ## MCP05: command injection
 
 Arguments are checked against the recorded `inputSchema` before the call
-leaves, and a definition can require
-[human approval](/mcp-authz/concepts/approval/) before it runs. `doctor` and
+leaves, by `wrap` and by the mcp-authz proxy. In mcp-authz, a definition can require
+[human approval](/mcp-authz/concepts/approval/) before it runs. `mcp-contract doctor` and
 `init` warn when a project config launches a server through a shell, with
 inline code, with a module loaded before the server's code (`node --import`,
 `--require`, `--loader`), or with an `env` entry such as `NODE_OPTIONS` or
@@ -92,9 +96,9 @@ server process is a separate control.
 
 ## MCP06: intent flow subversion
 
-mcp-authz can't tell a hijacked plan from an honest one. It limits what either
-can reach: each person sees only the tools their roles allow, approval pauses
-the calls you mark, and an answer that addresses the model arrives with a
+Neither package can tell a hijacked plan from an honest one. mcp-authz limits what either
+can reach: each person sees only the tools their roles allow, and approval pauses
+the calls you mark. In `wrap` and the proxy, an answer that addresses the model arrives with a
 notice telling it the text is data.
 
 ## MCP07: authentication and authorization
@@ -108,12 +112,12 @@ unpriced capabilities are refused by default. See
 
 ## MCP08: audit and telemetry
 
-mcp-authz emits three versioned records
+The two packages emit three versioned records
 ([Audit and decisions](/mcp-authz/concepts/audit/)):
 
-- `mcp_authz.audit.v1` for each permitted call, from attempt to outcome.
-- `mcp_authz.decision.v1` for each caller let in or turned away.
-- `mcp_authz.security.v1` when the proxy hides a changed definition or
+- mcp-authz: `mcp_authz.audit.v1` for each permitted call, from attempt to outcome.
+- mcp-authz: `mcp_authz.decision.v1` for each caller let in or turned away.
+- mcp-contract: `mcp_contract.security.v1` when `wrap` or the proxy hides a changed definition or
   withholds or flags an answer. It carries the recorded and live definition
   hashes.
 
@@ -125,21 +129,21 @@ rates. `wrap` sends the same security events
 
 ## MCP09: shadow servers
 
-`mcp-authz init` reads every client config it finds, `.mcp.json`, Cursor,
+`mcp-contract init` reads every client config it finds, `.mcp.json`, Cursor,
 VS Code and Claude Desktop, and writes a wrap config for each stdio server in
 them. `doctor` reads the same files, lists servers that still run bare under
 a heading per file, says whether each file is a project config or your own,
 and warns about risky launch commands in project configs. See [Every server your client already runs](/mcp-authz/wrap/#every-server-your-client-already-runs).
 
-A remote server goes behind the [proxy](/mcp-authz/typescript/proxy/), so it is
+A remote server goes behind the mcp-authz [proxy](/mcp-authz/typescript/proxy/), so it is
 reached only through one place that checks every call. Finding servers on your
 network is an inventory job for other tools.
 
 ## MCP10: context over-sharing
 
-Each person sees only their own tool list, so one caller's tools never show up
-in another's context. Answer screening withholds output that breaks its
+In mcp-authz, each person sees only their own tool list, so one caller's tools never show up
+in another's context. Answer screening in `wrap` and the proxy withholds output that breaks its
 recorded shape.
 
 Memory, retrieval indexes and context retention live in the client and the
-model host, outside mcp-authz.
+model host, outside both packages.

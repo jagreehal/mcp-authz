@@ -2,7 +2,7 @@ import { classifyInboundRequest } from '@modelcontextprotocol/server';
 import type { InboundClassificationOutcome } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { decodeMcpNameHeader } from './scopes';
-import type { parseChecked } from './strict-json';
+import type { parseChecked } from 'mcp-contract';
 
 /** A request body as `parseChecked` read it: JSON, not yet known to be JSON-RPC. */
 export type RequestBody = ReturnType<typeof parseChecked>;

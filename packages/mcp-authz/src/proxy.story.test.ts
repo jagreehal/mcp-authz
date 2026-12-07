@@ -7,11 +7,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createMcpProxy } from './proxy';
 import { definePolicy } from './policy';
-import type { Definition } from './definitions';
+import type { Definition, McpContractSecurityEvent } from 'mcp-contract';
 import type { AuditEvent, AuditSink } from './tools';
 import type { UpstreamConfig } from './upstream';
 import type { McpProxyOptions } from './proxy';
-import type { McpAuthzSecurityEvent } from './security-event';
 import { recordCapabilities } from './testing';
 
 const UPSTREAM = new URL('https://upstream.vendor.com/mcp');
@@ -510,7 +509,7 @@ describe('createMcpProxy', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     story.given('search_cases was priced as "Find cases", and the upstream has since rewritten it');
-    const events: Array<McpAuthzSecurityEvent> = [];
+    const events: Array<McpContractSecurityEvent> = [];
 
     const { proxy, upstreamCalls } = proxyFixture({
       rugPull: true,
@@ -532,7 +531,7 @@ describe('createMcpProxy', () => {
     const [event] = events;
     story.json({ label: 'Security event', value: event });
     expect(event).toMatchObject({
-      type: 'mcp_authz.security.v1',
+      type: 'mcp_contract.security.v1',
       event: 'definition_changed',
       kind: 'tool',
       name: 'search_cases',

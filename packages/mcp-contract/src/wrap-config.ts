@@ -17,7 +17,7 @@ import { z } from 'zod';
 import type { WrapOptions } from './wrap';
 
 /**
- * The file `mcp-authz tools --out` writes and `mcp-authz wrap <file>` runs.
+ * The file `mcp-contract record` writes and `mcp-contract wrap <file>` runs.
  *
  * JSONC, so each tool can carry its description and hint as a comment, and a
  * tool can be switched off by commenting it out rather than by deleting the
@@ -44,7 +44,7 @@ export type DiscoveredTool = {
 };
 
 /** Where the schema keeps the definitions; editors ignore an `x-` keyword. */
-const RECORDED = 'x-mcp-authz-tools';
+const RECORDED = 'x-mcp-contract-tools';
 
 /** What a server offers: its tools, and the instructions it gives the model, if any. */
 export type Discovered = { tools: Array<DiscoveredTool>; instructions?: string };
@@ -65,7 +65,7 @@ export async function discover(
   // Either era: wrap forwards whichever version the client and server agree,
   // so discovery has to reach a modern server and a 2025 one alike.
   const client = new Client(
-    { name: 'mcp-authz-tools', version: '1.0.0' },
+    { name: 'mcp-contract-tools', version: '1.0.0' },
     { versionNegotiation: { mode: 'auto' } },
   );
 
@@ -196,7 +196,7 @@ export function writeWrapConfig(
   const text = [
     '{',
     `  "$schema": ${JSON.stringify(`./${basename(schemaPath)}`)},`,
-    '  // The server `mcp-authz wrap` runs. Its env comes from your client config.',
+    '  // The server `mcp-contract wrap` runs. Its env comes from your client config.',
     `  "server": {`,
     `    "command": ${JSON.stringify(server.command)},`,
     `    "args": [${server.args.map((arg) => JSON.stringify(arg)).join(', ')}],`,
@@ -254,7 +254,7 @@ function schemaFor(tools: ReadonlyArray<DiscoveredTool>, instructions: string | 
 
   return {
     $schema: 'http://json-schema.org/draft-07/schema#',
-    title: 'mcp-authz wrap config',
+    title: 'mcp-contract wrap config',
     type: 'object',
     required: ['server'],
     additionalProperties: false,
@@ -314,7 +314,7 @@ export function recordedTools(configPath: string): Map<string, Definition> {
   const fail = (problem: string): never => {
     throw new Error(
       `${schemaPath}: ${problem}. It records what you approved, and wrap will not run without it. ` +
-        `Run mcp-authz tools --refresh ${configPath} to record the server again; every tool starts switched off.`,
+        `Run mcp-contract approve ${configPath} to record the server again; every tool starts switched off.`,
     );
   };
 
@@ -409,7 +409,7 @@ function coveringRecord(configPath: string, names: ReadonlyArray<string>): Map<s
     throw configError(
       configPath,
       `${unrecorded.map((name) => `"${name}"`).join(', ')} not in the record beside it. ` +
-        `Fix the name, or run mcp-authz tools --refresh ${configPath} to record the server again.`,
+        `Fix the name, or run mcp-contract approve ${configPath} to record the server again.`,
     );
   }
 
@@ -428,7 +428,7 @@ function readConfigFile(configPath: string): Json {
   } catch {
     throw configError(
       configPath,
-      `cannot read it. Create it with: mcp-authz tools --out ${configPath} -- <server command>`,
+      `cannot read it. Create it with: mcp-contract record ${configPath} -- <server command>`,
     );
   }
 
@@ -441,7 +441,7 @@ function readConfigFile(configPath: string): Json {
       configPath,
       `not valid JSONC (${reason}). Look for a missing comma or quote, or start again: ` +
         `move it aside (mv ${configPath} ${configPath}.bak), then run ` +
-        `mcp-authz tools --out ${configPath} -- <server command>`,
+        `mcp-contract record ${configPath} -- <server command>`,
     );
   }
 }
@@ -522,7 +522,7 @@ function entryFor(configPath: string) {
   return {
     name: basename(configPath, extname(configPath)),
     // Pinned, so a project config that runs it passes the unpinned-package check.
-    entry: { command: 'npx', args: ['-y', `mcp-authz@${packageVersion()}`, 'wrap', resolve(configPath)] },
+    entry: { command: 'npx', args: ['-y', `mcp-contract@${packageVersion()}`, 'wrap', resolve(configPath)] },
   };
 }
 

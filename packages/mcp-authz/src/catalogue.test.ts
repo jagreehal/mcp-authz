@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { filterListingResult, filterToolsList, retainListed } from './catalogue';
-import { changedFields, definitionOf } from './definitions';
+import { changedFields, definitionOf } from 'mcp-contract';
 import { createPrincipal } from './policy';
 
 const principal = createPrincipal<string>(

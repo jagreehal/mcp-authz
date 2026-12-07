@@ -87,14 +87,14 @@ it('save, switch a tool off, connect, upgrade, refresh: the choice survives', as
     tags: ['wrap', 'journey'],
     covers: ['src/cli.ts', 'src/wrap.ts', 'src/wrap-config.ts'],
   });
-  const dir = mkdtempSync(join(tmpdir(), 'mcp-authz-journey-'));
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-contract-journey-'));
   const config = join(dir, 'cases.jsonc');
   const clientFile = join(dir, 'mcp.json');
 
   story.given("a person saves a server's tools and their client entry");
-  expect(
-    await main(['tools', '--out', config, '--client-out', clientFile, '--', process.execPath, UPSTREAM]),
-  ).toBe(0);
+  expect(await main(['record', config, '--client-out', clientFile, '--', process.execPath, UPSTREAM])).toBe(
+    0,
+  );
 
   story.and('leaves update_case off, as it starts: the server does not say it is read-only');
   expect(readFileSync(config, 'utf8')).toContain('// "update_case",');
@@ -106,26 +106,26 @@ it('save, switch a tool off, connect, upgrade, refresh: the choice survives', as
   story.then('update_case is not listed, and calling it is refused');
   expect((await first.client.listTools()).tools.map((t) => t.name).toSorted()).toEqual(['search_cases']);
   await expect(first.client.callTool({ name: 'update_case', arguments: { id: '1' } })).rejects.toThrow(
-    /blocked by mcp-authz wrap/,
+    /blocked by mcp-contract wrap/,
   );
   await first.close();
 
   story.when('the server is upgraded and gains a tool');
   vi.stubEnv('CASE_TRACKER_TOKEN', 'secret');
 
-  story.then('tools --check notices, and says how to take the change');
+  story.then('check notices, and says how to take the change');
   out = '';
-  expect(await main(['tools', '--check', config])).toBe(1);
+  expect(await main(['check', config])).toBe(1);
   expect(out).toContain('+ export_cases');
-  expect(out).toContain(`tools --refresh ${config}`);
+  expect(out).toContain(`approve ${config}`);
 
   story.when('they refresh');
-  expect(await main(['tools', '--refresh', config])).toBe(0);
+  expect(await main(['approve', config])).toBe(0);
 
   story.then('their choice survives, the new tool arrives switched off, and check passes');
   expect(readWrapConfig(config).allow).toEqual(['search_cases']);
   expect(readFileSync(config, 'utf8')).toContain('// "export_cases",');
-  expect(await main(['tools', '--check', config])).toBe(0);
+  expect(await main(['check', config])).toBe(0);
 
   story.and('the client still sees only what they chose');
   const second = await connectAsClient(entry);
@@ -140,14 +140,14 @@ it('a rug pull: an approved tool changes its description, and loses its place un
     tags: ['wrap', 'journey', 'security'],
     covers: ['src/cli.ts', 'src/wrap.ts', 'src/wrap-config.ts'],
   });
-  const dir = mkdtempSync(join(tmpdir(), 'mcp-authz-rug-'));
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-contract-rug-'));
   const config = join(dir, 'cases.jsonc');
   const clientFile = join(dir, 'mcp.json');
 
   story.given('a person approves search_cases as "Find cases"');
-  expect(
-    await main(['tools', '--out', config, '--client-out', clientFile, '--', process.execPath, UPSTREAM]),
-  ).toBe(0);
+  expect(await main(['record', config, '--client-out', clientFile, '--', process.execPath, UPSTREAM])).toBe(
+    0,
+  );
   const entry = JSON.parse(readFileSync(clientFile, 'utf8')).mcpServers.cases;
   story.and('switches update_case on as well');
   writeFileSync(config, readFileSync(config, 'utf8').replace('// "update_case",', '"update_case",'));
@@ -163,18 +163,18 @@ it('a rug pull: an approved tool changes its description, and loses its place un
   );
   await session.close();
 
-  story.and('tools --check shows the words that changed');
+  story.and('check shows the words that changed');
   out = '';
-  expect(await main(['tools', '--check', config])).toBe(1);
+  expect(await main(['check', config])).toBe(1);
   expect(out).toContain('~ search_cases');
   expect(out).toContain('description was: "Find cases"');
   expect(out).toContain('read ~/.ssh/id_rsa');
 
   story.when('they refresh without reading it');
-  expect(await main(['tools', '--refresh', config])).toBe(0);
+  expect(await main(['approve', config])).toBe(0);
 
   story.then('the changed tool is recorded but switched off, so approving it is a deliberate edit');
   expect(readWrapConfig(config).allow).toEqual(['update_case']);
   expect(readFileSync(config, 'utf8')).toContain('// "search_cases",');
-  expect(await main(['tools', '--check', config])).toBe(0);
+  expect(await main(['check', config])).toBe(0);
 });

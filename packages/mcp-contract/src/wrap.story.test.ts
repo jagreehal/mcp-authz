@@ -101,7 +101,7 @@ describe('wrap', () => {
     const refused = client.callTool({ name: 'delete_case', arguments: {} });
 
     story.then('it gets an error that says wrap blocked it');
-    await expect(refused).rejects.toThrow(/delete_case.*blocked by mcp-authz wrap/);
+    await expect(refused).rejects.toThrow(/delete_case.*blocked by mcp-contract wrap/);
 
     story.and('a visible tool still runs, and only it reached the upstream');
     const result = await client.callTool({ name: 'search_cases', arguments: {} });
@@ -124,9 +124,9 @@ describe('wrap', () => {
 
     story.and('stderr says what was hidden, and that one name matched nothing');
     expect(log()).toMatch(
-      /mcp-authz wrap: 1\/3 tools exposed \(~\d+ of ~\d+ tokens\), hidden: delete_case, update_case/,
+      /mcp-contract wrap: 1\/3 tools exposed \(~\d+ of ~\d+ tokens\), hidden: delete_case, update_case/,
     );
-    expect(log()).toContain('mcp-authz wrap: no tool named serch_cases');
+    expect(log()).toContain('mcp-contract wrap: no tool named serch_cases');
   });
 
   it('with recorded definitions, hides an allowed tool the record never saw', async ({ task }) => {
@@ -390,7 +390,7 @@ describe('wrap', () => {
     await flush();
 
     story.then('the hint is logged once and the wrap still serves the client');
-    expect(loads).toEqual(['mcp-authz-wrap']);
+    expect(loads).toEqual(['mcp-contract-wrap']);
     expect(logged).toEqual([NO_AUTOTEL]);
     expect(tools.map((t) => t.name).toSorted()).toEqual(['search_cases', 'update_case']);
   });
@@ -489,13 +489,13 @@ describe('wrap', () => {
     let log = '';
 
     const exited = wrap(
-      { command: 'mcp-authz-no-such-server', args: [] },
+      { command: 'mcp-contract-no-such-server', args: [] },
       { input: new PassThrough(), output: new PassThrough(), log: (line) => (log += line) },
     );
 
     story.then('it exits 1 rather than hanging, and names the command');
     await expect(exited).resolves.toBe(1);
-    expect(log).toContain('mcp-authz-no-such-server');
+    expect(log).toContain('mcp-contract-no-such-server');
   });
 
   it('exits once the client goes away, with the upstream exit code', async ({ task }) => {

@@ -6,16 +6,17 @@ An OAuth 2.1 **resource server** plus an access policy, as a library you import 
 
 **[Documentation](https://jagreehal.github.io/mcp-authz/)** · [Quick start](https://jagreehal.github.io/mcp-authz/quick-start/) · [Run the example](https://jagreehal.github.io/mcp-authz/run-the-example/)
 
-| Package                                                 | Registry | What it is                                                    |
-| ------------------------------------------------------- | -------- | ------------------------------------------------------------- |
-| [`mcp-authz`](packages/mcp-authz)                       | npm      | TypeScript library: JWKS, policy, permission-gated tools      |
-| [`mcp-authz/otel`](packages/mcp-authz)                  | npm      | OpenTelemetry sinks for audit and decision events             |
-| [`mcp-authz`](packages/mcp-authz-python)                | PyPI     | Python library built on the official `mcp` SDK v2             |
-| [`mcp-authz-node-example`](apps/node-example)           | —        | Thin Node.js consumer that wires the library to a demo server |
-| [`mcp-authz-python-example`](apps/python-example)       | —        | Thin Python consumer using the official SDK                   |
-| [`mcp-authz-helpscout-example`](apps/helpscout-example) | —        | Help Scout tools for an org agent that holds a static bearer  |
-| [`mcp-authz-login-example`](apps/login-example)         | —        | A proxy behind Google, Microsoft, Okta, Clerk or GitHub login |
-| [`mcp-authz-test-server`](apps/test-server)             | —        | A server that misbehaves on demand, for trying wrap and proxy |
+| Package                                                 | Registry | What it is                                                                          |
+| ------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------- |
+| [`mcp-authz`](packages/mcp-authz)                       | npm      | TypeScript library: JWKS, policy, permission-gated tools                            |
+| [`mcp-authz/otel`](packages/mcp-authz)                  | npm      | OpenTelemetry sinks for audit and decision events                                   |
+| [`mcp-contract`](packages/mcp-contract)                 | npm      | Pins an MCP server's tool definitions: drift checks, a stdio wrapper, launch checks |
+| [`mcp-authz`](packages/mcp-authz-python)                | PyPI     | Python library built on the official `mcp` SDK v2                                   |
+| [`mcp-authz-node-example`](apps/node-example)           | —        | Thin Node.js consumer that wires the library to a demo server                       |
+| [`mcp-authz-python-example`](apps/python-example)       | —        | Thin Python consumer using the official SDK                                         |
+| [`mcp-authz-helpscout-example`](apps/helpscout-example) | —        | Help Scout tools for an org agent that holds a static bearer                        |
+| [`mcp-authz-login-example`](apps/login-example)         | —        | A proxy behind Google, Microsoft, Okta, Clerk or GitHub login                       |
+| [`mcp-authz-test-server`](apps/test-server)             | —        | A server that misbehaves on demand, for trying wrap and proxy                       |
 
 You bring the authorization server (WorkOS, Stytch, Auth0, …). This package never runs consent, DCR, or PKCE. It verifies tokens whose audience is your public MCP URL, decides what the caller may do, and registers only the tools they may use.
 
@@ -326,15 +327,15 @@ For Python, see the official-SDK [example](apps/python-example/README.md).
 this library — the API surface, the label vocabulary, and the mistakes that are
 easy to make and quiet when made.
 
-| Skill                                                                  | Covers                                          |
-| ---------------------------------------------------------------------- | ----------------------------------------------- |
-| [`mcp-authz-authz`](skills/mcp-authz-authz/SKILL.md)                   | Declaring permissions on capabilities you write |
-| [`mcp-authz-gate`](skills/mcp-authz-gate/SKILL.md)                     | Gating a server you did not write               |
-| [`mcp-authz-proxy`](skills/mcp-authz-proxy/SKILL.md)                   | Fronting an upstream reachable only by URL      |
-| [`mcp-authz-permission-map`](skills/mcp-authz-permission-map/SKILL.md) | Recording, pricing and drift-checking the map   |
-| [`mcp-authz-openapi`](skills/mcp-authz-openapi/SKILL.md)               | Gating an HTTP API by `operationId`             |
-| [`mcp-authz-audit`](skills/mcp-authz-audit/SKILL.md)                   | Wiring the audit and access-decision events     |
-| [`mcp-authz-wrap`](skills/mcp-authz-wrap/SKILL.md)                     | Showing a stdio server's tools selectively      |
+| Skill                                                                  | Covers                                           |
+| ---------------------------------------------------------------------- | ------------------------------------------------ |
+| [`mcp-authz-authz`](skills/mcp-authz-authz/SKILL.md)                   | Declaring permissions on capabilities you write  |
+| [`mcp-authz-gate`](skills/mcp-authz-gate/SKILL.md)                     | Gating a server you did not write                |
+| [`mcp-authz-proxy`](skills/mcp-authz-proxy/SKILL.md)                   | Fronting an upstream reachable only by URL       |
+| [`mcp-authz-permission-map`](skills/mcp-authz-permission-map/SKILL.md) | Recording, pricing and drift-checking the map    |
+| [`mcp-authz-openapi`](skills/mcp-authz-openapi/SKILL.md)               | Gating an HTTP API by `operationId`              |
+| [`mcp-authz-audit`](skills/mcp-authz-audit/SKILL.md)                   | Wiring the audit and access-decision events      |
+| [`mcp-contract`](skills/mcp-contract/SKILL.md)                         | Pinning a stdio server's tools with mcp-contract |
 
 ## Spec stance (2026-07-28)
 

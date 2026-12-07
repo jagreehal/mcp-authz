@@ -178,8 +178,8 @@ export function packageVersion(): string {
 }
 
 export const NO_AUTOTEL =
-  'mcp-authz wrap: an OTLP endpoint is set, but autotel is not installed, so nothing is exported. ' +
-  `Run wrap with it: npx -y -p mcp-authz@${packageVersion()} -p autotel@<version> mcp-authz wrap <config>`;
+  'mcp-contract wrap: an OTLP endpoint is set, but autotel is not installed, so nothing is exported. ' +
+  `Run wrap with it: npx -y -p mcp-contract@${packageVersion()} -p autotel@<version> mcp-contract wrap <config>`;
 
 /**
  * Exports wrap's security events when the environment names an OTLP endpoint.
@@ -198,10 +198,10 @@ export async function startTelemetry(
   }
 
   try {
-    return await load({ service: env.OTEL_SERVICE_NAME ?? 'mcp-authz-wrap', destinations }, log);
+    return await load({ service: env.OTEL_SERVICE_NAME ?? 'mcp-contract-wrap', destinations }, log);
   } catch (error) {
     const missing = error instanceof Error && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND';
-    log(missing ? NO_AUTOTEL : `mcp-authz wrap: not exporting telemetry: ${String(error)}`);
+    log(missing ? NO_AUTOTEL : `mcp-contract wrap: not exporting telemetry: ${String(error)}`);
 
     return noFlush;
   }
@@ -243,7 +243,7 @@ export function otlpDestinations(
     // Sending another format than the collector expects loses every export, so skip the signal.
     if (!isOtlpProtocol(protocol)) {
       log(
-        `mcp-authz wrap: not exporting ${signal}: ${protocolKey} is "${protocol}", not http/protobuf, http/json or grpc`,
+        `mcp-contract wrap: not exporting ${signal}: ${protocolKey} is "${protocol}", not http/protobuf, http/json or grpc`,
       );
 
       return [];
@@ -354,7 +354,7 @@ async function startAutotel(
             }
 
             log(
-              `mcp-authz wrap: not exporting ${signal} over ${destination.protocol}: install ${name} next to autotel`,
+              `mcp-contract wrap: not exporting ${signal} over ${destination.protocol}: install ${name} next to autotel`,
             );
 
             return [];
@@ -508,8 +508,8 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
 
       announced.add(key);
       io.log(
-        `mcp-authz wrap: hid ${tool.name}: ${reason}. ` +
-          'Review it with mcp-authz tools --check <config>, then --refresh to approve.',
+        `mcp-contract wrap: hid ${tool.name}: ${reason}. ` +
+          'Review it with mcp-contract check <config>, then approve with mcp-contract approve <config>.',
       );
       const recorded = options.pinned?.get(tool.name);
 
@@ -540,7 +540,7 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
 
   const requestList = (meta: Meta | undefined, cursor?: string) => {
     verifyMeta = meta;
-    verifying = `mcp-authz-wrap/verify/${++verifications}`;
+    verifying = `mcp-contract-wrap/verify/${++verifications}`;
     const params: ListParams = {};
 
     if (cursor !== undefined && cursor !== '') {
@@ -592,7 +592,7 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
       const reason =
         failure ?? changed.get(name) ?? 'the server did not list it, so its definition could not be checked';
 
-      refuseCall(request, `Tool "${name}" is blocked by mcp-authz wrap: ${reason}`);
+      refuseCall(request, `Tool "${name}" is blocked by mcp-contract wrap: ${reason}`);
     }
   };
 
@@ -612,14 +612,14 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
     const total = [...seen.values()].reduce((sum, tokens) => sum + tokens, 0);
     const shown = total - hidden.reduce((sum, name) => sum + (seen.get(name) ?? 0), 0);
     io.log(
-      `mcp-authz wrap: ${seen.size - hidden.length}/${seen.size} tools exposed ` +
+      `mcp-contract wrap: ${seen.size - hidden.length}/${seen.size} tools exposed ` +
         `(${formatTokens(shown)} of ${formatTokens(total)} tokens)` +
         (hidden.length > 0 ? `, hidden: ${hidden.join(', ')}` : ''),
     );
 
     for (const name of options.allow ?? options.deny ?? []) {
       if (!seen.has(name)) {
-        io.log(`mcp-authz wrap: no tool named ${name}`);
+        io.log(`mcp-contract wrap: no tool named ${name}`);
       }
     }
   };
@@ -632,8 +632,8 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
     const reason = changed.get(name);
 
     return reason === undefined
-      ? `Tool "${name}" is blocked by mcp-authz wrap`
-      : `Tool "${name}" is blocked by mcp-authz wrap: ${reason}`;
+      ? `Tool "${name}" is blocked by mcp-contract wrap`
+      : `Tool "${name}" is blocked by mcp-contract wrap: ${reason}`;
   };
 
   const track = (request: ClientRequest) => {
@@ -866,8 +866,8 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
     }
 
     io.log(
-      "mcp-authz wrap: removed the server's instructions: they changed since you approved them. " +
-        'Review with mcp-authz tools --check <config>, then --refresh to approve.',
+      "mcp-contract wrap: removed the server's instructions: they changed since you approved them. " +
+        'Review with mcp-contract check <config>, then approve with mcp-contract approve <config>.',
     );
     security(
       instructionsChanged(pinned.get(INSTRUCTIONS), {
@@ -905,7 +905,7 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
       return line;
     }
 
-    io.log(`mcp-authz wrap: ${screened.warning}`);
+    io.log(`mcp-contract wrap: ${screened.warning}`);
     security(outputScreened(tool, screened));
 
     return JSON.stringify(
@@ -973,7 +973,7 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
     // A command that never starts emits 'error' and no 'exit'.
     child.on('error', (error) => {
       io.log(
-        `mcp-authz wrap: could not start ${options.command}: ${error.message}. ` +
+        `mcp-contract wrap: could not start ${options.command}: ${error.message}. ` +
           'Install it, or give its full path in your config.',
       );
       resolve(1);
@@ -1024,7 +1024,7 @@ function admit(line: string): Admission {
       ok: false,
       id: null,
       code: -32_700,
-      reason: 'Parse error: mcp-authz wrap forwards only messages it can read',
+      reason: 'Parse error: mcp-contract wrap forwards only messages it can read',
     };
   }
 
@@ -1035,7 +1035,7 @@ function admit(line: string): Admission {
       ok: false,
       id: null,
       code: -32_600,
-      reason: 'Invalid request: mcp-authz wrap forwards single JSON-RPC messages, not batches',
+      reason: 'Invalid request: mcp-contract wrap forwards single JSON-RPC messages, not batches',
     };
   }
 
@@ -1047,7 +1047,7 @@ function admit(line: string): Admission {
       ok: false,
       id,
       code: -32_600,
-      reason: 'Invalid request: mcp-authz wrap refuses a message that repeats a key',
+      reason: 'Invalid request: mcp-contract wrap refuses a message that repeats a key',
     };
   }
 
@@ -1059,7 +1059,7 @@ function admit(line: string): Admission {
       ok: false,
       id,
       code: -32_600,
-      reason: 'Invalid request: mcp-authz wrap cannot track an id it cannot hold exactly',
+      reason: 'Invalid request: mcp-contract wrap cannot track an id it cannot hold exactly',
     };
   }
 

@@ -10,7 +10,7 @@ import { classifyScopedRequest } from './routing';
 import { scopesForCapability, scopesFromMcpHeaders } from './scopes';
 import { authz } from './tools';
 import type { AuditEvent } from './tools';
-import { changedFields, definitionOf } from './definitions';
+import { changedFields, definitionOf } from 'mcp-contract';
 import { z } from 'zod';
 
 const identitySchema = z.object({

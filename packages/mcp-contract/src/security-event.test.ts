@@ -30,8 +30,8 @@ describe('security events', () => {
     })(finding);
 
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
-    expect(warn).toHaveBeenCalledWith('mcp-authz: onSecurityEvent failed: sink down');
-    expect(warn).toHaveBeenCalledWith('mcp-authz: onSecurityEvent failed: sink rejected');
+    expect(warn).toHaveBeenCalledWith('mcp-contract: onSecurityEvent failed: sink down');
+    expect(warn).toHaveBeenCalledWith('mcp-contract: onSecurityEvent failed: sink rejected');
   });
 
   it('runs the sink in the context the finding was reported from, after hashing', async () => {
@@ -55,7 +55,7 @@ describe('security events', () => {
 
     await vi.waitFor(() => expect(sink).toHaveBeenCalled());
     expect(sink.mock.calls[0]?.[0]).toMatchObject({
-      type: 'mcp_authz.security.v1',
+      type: 'mcp_contract.security.v1',
       emitter: 'eu-1',
       name: 't',
     });

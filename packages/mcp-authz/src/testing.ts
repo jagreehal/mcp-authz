@@ -1,5 +1,5 @@
-import { definitionOf, INSTRUCTIONS, listCatalogue } from './definitions';
-import type { Definition } from './definitions';
+import { definitionOf, INSTRUCTIONS, listCatalogue } from 'mcp-contract';
+import type { Definition } from 'mcp-contract';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { StreamableHTTPClientTransportOptions } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';

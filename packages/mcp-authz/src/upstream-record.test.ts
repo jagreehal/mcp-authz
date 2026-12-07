@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { SecurityFinding } from './security-event';
-import { definitionHash } from './security-event';
+import { definitionHash } from 'mcp-contract';
+import type { SecurityFinding } from 'mcp-contract';
 import { holdToRecord } from './upstream-record';
 
 afterEach(() => {

@@ -130,15 +130,15 @@ function entryOf(entry: ReturnType<typeof ENTRY.safeParse>): ServerEntry {
   return { problem: `${[...new Set(fields)].join(', ')} is not what a client config holds there` };
 }
 
-const MCP_AUTHZ = /^mcp-authz(@[^/\s]+)?$/;
+const MCP_AUTHZ = /^mcp-contract(@[^/\s]+)?$/;
 
 // Flags that change how a runner installs, never what it runs; `npx -c` runs a shell, so it is not here.
 const QUIET_FLAG = /^(-y|--yes|-q|--quiet|--silent)$/;
 
 /**
  * The config file a wrapped entry runs, or undefined for a server run bare.
- * Only the shapes that start mcp-authz itself count: the mcp-authz bin, or a
- * package runner given an mcp-authz package, then `wrap <config>` and nothing else.
+ * Only the shapes that start mcp-contract itself count: the mcp-contract bin, or a
+ * package runner given an mcp-contract package, then `wrap <config>` and nothing else.
  */
 export function wrappedConfig(entry: ServerEntry): string | undefined {
   if (entry.command === undefined) {
@@ -148,7 +148,7 @@ export function wrappedConfig(entry: ServerEntry): string | undefined {
   const program = programName(entry.command);
 
   const args =
-    program === 'mcp-authz' ? (entry.args ?? []) : mcpAuthzArgs(runnerCall(program, entry.args ?? []));
+    program === 'mcp-contract' ? (entry.args ?? []) : mcpAuthzArgs(runnerCall(program, entry.args ?? []));
 
   const [verb, config, ...extra] = args ?? [];
 
@@ -157,7 +157,7 @@ export function wrappedConfig(entry: ServerEntry): string | undefined {
     : undefined;
 }
 
-/** What a runner passes to mcp-authz, or undefined when it runs something else. */
+/** What a runner passes to mcp-contract, or undefined when it runs something else. */
 function mcpAuthzArgs(call: RunnerCall | undefined): Array<string> | undefined {
   if (call === undefined || !call.flags.every((flag) => QUIET_FLAG.test(flag))) {
     return undefined;
@@ -166,7 +166,7 @@ function mcpAuthzArgs(call: RunnerCall | undefined): Array<string> | undefined {
   const runs =
     call.packages.length === 0
       ? MCP_AUTHZ.test(call.target ?? '')
-      : call.target === 'mcp-authz' && call.packages.some((spec) => MCP_AUTHZ.test(spec));
+      : call.target === 'mcp-contract' && call.packages.some((spec) => MCP_AUTHZ.test(spec));
 
   return runs ? call.rest : undefined;
 }

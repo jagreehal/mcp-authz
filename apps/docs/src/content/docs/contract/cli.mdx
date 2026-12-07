@@ -1,0 +1,108 @@
+---
+title: CLI
+description: The mcp-contract commands, from listing a server's tools to checking client configs.
+---
+
+The `mcp-contract` package ships an `mcp-contract` binary. Run it with `npx`:
+
+```bash
+npx -y mcp-contract list -- <command> [args...]
+npx -y mcp-contract record <name.jsonc> [--client-out <mcp.json>] -- <command> [args...]
+npx -y mcp-contract check <name.jsonc> [--fail-on <level>]
+npx -y mcp-contract approve <name.jsonc>
+npx -y mcp-contract wrap <name.jsonc>
+npx -y mcp-contract wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]
+npx -y mcp-contract init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--trust-launch] [--skills [--skills-dir <dir>]]
+npx -y mcp-contract doctor [--from <mcp.json>] [--offline] [--trust-launch]
+```
+
+[Pin a server's tools](/mcp-authz/wrap/) walks through them in order.
+
+## `list`
+
+Runs a stdio MCP server and prints its tools, with the hints that help you
+choose and their token cost.
+
+## `record`
+
+Saves those tools as `<name.jsonc>`, the config `wrap` runs, and records each
+definition in `<name.schema.json>` beside it. Read-only tools start switched
+on; the rest start commented out. `--client-out` adds the `wrap` entry to an
+`mcpServers` file. Commit both files.
+
+## `check`
+
+Runs the server the config names and compares it with the record. It exits 1
+on a difference at or above `--fail-on`. It refuses to start without the
+record. See [Check servers in CI](/mcp-authz/contract/ci/).
+
+## `approve`
+
+Records the server as it is now and keeps your choices. New and changed tools
+stay commented out. Read the diff `check` printed before you approve: approving
+is what accepts it.
+
+## `wrap`
+
+Runs a stdio MCP server and hides tools from whoever connects. Put it in front
+of the server in your client's MCP config. With a config it also hides a tool
+whose definition differs from the record. With neither `--allow` nor `--deny`
+every tool passes through; names are exact and comma-separated. For a remote
+server, wrap the bridge: `-- npx -y mcp-remote <url>`.
+
+## `init` and `doctor`
+
+Both read the servers your clients already run: `.mcp.json`,
+`.cursor/mcp.json`, `.vscode/mcp.json` and Claude Desktop's config, each that
+exists, or only the file `--from` names.
+
+`init` records each stdio server in `--out-dir` (default `mcp-contract/`),
+running each one to list its tools. `--apply` rewrites each client config to
+run them through `wrap`, pinned to this mcp-contract version.
+
+`doctor` checks Node, and that each wrapped server has a config and a record
+and (unless `--offline`) still matches the live server. It exits 1 on a
+failure; a server run bare is a warning.
+
+In a project config, which a clone or pull request can change, both commands
+warn about risky launch commands: `bash -c`, `node -e`, `node --import`, an
+unpinned `npx` or `npm exec` package, `NODE_OPTIONS` or `LD_PRELOAD` in
+`env`. See
+[Every server your client already runs](/mcp-authz/wrap/#every-server-your-client-already-runs).
+
+## `--trust-launch`
+
+`init` and `doctor` do not start a project server whose launch command has a
+risk (a shell, inline code, a preload, an unpinned package); they print the
+command instead. Read it, then pass `--trust-launch` to start it.
+
+## `--fail-on`
+
+Each difference is marked:
+
+| Severity    | Means                                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| `dangerous` | more can reach the server or the model: a wider input, reworded text, a withdrawn read-only claim |
+| `breaking`  | something that worked stops                                                                       |
+| `additive`  | a new tool, still unreachable                                                                     |
+
+`any` (the default), `breaking` or `dangerous` sets what exits 1. Whatever
+passes, `wrap` keeps a changed tool hidden until you approve it.
+
+## Agent skills
+
+```bash
+npx -y mcp-contract init --skills [--skills-dir .claude/skills]
+```
+
+The package ships the `mcp-contract` [agent skill](https://agentskills.io),
+which covers wrapping stdio servers and reading `check`. `--skills` links it
+into `.claude/skills`, leaving anything already there, so an agent working in
+your project knows how to use the CLI.
+
+## Exit codes
+
+| Code | Means                                                               |
+| ---- | ------------------------------------------------------------------- |
+| `0`  | fine, warnings included                                             |
+| `1`  | a difference at or above `--fail-on`, or a check that could not run |
