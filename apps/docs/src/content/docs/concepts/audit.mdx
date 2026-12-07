@@ -10,11 +10,11 @@ tying a person to an action, so they are shaped to leave the process: both
 packages emit the same two records, under the same names, with the same JSON
 keys.
 
-| Event                   | Emitted when                                              | Hook                                 |
-| ----------------------- | --------------------------------------------------------- | ------------------------------------ |
-| `mcp_authz.audit.v1`    | A permitted capability is called                          | `onAudit` / `on_audit`               |
-| `mcp_authz.decision.v1` | A caller is let in or turned away                         | `onDecision` / `on_decision`         |
-| `mcp_authz.security.v1` | The proxy hides, withholds or flags what an upstream sent | `onSecurityEvent` (TypeScript proxy) |
+| Event                      | Emitted when                                              | Hook                                 |
+| -------------------------- | --------------------------------------------------------- | ------------------------------------ |
+| `mcp_authz.audit.v1`       | A permitted capability is called                          | `onAudit` / `on_audit`               |
+| `mcp_authz.decision.v1`    | A caller is let in or turned away                         | `onDecision` / `on_decision`         |
+| `mcp_contract.security.v1` | The proxy hides, withholds or flags what an upstream sent | `onSecurityEvent` (TypeScript proxy) |
 
 Wire both. The audit trail sees calls that happened; the decision log sees the
 refusals — including somebody naming a capability they were never shown, which
@@ -82,7 +82,9 @@ absent rather than guessed.
 
 `createMcpProxy` holds an upstream to the definitions recorded when its
 permission map was approved, and screens each tool answer. Each time it acts on
-that, `onSecurityEvent` receives one of four events:
+that, `onSecurityEvent` receives one of four events. Their types, such as
+`McpContractSecurityEvent`, come from the `mcp-contract` package, which defines
+the record:
 
 | `event`                | When                                                                               |
 | ---------------------- | ---------------------------------------------------------------------------------- |
@@ -93,7 +95,7 @@ that, `onSecurityEvent` receives one of four events:
 
 ```json
 {
-  "type": "mcp_authz.security.v1",
+  "type": "mcp_contract.security.v1",
   "at": "2026-02-01T09:15:04.113Z",
   "emitter": "cases-prod",
   "event": "definition_changed",
@@ -116,8 +118,8 @@ answer events carry `kind: "tool"`, `name` and the `reason` the log line
 gives.
 
 Each event fires once per change, the first time the proxy sees it, next to the
-warning it logs. `mcp-authz wrap` records the same events through
-OpenTelemetry; see [Trim a server's tools](/mcp-authz/wrap/).
+warning it logs. `mcp-contract wrap` records the same events through
+OpenTelemetry; see [Pin a server's tools](/mcp-authz/wrap/).
 
 ## Delivery rules
 
@@ -146,7 +148,7 @@ dashboards — rather than building a second place to look.
 
 If your traces already go to a backend, put the events there. `mcp-authz/otel`
 and `mcp_authz.otel` write each event onto the active span as `mcp_authz.*` and
-`security.*` attributes. Pass a secret as `hashKey` / `hash_key` and the sinks
+`security.*` attributes, and security events as `mcp_contract.*` and `security.*`. Pass a secret as `hashKey` / `hash_key` and the sinks
 add HMAC-SHA-256 digests of the subject, email and approver, identical in both
 languages. Without a key they leave those identifiers off.
 
@@ -164,7 +166,7 @@ from mcp_authz.otel import create_otel_authz_sinks
 sinks = create_otel_authz_sinks(hash_key=os.environ["AUDIT_HASH_KEY"])
 ```
 
-`createOtelSecuritySink()` (also in `createOtelAuthzSinks`) records security
+`createOtelSecuritySink()` from `mcp-contract/otel` (`createOtelAuthzSinks` bundles it) records security
 events with the attribute names
 [autotel-audit](https://www.npmjs.com/package/autotel-audit)'s `securityEvent()`
 uses, so dashboards and alerts built on those pick them up:
@@ -184,7 +186,7 @@ the definitions, reasons and answer text stay off the span. While the request's
 span is recording, the sink adds each finding to it as a span event named for
 its `security.event` and carrying these attributes, so three tools hidden in one
 listing make three events. With no span, or one that has ended before the
-hashes were ready, it writes them to a short `mcp_authz.security` span, a child
+hashes were ready, it writes them to a short `mcp_contract.security` span, a child
 of the ended span and linked to it, so it stays in the request's trace.
 Either way it marks the span to survive tail sampling and adds one to the
 `autotel.security.events` counter with the attributes `event`, `category`,

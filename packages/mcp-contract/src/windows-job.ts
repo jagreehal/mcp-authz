@@ -30,7 +30,7 @@ export function windowsJobCommand(command: string, args: ReadonlyArray<string>):
   // refuses anything over 32,767 characters. The file sits in a directory of
   // its own under the user's temp directory, and the launcher deletes it as
   // soon as it has read it, since arguments can carry credentials.
-  const directory = mkdtempSync(join(tmpdir(), 'mcp-authz-job-'));
+  const directory = mkdtempSync(join(tmpdir(), 'mcp-contract-job-'));
   const specPath = join(directory, 'spec.json');
   writeFileSync(specPath, JSON.stringify({ command, args }), { mode: 0o600 });
   const cleanup = () => rmSync(directory, { recursive: true, force: true });

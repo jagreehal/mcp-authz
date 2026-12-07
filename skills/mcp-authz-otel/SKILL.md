@@ -99,7 +99,9 @@ The proxy sends one when it hides a changed definition or withholds or flags an
 answer. Each finding becomes a span event with autotel-audit's `security.*`
 names, the recorded and live definition hashes, and a count in
 `autotel.security.events`. Raw definitions and answer text never reach the
-span. `mcp-authz wrap` emits the same events when `OTEL_EXPORTER_OTLP_ENDPOINT`
+span. The sink is `createOtelSecuritySink` from `mcp-contract/otel`, and the
+event types (`McpContractSecurityEvent`) come from `mcp-contract`.
+`mcp-contract wrap` emits the same events when `OTEL_EXPORTER_OTLP_ENDPOINT`
 is set and `autotel` is installed beside it.
 
 ### Error text stays off spans

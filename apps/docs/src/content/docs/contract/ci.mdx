@@ -1,0 +1,73 @@
+---
+title: Check servers in CI
+description: Run mcp-contract check on a schedule, so a changed server fails a job before anyone starts an agent against it.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`mcp-contract check` compares a server with the record you committed and exits 1
+when they differ. Run it on a schedule and a server that changes its tools
+fails a job, before anyone starts an agent against it.
+
+```yaml title=".github/workflows/mcp-contract.yml"
+name: mcp-contract
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5 # pin to a commit SHA
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5 # pin to a commit SHA
+        with:
+          node-version: 24
+      - run: npx -y mcp-contract@0.1.0 check mcp-contract/cases.jsonc --fail-on dangerous
+        env:
+          CASES_API_KEY: ${{ secrets.CASES_LIST_KEY }}
+```
+
+`mcp-contract/cases.jsonc` is a config `init` or `record` wrote. Commit it
+with the `cases.schema.json` beside it: `check` refuses to run without the
+record. Add a step for each server.
+
+`--fail-on dangerous` fails the job when more can reach the server or the
+model: a new argument, reworded text, a withdrawn read-only claim. Drop the
+flag to fail on any difference. See [`--fail-on`](/mcp-authz/contract/cli/#--fail-on).
+
+<Aside type="caution" title="check starts the server">
+  `check` runs the command the config names, with the job's environment. Give it a credential scoped to
+  listing tools, and run it on the default branch, not on pull requests from forks. Pin each action to a
+  commit SHA rather than a tag.
+</Aside>
+
+When the job fails, run `check` locally to read the diff, then
+`mcp-contract approve` and commit the result. Until you do, `wrap` keeps the
+changed tools hidden.
+
+## Between runs
+
+A schedule checks once an hour. `wrap` checks on every listing and before
+calls, so a change between runs is hidden from the model as soon as it
+appears. See [When a tool changes under you](/mcp-authz/wrap/#when-a-tool-changes-under-you).
+
+Neither one sees a server that changes what a tool does while its definition
+stays the same.
+
+## A remote server
+
+For a server you reach by URL and front with
+[`createMcpProxy`](/mcp-authz/typescript/proxy/), mcp-authz checks the
+recorded permission map the same way:
+
+```bash
+npx -y mcp-authz record --upstream https://vendor.example.com/mcp --check permissions.ts
+```

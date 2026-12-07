@@ -46,4 +46,8 @@ keeping the prices) only after the user has read the diff.
 
 Pass `onSecurityEvent` (or `createOtelAuthzSinks().onSecurityEvent`) to
 `createMcpProxy` to record each hidden definition, with its recorded and live
-hashes, and each withheld or flagged answer.
+hashes, and each withheld or flagged answer. The event types
+(`McpContractSecurityEvent`) come from `mcp-contract`, and
+`createOtelSecuritySink` from `mcp-contract/otel`.
+
+For a stdio server, use `mcp-contract wrap` from the mcp-contract package.

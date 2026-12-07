@@ -3,5 +3,10 @@
     "no-console": {
       "count": 1
     }
+  },
+  "packages/mcp-contract/src/warn.ts": {
+    "no-console": {
+      "count": 1
+    }
   }
 }

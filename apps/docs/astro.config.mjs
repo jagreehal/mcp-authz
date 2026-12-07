@@ -40,9 +40,16 @@ export default defineConfig({
             { label: 'What this is', slug: 'introduction' },
             { label: 'Deployment', slug: 'concepts/deployment' },
             { label: 'Quick start', slug: 'quick-start' },
-            { label: "Just trim a server's tools", slug: 'wrap' },
             { label: 'OWASP MCP Top 10', slug: 'concepts/owasp-mcp-top-10' },
             { label: 'Run the example', slug: 'run-the-example' },
+          ],
+        },
+        {
+          label: 'mcp-contract',
+          items: [
+            { label: "Pin a server's tools", slug: 'wrap' },
+            { label: 'Check servers in CI', slug: 'contract/ci' },
+            { label: 'CLI', slug: 'contract/cli' },
           ],
         },
         {

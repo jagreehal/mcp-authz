@@ -25,6 +25,7 @@ jobs:
               - 'apps/python-example/**'
               - 'conformance/**'
               - 'packages/mcp-authz/src/**'
+              - 'packages/mcp-contract/src/**'
               - 'apps/test-server/**'
               - '.github/workflows/ci.yml'
 
@@ -57,7 +58,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter mcp-authz exec vitest run src/wrap.story.test.ts src/windows-job.test.ts src/journey.story.test.ts --testTimeout=30000 --hookTimeout=30000
+      - run: pnpm --filter mcp-contract exec vitest run src/wrap.story.test.ts src/windows-job.test.ts src/journey.story.test.ts --testTimeout=30000 --hookTimeout=30000
 
   python-ratchet:
     if: github.event_name == 'pull_request'
@@ -100,7 +101,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter mcp-authz build
+      - run: pnpm --filter mcp-authz... build
       - run: uv run pytest
         working-directory: packages/mcp-authz-python
         env:

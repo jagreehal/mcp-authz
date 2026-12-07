@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ListedItem } from './definitions';
+import type { ListedItem } from 'mcp-contract';
 import { capabilityLabel } from './ladder';
 import type { Principal } from './policy';
 

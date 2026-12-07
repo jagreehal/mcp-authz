@@ -1,8 +1,15 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { canonical, changedFields, definitionOf, INSTRUCTIONS, isJson, listCatalogue } from './definitions';
-import type { Definition, ListedItem } from './definitions';
-import { definitionChanged, instructionsChanged } from './security-event';
-import type { SecurityReport } from './security-event';
+import {
+  canonical,
+  changedFields,
+  definitionChanged,
+  definitionOf,
+  INSTRUCTIONS,
+  instructionsChanged,
+  isJson,
+  listCatalogue,
+} from 'mcp-contract';
+import type { Definition, ListedItem, SecurityReport } from 'mcp-contract';
 import { bearerFor, deadlineAfter, upstreamSignal } from './upstream';
 import type { UpstreamConfig } from './upstream';
 import { warn } from './warn';

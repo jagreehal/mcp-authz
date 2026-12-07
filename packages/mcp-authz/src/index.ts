@@ -37,14 +37,6 @@ export {
 
 export type { TrustedMcpRoute } from './routing';
 
-export type {
-  DefinitionChanged,
-  InstructionsChanged,
-  McpAuthzSecurityEvent,
-  OutputScreened,
-  SecurityEventSink,
-} from './security-event';
-
 export {
   authz,
   ApprovalRefusedError,

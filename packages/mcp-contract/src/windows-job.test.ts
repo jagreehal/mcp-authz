@@ -76,7 +76,7 @@ it.skipIf(process.platform !== 'win32')(
 it.skipIf(process.platform !== 'win32')(
   'resolves and runs Windows command shims',
   async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'mcp-authz-job-'));
+    const directory = mkdtempSync(join(tmpdir(), 'mcp-contract-job-'));
     const command = join(directory, 'server shim.cmd');
     writeFileSync(
       command,

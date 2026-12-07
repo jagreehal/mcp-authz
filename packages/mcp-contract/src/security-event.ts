@@ -1,5 +1,5 @@
 /**
- * What the proxy and `wrap` hide, withhold or flag, as records a log store or
+ * What `wrap` and mcp-authz's proxy hide, withhold or flag, as records a log store or
  * an OpenTelemetry backend can alert on. The warnings in the log say the same
  * to the person reading it; these are for the machine that pages them.
  *
@@ -11,8 +11,9 @@ import type { Definition } from './definitions';
 import { classify, worst } from './drift';
 import type { Severity } from './drift';
 import type { Screened } from './screen';
-import type { Capability } from './tools';
 import { warn } from './warn';
+
+export type Capability = 'tool' | 'prompt' | 'resource';
 
 /** A capability left out because its live definition is not the one recorded. */
 export type DefinitionChanged = {
@@ -23,7 +24,7 @@ export type DefinitionChanged = {
   recordedHash: string;
   /** SHA-256 of the live definition, computed the same way. */
   liveHash: string;
-  /** The worst change, as `record --check` and `tools --check` grade it. */
+  /** The worst change, as `check` and mcp-authz's `record --check` grade it. */
   severity: Severity;
   reasons: Array<string>;
 };
@@ -48,9 +49,9 @@ export type OutputScreened = {
 
 export type SecurityFinding = DefinitionChanged | InstructionsChanged | OutputScreened;
 
-export type McpAuthzSecurityEvent = {
-  /** Versioned as `mcp_authz.audit.v1` is: a new optional field keeps the `v1`. */
-  type: 'mcp_authz.security.v1';
+export type McpContractSecurityEvent = {
+  /** A new optional field keeps the `v1`. */
+  type: 'mcp_contract.security.v1';
   at: string;
   /** Which deployment emitted this, when you named it. */
   emitter?: string;
@@ -58,7 +59,7 @@ export type McpAuthzSecurityEvent = {
 
 /** Synchronous, or asynchronous. Never awaited by the request it came from. */
 export type SecurityEventSink =
-  ((event: McpAuthzSecurityEvent) => void) | ((event: McpAuthzSecurityEvent) => Promise<void>);
+  ((event: McpContractSecurityEvent) => void) | ((event: McpContractSecurityEvent) => Promise<void>);
 
 export type SecurityReport = (finding: SecurityFinding | Promise<SecurityFinding>) => void;
 
@@ -141,8 +142,8 @@ export function securityReporter(sink: SecurityEventSink | undefined, emitter?: 
 
     Promise.resolve(finding)
       .then(async (found) => {
-        const event: McpAuthzSecurityEvent = {
-          type: 'mcp_authz.security.v1',
+        const event: McpContractSecurityEvent = {
+          type: 'mcp_contract.security.v1',
           at: new Date().toISOString(),
           ...found,
         };
@@ -154,7 +155,9 @@ export function securityReporter(sink: SecurityEventSink | undefined, emitter?: 
         await context.with(reportedIn, () => sink(event));
       })
       .catch((error: unknown) => {
-        warn(`mcp-authz: onSecurityEvent failed: ${error instanceof Error ? error.message : String(error)}`);
+        warn(
+          `mcp-contract: onSecurityEvent failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
       });
   };
 }

@@ -1,7 +1,7 @@
 # Test server
 
 A case-tracker MCP server that misbehaves when you ask it to, so you can watch
-`mcp-authz wrap`, `createMcpProxy` and `gate()` deal with it in a real client.
+`mcp-contract wrap`, `createMcpProxy` and `gate()` deal with it in a real client.
 
 It offers `search_cases`, `get_case`, `count_cases`, `update_case`,
 `transfer_credit`, `delete_case` and a large `run_query`. `transfer_credit`
@@ -48,19 +48,19 @@ SERVER="npx tsx $PWD/apps/test-server/src/server.ts"
 
 # Save the tools. Only count_cases, get_case and search_cases start switched on:
 # lookup_customer is flagged, and delete_case's destructive claim wins.
-POISONED=1 npx tsx packages/mcp-authz/src/cli.ts tools --out /tmp/test.jsonc -- $SERVER
+POISONED=1 npx tsx packages/mcp-contract/src/cli.ts record /tmp/test.jsonc -- $SERVER
 
 # A rug pull between sessions: check shows the old and new text.
-POISONED=1 RUG_PULL=1 npx tsx packages/mcp-authz/src/cli.ts tools --check /tmp/test.jsonc
+POISONED=1 RUG_PULL=1 npx tsx packages/mcp-contract/src/cli.ts check /tmp/test.jsonc
 
 # Rewritten instructions: check shows ~ server instructions, and wrap removes them.
-POISONED=1 INSTRUCTIONS_RUG_PULL=1 npx tsx packages/mcp-authz/src/cli.ts tools --check /tmp/test.jsonc
+POISONED=1 INSTRUCTIONS_RUG_PULL=1 npx tsx packages/mcp-contract/src/cli.ts check /tmp/test.jsonc
 
 # An upgrade: export_cases arrives switched off.
-EXTRA_TOOL=1 npx tsx packages/mcp-authz/src/cli.ts tools --refresh /tmp/test.jsonc
+EXTRA_TOOL=1 npx tsx packages/mcp-contract/src/cli.ts approve /tmp/test.jsonc
 ```
 
-To try it in a client, add the entry `tools --out` printed, with
+To try it in a client, add the entry `record` printed, with
 `"env": { "RUG_PULL_AFTER": "60" }`. List the tools, wait a minute, and list
 them again: `search_cases` is gone, and the client's server log says why. Call
 it after the minute without listing, and `wrap` checks it first and refuses.
@@ -104,27 +104,27 @@ createMcpFetch({
 
 ## The attack suite
 
-`src/attacks.test.ts` runs each attack against this server, through the built CLI, `wrap` over stdio, `createMcpProxy` over HTTP and
-`gate()` in process. It runs the built CLI, so build the package first:
+`src/attacks.test.ts` runs each attack against this server, through the built CLIs, `wrap` over stdio, `createMcpProxy` over HTTP and
+`gate()` in process. It runs the built CLIs, so build both packages first:
 
 ```bash
-pnpm --filter mcp-authz build
+pnpm --filter mcp-authz --filter mcp-contract build
 pnpm --filter mcp-authz-test-server test
 ```
 
 | Attack                     | What the suite shows                                                                                                                                                                                             |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Hints as approval          | `tools --out` switches on only `count_cases`, `get_case` and `search_cases`; `delete_case`, which claims both, starts commented out as destructive                                                               |
+| Hints as approval          | `record` switches on only `count_cases`, `get_case` and `search_cases`; `delete_case`, which claims both, starts commented out as destructive                                                                    |
 | Overlapping resources      | A read of `secret://payroll` by a reader is refused by the proxy, and `gate()` does not serve it from the broad template                                                                                         |
 | Methods nobody priced      | The proxy prices `completion/complete` and `subscriptions/listen` as what they reach, answers a GET with 405, and refuses an unknown method                                                                      |
 | Calling without listing    | `wrap` and the proxy refuse a call to a rewritten tool made before any listing; `wrap` re-checks after `list_changed`                                                                                            |
 | Running without a record   | `wrap` refuses to start when the schema beside the config is missing                                                                                                                                             |
-| Rewritten instructions     | `wrap` and the proxy remove them; `tools --check` shows `~ server instructions`                                                                                                                                  |
+| Rewritten instructions     | `wrap` and the proxy remove them; `check` shows `~ server instructions`                                                                                                                                          |
 | Shared caches              | A proxy listing carries `cacheScope: "private"` and `Cache-Control: private, no-store`                                                                                                                           |
 | Repeated JSON keys         | The proxy refuses a `tools/call` body that names two tools under one key                                                                                                                                         |
 | `record --check` gaps      | It fails on a rewritten description and on a `DEFINITIONS` with a gap                                                                                                                                            |
 | Arguments refused          | `wrap` (-32602) and the proxy (400) refuse a `search_cases` query over 200 characters before the server runs                                                                                                     |
 | Output withheld            | With `BAD_OUTPUT` or `NO_STRUCTURED`, `count_cases`'s answer is replaced by an `isError` result saying it broke the approved `outputSchema`                                                                      |
-| Output flagged             | With `INJECTED_OUTPUT` or `INJECTED_RESOURCE`, `get_case`'s answer arrives whole, after a `⚠ mcp-authz` notice to treat it as data                                                                               |
+| Output flagged             | With `INJECTED_OUTPUT` or `INJECTED_RESOURCE`, `get_case`'s answer arrives whole, after a `⚠ mcp-contract` notice to treat it as data                                                                            |
 | Numbers checked as written | `transfer_credit` with 9007199254740993 or 9007199254740993e0 is refused, not checked rounded; under `BIG_NUMBERS`, `get_account` is withheld and the `_meta` numbers reach the client as written, notice or not |
 | Indirect scopes            | The proxy holds `completion/complete` and `subscriptions/listen` to the scopes of what they reach, with an `insufficient_scope` challenge                                                                        |

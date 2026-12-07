@@ -13,7 +13,7 @@
  * - additive: nothing approved changed for the worse, such as a new tool,
  *   which stays unreachable until someone prices it.
  */
-import { changedFields, isDefinition } from './definitions';
+import { changedFields, isDefinition, reveal, suspicious } from './definitions';
 import type { Definition } from './definitions';
 import { compareProse, compareSchemas, JSON_VALUE } from './schema-change';
 import type { Direction, SchemaChange } from './schema-change';
@@ -207,4 +207,52 @@ export function report(
   }
 
   return { text: `${lines.join('\n')}\n`, summary, failed };
+}
+
+/** A finding for a recorded definition that changed, or none when it did not or was never recorded. */
+export function changes(
+  name: string,
+  { recorded, live }: { recorded: Definition | undefined; live: Definition },
+  state: string,
+): Array<Finding> {
+  if (recorded === undefined || changedFields(recorded, live).length === 0) {
+    return [];
+  }
+
+  return [describeChange(name, { recorded, live }, state)];
+}
+
+/**
+ * A changed definition, with the words themselves: a changed description is
+ * how a server steers the model, and "definition changed" alone gives you
+ * nothing to judge.
+ */
+export function describeChange(
+  name: string,
+  { recorded, live }: { recorded: Definition; live: Definition },
+  state: string,
+): Finding {
+  const fields = changedFields(recorded, live);
+  const reasons = classify(recorded, live);
+  const severity = worst(reasons);
+
+  return {
+    severity,
+    lines: [
+      `  ~ ${name}  [${severity}]`,
+      `      ${fields.join(', ')} changed since recorded; ${state} until you approve it`,
+      ...reasons.map((reason) => `      ${reason.severity}: ${reason.message}`),
+      ...fields.flatMap((field) => [
+        `      ${field} was: ${shown(recorded, field)}`,
+        `      ${field} now: ${shown(live, field)}`,
+      ]),
+      ...suspicious(live).map((warning) => `      ⚠ now ${warning}`),
+    ],
+  };
+}
+
+function shown(definition: Definition, field: string): string {
+  const value = definition[field];
+
+  return value === undefined ? '(absent)' : reveal(JSON.stringify(value));
 }

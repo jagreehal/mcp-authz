@@ -37,7 +37,7 @@ async function exportOnce(
   const flush = await startTelemetry(envFor(`http://127.0.0.1:${port}`), log);
 
   await createOtelSecuritySink()({
-    type: 'mcp_authz.security.v1',
+    type: 'mcp_contract.security.v1',
     at: new Date().toISOString(),
     ...(await definitionChanged('search', { recorded: { description: 'A' }, live: { description: 'B' } })),
   });
@@ -193,7 +193,7 @@ describe('otlpDestinations', () => {
 
     expect(destinations.map((d) => d.signals)).toEqual([['metrics']]);
     expect(logged).toEqual([
-      'mcp-authz wrap: not exporting traces: OTEL_EXPORTER_OTLP_TRACES_PROTOCOL is "thrift", not http/protobuf, http/json or grpc',
+      'mcp-contract wrap: not exporting traces: OTEL_EXPORTER_OTLP_TRACES_PROTOCOL is "thrift", not http/protobuf, http/json or grpc',
     ]);
   });
 
