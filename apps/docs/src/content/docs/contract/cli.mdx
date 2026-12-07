@@ -8,8 +8,10 @@ The `mcp-contract` package ships an `mcp-contract` binary. Run it with `npx`:
 ```bash
 npx -y mcp-contract list -- <command> [args...]
 npx -y mcp-contract record <name.jsonc> [--client-out <mcp.json>] -- <command> [args...]
-npx -y mcp-contract check <name.jsonc> [--fail-on <level>]
+npx -y mcp-contract check <name.jsonc>... [--fail-on <level>] [--as <client,...>] [report options]
 npx -y mcp-contract approve <name.jsonc>
+npx -y mcp-contract diff <old> <new> [--fail-on <level>] [report options]
+npx -y mcp-contract history <package> [--last <n>] [report options] [-- args...]
 npx -y mcp-contract wrap <name.jsonc>
 npx -y mcp-contract wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]
 npx -y mcp-contract init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--trust-launch] [--skills [--skills-dir <dir>]]
@@ -30,11 +32,57 @@ definition in `<name.schema.json>` beside it. Read-only tools start switched
 on; the rest start commented out. `--client-out` adds the `wrap` entry to an
 `mcpServers` file. Commit both files.
 
+For a server started with `npx`, `record` resolves the package to the exact
+version the registry serves now, writes `<package>@<version>` into the config,
+and keeps the tarball's hash in the record. `wrap` refuses a config that runs
+another version until you `approve` it.
+
 ## `check`
 
-Runs the server the config names and compares it with the record. It exits 1
-on a difference at or above `--fail-on`. It refuses to start without the
-record. See [Check servers in CI](/mcp-authz/contract/ci/).
+Runs the server each config names and compares it with the record. It exits 1
+on a difference at or above `--fail-on`, or when a server could not be
+checked. It refuses to start without the record. See
+[Check servers in CI](/mcp-authz/contract/ci/).
+
+Each finding carries signals that say what to read first: what a changed
+definition adds (a URL, a file path, a credential-shaped string, wording that
+tells the model what to do, text that more than doubles), and a new tool whose
+name looks like another's or matches a tool of another config in the same run.
+
+For a pinned package, `check` asks the registry whether the version still has
+the contents you approved, and notes a newer release.
+
+### `--as`
+
+`--as cursor,claude-code` lists the tools again under each client name and
+compares the answers with what the server listed for mcp-contract. A server
+that shows one client a tool it hides from another fails as `dangerous`.
+
+## `diff`
+
+Compares two records without starting anything. Each is a config or a
+`.schema.json`, such as the record on `main` and the one in a pull request.
+It exits 1 on a difference at or above `--fail-on`.
+
+## `history`
+
+Lists the tools of a package's last `--last` releases (default 5) and what
+changed between each, before you adopt it or upgrade. Each release runs
+through `npx` with install scripts off; arguments after `--` go to each. It
+exits 1 when a release changed something at or above `--fail-on`.
+
+## Report options
+
+| Option                     | Does                                                                                        |
+| -------------------------- | ------------------------------------------------------------------------------------------- |
+| `--format <f>`             | sets what stdout gets: `text` (default), `json`, `sarif` or `markdown`                      |
+| `--report <file>`          | writes one more report, in the format its extension names: `.json`, `.sarif`, `.md`, `.txt` |
+| `--github`                 | in GitHub Actions, writes the job summary, a pull request comment or an issue               |
+| `MCP_CONTRACT_WEBHOOK_URL` | an https Slack, Teams, Google Chat or Discord webhook, told when a check fails              |
+
+With `--github`, the webhook hears only when the issue opens, changes or
+closes. [Check servers in CI](/mcp-authz/contract/ci/) covers the action that
+runs these.
 
 ## `approve`
 
@@ -62,7 +110,12 @@ run them through `wrap`, pinned to this mcp-contract version.
 
 `doctor` checks Node, and that each wrapped server has a config and a record
 and (unless `--offline`) still matches the live server. It exits 1 on a
-failure; a server run bare is a warning.
+failure; a server run bare is a warning. It also warns when two wrapped
+servers show the same tool name, or names that look alike.
+
+When a server stops before listing its tools, `list`, `record`, `check` and
+`doctor` say why from what it wrote: a missing credential, a usage message, a
+missing file, a port in use, or a package npm could not fetch.
 
 In a project config, which a clone or pull request can change, both commands
 warn about risky launch commands: `bash -c`, `node -e`, `node --import`, an

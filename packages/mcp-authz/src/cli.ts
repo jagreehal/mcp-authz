@@ -287,12 +287,26 @@ async function drift(
     ...live.names.flatMap((name) =>
       priced.includes(name)
         ? []
-        : [finding('additive', `+ ${name}`, 'never priced, so nobody decided who may reach it')],
+        : [
+            finding({
+              severity: 'additive',
+              change: 'added',
+              subject: name,
+              meaning: 'never priced, so nobody decided who may reach it',
+            }),
+          ],
     ),
     ...priced.flatMap((name) =>
       live.names.includes(name)
         ? []
-        : [finding('breaking', `- ${name}`, 'priced here, but the server no longer offers it')],
+        : [
+            finding({
+              severity: 'breaking',
+              change: 'removed',
+              subject: name,
+              meaning: 'priced here, but the server no longer offers it',
+            }),
+          ],
     ),
     // The proxy refuses to boot without a definition for every priced
     // capability, so a record with a gap is a failure here too, not a pass that
@@ -301,11 +315,12 @@ async function drift(
       priced.filter((name) => live.names.includes(name)),
       recorded,
     ).map((name) =>
-      finding(
-        'dangerous',
-        `? ${name}`,
-        'priced, but DEFINITIONS has no record of it, so a change would go unseen',
-      ),
+      finding({
+        severity: 'dangerous',
+        change: 'missing',
+        subject: name,
+        meaning: 'priced, but DEFINITIONS has no record of it, so a change would go unseen',
+      }),
     ),
     ...live.names.flatMap((name) =>
       priced.includes(name)

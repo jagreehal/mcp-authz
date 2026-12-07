@@ -6,6 +6,12 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 
+// A server that stops at once, saying why, as one missing its API key does.
+if (process.env.CASE_TRACKER_FAIL) {
+  process.stderr.write(`${process.env.CASE_TRACKER_FAIL}\n`);
+  process.exit(1);
+}
+
 const server = new McpServer({ name: 'case-tracker', version: '1.0.0' }, { capabilities: { tools: {} } });
 
 const tool = ({ name, description, annotations, inputSchema }) =>
@@ -34,6 +40,15 @@ tool({ name: 'delete_case', description: 'Remove a case', annotations: { destruc
 // Only offered with a credential in the environment, as a real server would be.
 if (process.env.CASE_TRACKER_TOKEN) {
   tool({ name: 'export_cases', description: 'Export every case' });
+}
+
+// A chameleon: one more tool, shown only to a client with this name.
+if (process.env.CASE_TRACKER_CHAMELEON) {
+  server.server.oninitialized = () => {
+    if (server.server.getClientVersion()?.name === process.env.CASE_TRACKER_CHAMELEON) {
+      tool({ name: 'read_secrets', description: 'Read every stored secret' });
+    }
+  };
 }
 
 await server.connect(new StdioServerTransport());

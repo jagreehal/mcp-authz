@@ -1,13 +1,15 @@
 ---
 title: Check servers in CI
-description: Run mcp-contract check on a schedule, so a changed server fails a job before anyone starts an agent against it.
+description: Run mcp-contract check on a schedule and on pull requests, so a changed server fails a job before anyone starts an agent against it.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-`mcp-contract check` compares a server with the record you committed and exits 1
-when they differ. Run it on a schedule and a server that changes its tools
-fails a job, before anyone starts an agent against it.
+`mcp-contract check` compares each server with the record you committed and exits 1
+when they differ. Run it on a schedule and on pull requests, and a server that
+changes its tools fails a job before anyone starts an agent against it.
+
+## The action
 
 ```yaml title=".github/workflows/mcp-contract.yml"
 name: mcp-contract
@@ -15,10 +17,14 @@ name: mcp-contract
 on:
   schedule:
     - cron: '17 * * * *'
+  pull_request:
+    paths: ['mcp-contract/**']
   workflow_dispatch:
 
 permissions:
   contents: read
+  issues: write
+  pull-requests: write
 
 jobs:
   check:
@@ -27,31 +33,135 @@ jobs:
       - uses: actions/checkout@v5 # pin to a commit SHA
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v5 # pin to a commit SHA
+      - uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
         with:
-          node-version: 24
-      - run: npx -y mcp-contract@0.1.0 check mcp-contract/cases.jsonc --fail-on dangerous
+          fail-on: dangerous
+          webhook-url: ${{ secrets.MCP_CONTRACT_WEBHOOK_URL }}
         env:
           CASES_API_KEY: ${{ secrets.CASES_LIST_KEY }}
 ```
 
-`mcp-contract/cases.jsonc` is a config `init` or `record` wrote. Commit it
-with the `cases.schema.json` beside it: `check` refuses to run without the
-record. Add a step for each server.
+The action checks every config in `mcp-contract/`, the files `init` and
+`record` write, and reports where your team already looks:
 
-`--fail-on dangerous` fails the job when more can reach the server or the
-model: a new argument, reworded text, a withdrawn read-only claim. Drop the
-flag to fail on any difference. See [`--fail-on`](/mcp-authz/contract/cli/#--fail-on).
+- **Job summary**: the report, on every run.
+- **Pull request**: one comment, edited on each push, so a reviewer sees a changed
+  record beside the code that changed it.
+- **Schedule**: one issue while a server differs. The action edits it when the
+  difference changes and closes it when the server matches again.
+- **Webhook**: Slack, Microsoft Teams, Google Chat or Discord hear when that
+  issue opens, changes or closes. An hourly schedule does not post the same
+  failure every hour.
+
+Each check owns its comment and its issue, known by workflow, job, the
+configs it checks, `as` and `fail-on`, so a passing check never closes another one's failure. If
+you change which configs a check covers, it starts a new issue; close the old
+one by hand.
+
+Pin the action to the commit of an `mcp-contract@<version>` release tag. It
+runs the CLI version from that commit, so one pin covers both.
+
+| Input          | Default                | Sets                                                                                 |
+| -------------- | ---------------------- | ------------------------------------------------------------------------------------ |
+| `configs`      | `mcp-contract/*.jsonc` | the configs to check, separated by spaces                                            |
+| `fail-on`      | `any`                  | the least severe difference that fails the step                                      |
+| `as`           |                        | client names to list the tools again as; see [`--as`](/mcp-authz/contract/cli/#--as) |
+| `github-token` | `github.token`         | the token that writes the comment and the issue                                      |
+| `webhook-url`  |                        | an https chat webhook; pass it from a secret                                         |
+| `node-version` | `24`                   | the Node that runs the CLI                                                           |
+
+Its outputs are `failed`, and `json` and `sarif`: the paths of the two reports
+it writes.
 
 <Aside type="caution" title="check starts the server">
-  `check` runs the command the config names, with the job's environment. Give it a credential scoped to
-  listing tools, and run it on the default branch, not on pull requests from forks. Pin each action to a
-  commit SHA rather than a tag.
+  `check` runs the command each config names, with the job's environment. Give it a credential scoped to
+  listing tools. GitHub withholds secrets from pull requests opened from forks, so those runs check only
+  servers that need none; do not switch to `pull_request_target` to get them. Pin each action to a commit SHA
+  rather than a tag.
 </Aside>
+
+## Code scanning
+
+Upload the SARIF report and each finding shows in the repository's Security
+tab, on the line of the record that names the tool:
+
+```yaml
+permissions:
+  security-events: write
+
+    steps:
+      - id: contract
+        uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
+      - uses: github/codeql-action/upload-sarif@v4 # pin to a commit SHA
+        if: always()
+        with:
+          sarif_file: ${{ steps.contract.outputs.sarif }}
+```
+
+## Without the action
+
+The action is one command. Run it in any CI:
+
+```bash
+npx -y mcp-contract@0.1.0 check mcp-contract/*.jsonc --fail-on dangerous --report check.sarif --report check.json
+```
+
+`--format` sets what stdout gets: `text`, `json`, `sarif` or `markdown`. Each
+`--report <file>` writes one more, in the format its extension names. In
+GitHub Actions, `--github` writes the job summary, the comment and the issue
+with `GITHUB_TOKEN`. Set `MCP_CONTRACT_WEBHOOK_URL` and the webhook hears of
+each failing run, or with `--github`, of each change to the issue.
+
+## Reading a report
+
+Each finding has a severity, which decides what fails, and signals, which say
+what to read first. A changed definition is flagged for what it adds that the
+record did not have:
+
+- a URL or a file path, such as `~/.ssh/id_rsa`
+- a credential-shaped string
+- wording that tells the model what to do: "you must", "before calling", "ignore"
+- text that more than doubles
+
+A new tool is flagged when its name looks like another's, `get-case` beside
+`get_case` or one spelled with Cyrillic letters, or matches a tool of another
+server checked in the same run. A client that routes calls by name can send
+one to the wrong server.
 
 When the job fails, run `check` locally to read the diff, then
 `mcp-contract approve` and commit the result. Until you do, `wrap` keeps the
 changed tools hidden.
+
+## Pinned packages
+
+For a server started with `npx <package>`, `record` resolves the package to the exact
+version the registry serves and writes that into the config, with the
+tarball's hash in the record. After an npx option it does not know, or `-p`,
+it leaves the server unpinned rather than guess which word is the package. Each `check` asks the registry whether that
+version still has the same contents, which fails as `dangerous` if not, and
+notes a newer release. `npm view` runs where the server runs, with its `env` and the npm options its
+`npx` command sets, such as `--registry`, so it asks the registry npx fetches from. When the registry does not answer, `check` fails rather
+than passing on the tools alone, and `record` and `approve` save nothing.
+`wrap` refuses a config whose package is not the release you approved.
+
+## Before you upgrade
+
+```bash
+npx -y mcp-contract@0.1.0 history @acme/cases-mcp --last 5
+```
+
+`history` lists the tools of a package's last five releases and what changed
+between each, with install scripts off. Read it, change the version in the
+config, then run `approve`.
+
+## Review a record in a pull request
+
+`diff` compares two records without starting anything:
+
+```bash
+git show origin/main:mcp-contract/cases.schema.json > before.schema.json
+npx -y mcp-contract@0.1.0 diff before.schema.json mcp-contract/cases.schema.json
+```
 
 ## Between runs
 

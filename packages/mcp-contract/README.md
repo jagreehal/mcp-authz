@@ -37,14 +37,20 @@ entry `record` printed (or pass `--client-out .mcp.json` to have it written):
 | ------------------------------------------- | --------------------------------------------------------------------------- |
 | `list -- <command>`                         | Prints a stdio server's tools, their hints and token cost                   |
 | `record <name.jsonc> -- <command>`          | Saves the tools as a config and records each definition                     |
-| `check <name.jsonc> [--fail-on <level>]`    | Compares the server with the record; exits 1 on a difference                |
+| `check <name.jsonc>... [--fail-on <level>]` | Compares each server with its record; exits 1 on a difference               |
 | `approve <name.jsonc>`                      | Records the server as it is now, keeping your choices                       |
+| `diff <old> <new>`                          | Compares two records offline                                                |
+| `history <package> [--last <n>]`            | Compares the tools of a package's last releases, before you upgrade         |
 | `wrap <name.jsonc>`                         | Runs the server, showing only allowed tools that match the record           |
 | `wrap [--allow a,b \| --deny a,b] -- <cmd>` | Quick trial with no record                                                  |
 | `init [--apply] [--skills]`                 | Records every stdio server in your client configs, and can switch them over |
 | `doctor [--offline]`                        | Checks wrapped servers, servers run bare, and risky launch commands         |
 
 `--fail-on dangerous` (or `breaking`) exits 1 only at that level or worse.
+`check`, `diff` and `history` print text, JSON, SARIF or Markdown
+(`--format`, `--report <file>`). A changed definition is flagged for what it
+adds: a URL, a file path, a credential, wording that tells the model what to
+do. `record` pins an `npx` package to the exact release and its tarball hash.
 `init` and `doctor` do not start a project server with a risky launch command
 until you pass `--trust-launch`. See the
 [CLI reference](https://jagreehal.github.io/mcp-authz/contract/cli/).
@@ -65,9 +71,12 @@ Keep credentials in your client config's `env`, not in either file.
 on:
   schedule:
     - cron: '17 * * * *'
-  workflow_dispatch:
+  pull_request:
+    paths: ['mcp-contract/**']
 permissions:
   contents: read
+  issues: write
+  pull-requests: write
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -75,16 +84,20 @@ jobs:
       - uses: actions/checkout@v5 # pin to a commit SHA
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v5 # pin to a commit SHA
+      - uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
         with:
-          node-version: 24
-      - run: npx -y mcp-contract@0.1.0 check mcp-contract/cases.jsonc --fail-on dangerous
+          fail-on: dangerous
+          webhook-url: ${{ secrets.MCP_CONTRACT_WEBHOOK_URL }}
         env:
           CASES_API_KEY: ${{ secrets.CASES_LIST_KEY }}
 ```
 
-`check` starts the server the config names, so give it a credential scoped to
-listing. See [Check servers in CI](https://jagreehal.github.io/mcp-authz/contract/ci/).
+The action writes the job summary, keeps one comment on a pull request, and on
+a schedule opens one issue while a server differs and closes it when the
+server matches again. The webhook (Slack, Teams, Google Chat or Discord) hears
+when that issue opens, changes or closes. `check` starts the server the config
+names, so give it a credential scoped to listing. See
+[Check servers in CI](https://jagreehal.github.io/mcp-authz/contract/ci/).
 
 ## Library
 
@@ -99,7 +112,8 @@ From `mcp-contract`:
 - Definitions: `definitionOf`, `canonical`, `changedFields`, `suspicious`,
   `listCatalogue`, `missingDefinitions`, `INSTRUCTIONS`.
 - Drift: `changes`, `classify`, `report`, `worst`, `failOnFrom`, and the
-  `Finding`, `Reason` and `Severity` types.
+  `Finding`, `Change`, `Reason` and `Severity` types.
+- Signals: `addedSignals` (what a changed definition adds) and `lookalikes`.
 - Screening: `checkArguments`, `screenResult`, `withNotice`.
 - Strict JSON: `parseChecked`, `hasDuplicateKey`.
 - Security events: `definitionChanged`, `instructionsChanged`,

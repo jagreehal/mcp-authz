@@ -3,18 +3,19 @@ import { existsSync, realpathSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { changedFields, INSTRUCTIONS, reveal, suspicious } from './definitions';
 import type { Definition } from './definitions';
-import { changes, describeChange, failOnFrom, finding, report } from './drift';
-import type { Finding, Severity } from './drift';
+import { announce, checkCommand, checkOne, diffCommand, historyCommand } from './check';
+import { describeChange, findingLines } from './drift';
+import { npmSettings, npmViewFor, npxPackage, resolvePackage } from './package-pin';
+import type { NpmView, PackagePin } from './package-pin';
 import { doctor, init } from './setup';
 import type { ToolCommands } from './setup';
 import { formatTokens, startTelemetry, wrap } from './wrap';
 import type { WrapOptions } from './wrap';
+import { discoverOrExplain } from './start-failure';
 import {
   clientEntry,
-  discover as discoverTools,
   writeClientConfig,
   readWrapConfig,
-  recordedTools,
   recordedToolsIfAny,
   schemaPathFor,
   writeWrapConfig,
@@ -35,8 +36,10 @@ const USAGE = `mcp-contract — pin an MCP server's tool definitions and hold it
 
   mcp-contract list -- <command> [args...]
   mcp-contract record <name.jsonc> [--client-out <mcp.json>] -- <command> [args...]
-  mcp-contract check <name.jsonc> [--fail-on <level>]
+  mcp-contract check <name.jsonc>... [--fail-on <level>] [--as <client,...>] [report options]
   mcp-contract approve <name.jsonc>
+  mcp-contract diff <old> <new> [--fail-on <level>] [report options]
+  mcp-contract history <package> [--last <n>] [report options] [-- args...]
   mcp-contract wrap <name.jsonc>
   mcp-contract wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]
   mcp-contract init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--trust-launch] [--skills [--skills-dir <dir>]]
@@ -50,11 +53,27 @@ record
   Saves those tools as <name.jsonc>, the config wrap runs, and records each
   definition in <name.schema.json> beside it. Read-only tools start switched
   on; the rest start commented out. --client-out adds the wrap entry to an
-  mcpServers file.
+  mcpServers file. An npx package is pinned to the exact version the registry
+  serves now, and the record keeps its tarball hash; wrap refuses a config
+  that runs another version until you approve it.
 
 check
-  Runs the server the config names and compares it with the record. Exits 1
-  on a difference at or above --fail-on.
+  Runs the server each config names and compares it with the record. Exits 1
+  on a difference at or above --fail-on. For a pinned package it also asks the
+  registry whether that version still has the contents you approved, and
+  notes a newer release. --as lists the tools again under other client names,
+  to catch a server that shows each client something different. A changed
+  definition is flagged for what it adds: a URL, a file path, a credential,
+  wording that tells the model what to do, or a name like another tool's.
+
+diff
+  Compares two records offline, each a config or a .schema.json: the one in
+  main against the one in a pull request, say.
+
+history
+  Lists the tools of a package's last --last releases (default 5) and shows
+  what changed between each, before you adopt it or upgrade. Each release
+  runs through npx with install scripts off; arguments after -- go to each.
 
 approve
   Records the server as it is now, keeping your choices. New and changed
@@ -86,6 +105,17 @@ doctor
   code, a preload, an unpinned package); they print it instead. Read the
   command, then pass --trust-launch to start it.
 
+Report options
+  --format text|json|sarif|markdown  what stdout gets (default text)
+  --report <file>   also write a report, its format from .json, .sarif, .md
+                    or .txt; repeat for more
+  --github          in GitHub Actions: write the job summary, keep one comment
+                    on a pull request, and on other runs open one issue while
+                    a server differs and close it when it matches again
+  MCP_CONTRACT_WEBHOOK_URL  an https Slack, Teams, Google Chat or Discord
+                    webhook, told when a check fails (with --github, only
+                    when the issue opens, changes or closes)
+
 --fail-on
   Each difference is dangerous (more can reach the server or the model:
   a wider input, reworded text, a withdrawn read-only claim), breaking
@@ -114,6 +144,11 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
       'skills-dir': { type: 'string' },
       offline: { type: 'boolean' },
       'trust-launch': { type: 'boolean' },
+      format: { type: 'string' },
+      report: { type: 'string', multiple: true },
+      github: { type: 'boolean' },
+      as: { type: 'string' },
+      last: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -122,7 +157,8 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
   const dashes = argv.indexOf('--');
   const upstream = dashes === -1 ? [] : argv.slice(dashes + 1);
   // parseArgs counts those as positionals too; the config path is the command's own.
-  const [command, path] = positionals.slice(0, positionals.length - upstream.length);
+  const [command, ...paths] = positionals.slice(0, positionals.length - upstream.length);
+  const [path] = paths;
 
   if (values.help === true || command === undefined) {
     process.stdout.write(USAGE);
@@ -148,9 +184,15 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
     }
 
     case 'check': {
-      return path === undefined
-        ? refuse('check needs a config, e.g. check cases.jsonc')
-        : checkWrapConfig(path, upstream, { failOn: failOnFrom(values['fail-on']) });
+      return checkCommand(paths, upstream, values);
+    }
+
+    case 'diff': {
+      return diffCommand(paths, values);
+    }
+
+    case 'history': {
+      return historyCommand(path, upstream, values);
     }
 
     case 'wrap': {
@@ -206,7 +248,26 @@ function listTools(
   const target = flags.refresh ?? flags.out;
   const clientOut = flags['client-out'];
 
-  return discover(command, args, { cwd, env: flags.env }).then((discovered) => {
+  return (async () => {
+    // Saving approves a version, so the package is pinned to it before the server is listed.
+    let pinned: { args: Array<string>; pin: PackagePin } | undefined;
+
+    try {
+      pinned =
+        target === undefined
+          ? undefined
+          : await pinPackage(
+              command,
+              args,
+              npmViewFor({ cwd, env: flags.env, settings: npmSettings(command, args) }),
+            );
+    } catch (error) {
+      return refuse(error instanceof Error ? error.message : String(error));
+    }
+
+    const launch = pinned?.args ?? args;
+    const discovered = await discoverOrExplain(command, launch, { cwd, env: flags.env });
+
     if (discovered === undefined) {
       return 1;
     }
@@ -219,8 +280,45 @@ function listTools(
       return 0;
     }
 
-    return saveTools({ command, args, cwd }, discovered, { target, clientOut });
+    return saveTools(
+      { command, args: launch, cwd },
+      { ...discovered, package: pinned?.pin },
+      { target, clientOut },
+    );
+  })();
+}
+
+/**
+ * An npx package resolved to the exact version the registry serves now, and
+ * written into the command, so every launch runs the release you approved.
+ */
+async function pinPackage(
+  command: string,
+  args: ReadonlyArray<string>,
+  view: NpmView,
+): Promise<{ args: Array<string>; pin: PackagePin } | undefined> {
+  const target = npxPackage(command, args);
+
+  if (target === undefined) {
+    return undefined;
+  }
+
+  // A record saved without its pin would drop the version check and the integrity check, so a
+  // registry that does not answer stops the save rather than weakening it.
+  const pin = await resolvePackage(target.name, target.range, view).catch((error: unknown) => {
+    const reason = error instanceof Error ? error.message : String(error);
+
+    throw new Error(
+      `Could not resolve ${target.name} on the npm registry (${reason}), so nothing was saved: ` +
+        'the record pins the release it approves. Try again when the registry answers.',
+    );
   });
+
+  process.stderr.write(
+    `Pinned ${target.name} to ${pin.name}@${pin.version} (${pin.integrity.slice(0, 19)}…)\n`,
+  );
+
+  return { args: args.with(target.index, `${pin.name}@${pin.version}`), pin };
 }
 
 function toolsProblem(upstream: ReadonlyArray<string>, { refresh }: { refresh?: string }) {
@@ -327,11 +425,9 @@ function showInstructionsChange(
   process.stderr.write(
     [
       '',
-      ...describeChange(
-        'server instructions',
-        { recorded: approved, live },
-        'recorded by this refresh',
-      ).lines.map((line) => line.replace('until you approve it', 'and approved by saving: read it')),
+      ...findingLines(
+        describeChange('server instructions', { recorded: approved, live }, 'recorded by this refresh'),
+      ).map((line) => line.replace('until you approve it', 'and approved by saving: read it')),
       '',
     ].join('\n'),
   );
@@ -352,132 +448,10 @@ function summary(
   return `${allowed} allowed, ${commented} commented out, ${added} new and ${changed} changed since last saved, left commented out`;
 }
 
-/**
- * Discovery with a next step for the two common stops: a command that is not
- * installed, and a server that exits at once, which usually means it wants an
- * API key. The server's own message is already on stderr above this one.
- */
-async function discover(
-  command: string,
-  args: ReadonlyArray<string>,
-  where: { cwd?: string; env?: Record<string, string> | undefined } = {},
-) {
-  try {
-    return await discoverTools(command, args, where);
-  } catch (error) {
-    const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
-
-    process.stderr.write(
-      missing
-        ? `Could not start ${command}: command not found. Install it, or give its full path.\n`
-        : 'The server exited before listing its tools. Its own error, if it printed one, is above.\n' +
-            'If it needs credentials, export them in this shell first: the env in your client\n' +
-            'config is not seen here.\n',
-    );
-
-    return undefined;
-  }
-}
-
-/** Say what is about to run when the command comes from a file. */
-function announce(options: { command: string; args: ReadonlyArray<string> }, path: string): void {
-  process.stderr.write(`Running ${[options.command, ...options.args].join(' ')} from ${path}\n`);
-}
-
-/**
- * Ask the server what it offers now, and compare it with the config and with
- * the catalogue recorded beside it. Exits 1 on any difference, so CI
- * notices an upgrade that renamed a tool.
- */
-async function checkWrapConfig(
-  path: string,
-  upstream: ReadonlyArray<string>,
-  { failOn, env }: { failOn: Severity; env?: Record<string, string> },
-): Promise<number> {
-  if (upstream.length > 0) {
-    process.stderr.write('check runs the server its config names, so it takes no command after --.\n');
-
-    return 1;
-  }
-
-  const options = readWrapConfig(path);
-
-  announce(options, path);
-
-  const found = await discover(options.command, options.args, { cwd: options.cwd, env });
-
-  if (found === undefined) {
-    return 1;
-  }
-
-  const live = found.tools.map((tool) => tool.name);
-  // readWrapConfig has already checked the record; this reads it as a Map.
-  const recorded = recordedTools(path);
-  const listed = options.allow ?? options.deny ?? [];
-  const missing = listed.filter((name) => !live.includes(name));
-
-  const findings: Array<Finding> = [
-    ...missing.map((name) =>
-      finding(
-        'breaking',
-        `? ${name}`,
-        `in "${options.allow ? 'allow' : 'deny'}", but the server has no such tool`,
-      ),
-    ),
-    // With a deny list, a new tool is shown to the model unread.
-    ...live.flatMap((name) => {
-      if (recorded.has(name)) {
-        return [];
-      }
-
-      return options.allow
-        ? [finding('additive', `+ ${name}`, 'new since last saved; hidden, since it is not in "allow"')]
-        : [finding('dangerous', `+ ${name}`, 'new since last saved; shown, since it is not in "deny"')];
-    }),
-    ...[...recorded.keys()].flatMap((name) =>
-      name === INSTRUCTIONS || live.includes(name)
-        ? []
-        : [finding('breaking', `- ${name}`, 'recorded, but the server no longer offers it')],
-    ),
-    ...found.tools.flatMap((tool) => {
-      const state = options.allow?.includes(tool.name) === true ? 'hidden by wrap' : 'not in use';
-
-      return changes(tool.name, { recorded: recorded.get(tool.name), live: tool.pin }, state);
-    }),
-    ...changes(
-      'server instructions',
-      {
-        recorded: recorded.get(INSTRUCTIONS) ?? {},
-        live: found.instructions === undefined ? {} : { instructions: found.instructions },
-      },
-      'removed by wrap',
-    ),
-  ];
-
-  if (findings.length === 0) {
-    process.stdout.write(`${live.length} tools, as recorded in ${schemaPathFor(path)}\n`);
-
-    return 0;
-  }
-
-  const { text, failed } = report(`${path} does not match the server`, findings, {
-    failOn,
-    next: [
-      missing.length > 0
-        ? `Fix or remove the "?" names in ${path}, then run approve ${path} to record the rest.`
-        : `Run approve ${path} to record the change. Your choices are kept; new and changed tools stay off until you switch them on.`,
-    ],
-  });
-
-  process.stdout.write(text);
-
-  return failed ? 1 : 0;
-}
-
 /** `init` and `doctor` drive `record` and `check`; this is the seam they use. */
 export const TOOL_COMMANDS: ToolCommands = {
   save: (command, flags) => listTools(command, flags),
-  check: (config, env) => checkWrapConfig(config, [], { failOn: 'additive', env }),
+  check: (config, env) => checkOne(config, env),
 };
 
 function runWrap(

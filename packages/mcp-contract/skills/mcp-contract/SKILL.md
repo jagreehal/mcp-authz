@@ -34,7 +34,16 @@ commit both.
 - `npx mcp-contract approve <name>.jsonc` records the change and keeps the
   user's choices. New and changed tools stay off. Approve only after the user has
   seen the diff: approving is accepting it.
-- In CI, `--fail-on dangerous` fails only on dangerous changes.
+- Read the `⚠` lines first: they say what a change adds (a URL, a file path, a
+  credential, wording that tells the model what to do) or that a new tool's
+  name looks like another's. Quote them to the user.
+- In CI, `--fail-on dangerous` fails only on dangerous changes. The action at
+  `packages/mcp-contract` in the mcp-authz repo runs `check --github`: a job
+  summary, a pull request comment, and on a schedule an issue.
+- `record` pins an `npx` package to an exact release. Before raising it, run
+  `npx mcp-contract history <package>` and show the user what changed between
+  releases; then edit the version in the config and `approve`.
+- `npx mcp-contract diff <old> <new>` compares two records offline.
 
 ## Diagnose
 
@@ -56,6 +65,6 @@ in the entry's `env` and run it as
 `npx -y -p mcp-contract@<version> -p autotel@<version> mcp-contract wrap <name>.jsonc`,
 with both versions pinned.
 
-If a server exits before listing tools, it usually wants credentials: export
-them in the shell, or put them in the client config's `env`, which `init`
-passes on.
+If a server exits before listing tools, mcp-contract says why from what it
+wrote: usually a missing credential. Export it in the shell, or put it in the
+client config's `env`, which `init` passes on.

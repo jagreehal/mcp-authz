@@ -15,6 +15,8 @@ import { estimateTokens, formatTokens, packageVersion } from './wrap';
 import type { Client as McpClient } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import type { WrapOptions } from './wrap';
+import { PACKAGE, pinMismatch, pinOf } from './package-pin';
+import type { PackagePin } from './package-pin';
 
 /**
  * The file `mcp-contract record` writes and `mcp-contract wrap <file>` runs.
@@ -46,8 +48,41 @@ export type DiscoveredTool = {
 /** Where the schema keeps the definitions; editors ignore an `x-` keyword. */
 const RECORDED = 'x-mcp-contract-tools';
 
-/** What a server offers: its tools, and the instructions it gives the model, if any. */
-export type Discovered = { tools: Array<DiscoveredTool>; instructions?: string };
+/** What a server offers: its tools, the instructions it gives the model, and the package it runs. */
+export type Discovered = {
+  tools: Array<DiscoveredTool>;
+  instructions?: string;
+  package?: PackagePin | undefined;
+};
+
+const ERROR_CODE = z.object({ code: z.string() });
+
+/** A server that stopped before it listed its tools, with the end of what it wrote to stderr. */
+export class StartError extends Error {
+  readonly stderr: string;
+  readonly code: string | undefined;
+
+  constructor(cause: unknown, stderr: string) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.stderr = stderr;
+    this.code = ERROR_CODE.safeParse(cause).data?.code;
+  }
+}
+
+/** The server as a record holds it, to compare with another. */
+export function listingOf({ tools, instructions, package: pin }: Discovered): Map<string, Definition> {
+  const listing = new Map<string, Definition>(tools.map((tool) => [tool.name, tool.pin]));
+
+  if (instructions !== undefined) {
+    listing.set(INSTRUCTIONS, { instructions });
+  }
+
+  if (pin !== undefined) {
+    listing.set(PACKAGE, pin);
+  }
+
+  return listing;
+}
 
 /** Ask a stdio server for its tools, the way a client would. */
 export async function discover(
@@ -56,7 +91,13 @@ export async function discover(
   {
     cwd,
     env: extraEnv = {},
-  }: { cwd?: string | undefined; env?: Readonly<Record<string, string>> | undefined } = {},
+    client: clientName = 'mcp-contract-tools',
+  }: {
+    cwd?: string | undefined;
+    env?: Readonly<Record<string, string>> | undefined;
+    /** The name this client gives the server, to see whether it lists differently for another. */
+    client?: string | undefined;
+  } = {},
 ): Promise<Discovered> {
   // Imported here so check and explain do not load an MCP client to read JSON.
   const { Client } = await import('@modelcontextprotocol/client');
@@ -64,21 +105,30 @@ export async function discover(
 
   // Either era: wrap forwards whichever version the client and server agree,
   // so discovery has to reach a modern server and a 2025 one alike.
-  const client = new Client(
-    { name: 'mcp-contract-tools', version: '1.0.0' },
-    { versionNegotiation: { mode: 'auto' } },
-  );
+  const client = new Client({ name: clientName, version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
 
   // A client config's own env is laid over the inherited one, as the client would.
   const env = { ...inheritedEnv(), ...extraEnv };
 
-  const transport = new StdioClientTransport({ command, args: [...args], env, cwd });
+  const transport = new StdioClientTransport({ command, args: [...args], env, cwd, stderr: 'pipe' });
+  // Passed on as it arrives, and its end kept, to say why a server that stops did.
+  let said = '';
+
+  transport.stderr?.on('data', (chunk: Buffer) => {
+    process.stderr.write(chunk);
+    said = (said + chunk.toString('utf8')).slice(-4000);
+  });
   // Pins are taken from the messages as the server wrote them, before the SDK
   // parses them into its own shape, because that is what `wrap` will compare:
   // it reads the server's lines and nothing else. Installed around connect, so
   // the answer carrying the instructions is captured too.
   const raw = captureListings(transport);
-  await client.connect(transport);
+
+  try {
+    await client.connect(transport);
+  } catch (error) {
+    throw new StartError(error, said);
+  }
 
   try {
     const tools: Array<DiscoveredTool> = [];
@@ -153,7 +203,7 @@ export function schemaPathFor(configPath: string): string {
 export function writeWrapConfig(
   configPath: string,
   server: { command: string; args: ReadonlyArray<string>; cwd: string },
-  { tools, instructions, previous }: Discovered & { previous?: PreviousConfig | undefined },
+  { tools, instructions, package: pin, previous }: Discovered & { previous?: PreviousConfig | undefined },
 ): WrittenConfig {
   const schemaPath = schemaPathFor(configPath);
 
@@ -214,7 +264,7 @@ export function writeWrapConfig(
   ].join('\n');
 
   writeFileSync(configPath, text);
-  writeFileSync(schemaPath, `${JSON.stringify(schemaFor(tools, instructions), null, 2)}\n`);
+  writeFileSync(schemaPath, `${JSON.stringify(schemaFor(tools, instructions, pin), null, 2)}\n`);
 
   return {
     allowed: on.length,
@@ -249,7 +299,11 @@ function sum(tools: ReadonlyArray<DiscoveredTool>): number {
   return tools.reduce((total, tool) => total + tool.tokens, 0);
 }
 
-function schemaFor(tools: ReadonlyArray<DiscoveredTool>, instructions: string | undefined) {
+function schemaFor(
+  tools: ReadonlyArray<DiscoveredTool>,
+  instructions: string | undefined,
+  pin: PackagePin | undefined,
+) {
   const names = { type: 'array', items: { $ref: '#/definitions/tool' }, uniqueItems: true };
 
   return {
@@ -289,6 +343,7 @@ function schemaFor(tools: ReadonlyArray<DiscoveredTool>, instructions: string | 
     [RECORDED]: Object.fromEntries([
       ...tools.map((tool) => [tool.name, tool.pin] as const),
       ...(instructions === undefined ? [] : [[INSTRUCTIONS, { instructions }] as const]),
+      ...(pin === undefined ? [] : [[PACKAGE, pin] as const]),
     ]),
   };
 
@@ -309,13 +364,23 @@ function schemaFor(tools: ReadonlyArray<DiscoveredTool>, instructions: string | 
  * looking exactly as protected as before.
  */
 export function recordedTools(configPath: string): Map<string, Definition> {
-  const schemaPath = schemaPathFor(configPath);
+  return readRecord(
+    schemaPathFor(configPath),
+    `It records what you approved, and wrap will not run without it. ` +
+      `Run mcp-contract approve ${configPath} to record the server again; every tool starts switched off.`,
+  );
+}
 
+/** A record given by its config or by the `.schema.json` itself, as `diff` takes either. */
+export function recordAt(path: string): Map<string, Definition> {
+  return path.endsWith('.schema.json')
+    ? readRecord(path, 'Give a record mcp-contract wrote.')
+    : recordedTools(path);
+}
+
+function readRecord(schemaPath: string, advice: string): Map<string, Definition> {
   const fail = (problem: string): never => {
-    throw new Error(
-      `${schemaPath}: ${problem}. It records what you approved, and wrap will not run without it. ` +
-        `Run mcp-contract approve ${configPath} to record the server again; every tool starts switched off.`,
-    );
+    throw new Error(`${schemaPath}: ${problem}. ${advice}`);
   };
 
   let schema: unknown;
@@ -383,6 +448,7 @@ export function readWrapConfig(configPath: string, { record = true } = {}): Wrap
 
   if (record) {
     options.pinned = coveringRecord(configPath, allow ?? deny ?? []);
+    holdToPin(configPath, options, options.pinned);
   }
 
   if (allow !== undefined) {
@@ -394,6 +460,19 @@ export function readWrapConfig(configPath: string, { record = true } = {}): Wrap
   }
 
   return options;
+}
+
+/** Refuses a config whose package is not the release the record approved. */
+function holdToPin(configPath: string, launch: WrapOptions, record: ReadonlyMap<string, Definition>): void {
+  const pin = pinOf(record);
+  const mismatch = pin === undefined ? undefined : pinMismatch(launch, pin);
+
+  if (mismatch !== undefined) {
+    throw configError(
+      configPath,
+      `${mismatch}. Run mcp-contract approve ${configPath} to approve what it runs now.`,
+    );
+  }
 }
 
 /**

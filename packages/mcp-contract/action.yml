@@ -1,0 +1,72 @@
+name: mcp-contract check
+description: Check MCP servers against the tool definitions you approved, and report on the job, the pull request or an issue.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  configs:
+    description: 'The wrap configs to check, separated by spaces. Globs are expanded.'
+    default: mcp-contract/*.jsonc
+  fail-on:
+    description: 'The least severe difference that fails the step: any, breaking or dangerous.'
+    default: any
+  as:
+    description: 'Client names to list the tools again as, comma-separated, to catch a server that shows each client something different.'
+    default: ''
+  github-token:
+    description: 'Writes the pull request comment and the issue. Give the job pull-requests and issues write permission.'
+    default: ${{ github.token }}
+  webhook-url:
+    description: 'An https Slack, Teams, Google Chat or Discord webhook, told when the issue opens, changes or closes. Pass it from a secret.'
+    default: ''
+  node-version:
+    description: 'The Node version to run mcp-contract on, 24 or newer.'
+    default: '24'
+
+outputs:
+  failed:
+    description: 'true when a server differs at or above fail-on, or could not be checked.'
+    value: ${{ steps.check.outputs.failed }}
+  json:
+    description: 'Path of the JSON report.'
+    value: ${{ steps.check.outputs.json }}
+  sarif:
+    description: 'Path of the SARIF report, for github/codeql-action/upload-sarif.'
+    value: ${{ steps.check.outputs.sarif }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - id: check
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CONFIGS: ${{ inputs.configs }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        AS_CLIENTS: ${{ inputs.as }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        MCP_CONTRACT_WEBHOOK_URL: ${{ inputs.webhook-url }}
+      run: |
+        # The CLI release this commit of the action belongs to, so pinning the action pins the CLI.
+        version=$(node -p "require(process.env.ACTION_PATH + '/package.json').version")
+        # A directory of its own, so a second use of the action in a job keeps the first one's reports.
+        reports=$(mktemp -d "$RUNNER_TEMP/mcp-contract-XXXXXX")
+        json="$reports/report.json"
+        sarif="$reports/report.sarif"
+        echo "json=$json" >> "$GITHUB_OUTPUT"
+        echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
+        as=()
+        if [ -n "$AS_CLIENTS" ]; then as=(--as "$AS_CLIENTS"); fi
+        set +e
+        # CONFIGS is split and globbed on purpose: it names one or more files.
+        # shellcheck disable=SC2086
+        npx -y "mcp-contract@$version" check $CONFIGS --fail-on "$FAIL_ON" "${as[@]}" --github --report "$json" --report "$sarif"
+        code=$?
+        set -e
+        if [ "$code" = 0 ]; then echo "failed=false" >> "$GITHUB_OUTPUT"; else echo "failed=true" >> "$GITHUB_OUTPUT"; fi
+        exit "$code"

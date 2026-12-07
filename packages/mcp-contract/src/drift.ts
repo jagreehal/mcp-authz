@@ -14,6 +14,7 @@
  *   which stays unreachable until someone prices it.
  */
 import { changedFields, isDefinition, reveal, suspicious } from './definitions';
+import { addedSignals } from './signals';
 import type { Definition } from './definitions';
 import { compareProse, compareSchemas, JSON_VALUE } from './schema-change';
 import type { Direction, SchemaChange } from './schema-change';
@@ -22,8 +23,26 @@ export type Severity = 'additive' | 'breaking' | 'dangerous';
 
 export type Reason = { severity: Severity; message: string };
 
-/** One entry in a drift report: its lines, and how much it matters. */
-export type Finding = { severity: Severity; lines: Array<string> };
+/** What happened to the thing a finding is about. */
+export type Change = 'added' | 'removed' | 'missing' | 'changed';
+
+const MARK: Record<Change, string> = { added: '+', removed: '-', missing: '?', changed: '~' };
+
+/** One entry in a drift report. */
+export type Finding = {
+  severity: Severity;
+  change: Change;
+  /** The tool, prompt or resource it is about, or `server instructions`. */
+  subject: string;
+  /** What it means for you, in a sentence. */
+  meaning: string;
+  /** Why each changed field matters, worst first. */
+  reasons: Array<Reason>;
+  /** Each changed field as recorded and as it is now, invisible characters spelled out. */
+  fields: Array<{ field: string; was: string; now: string }>;
+  /** What to read first: wording the change adds, such as a URL, or a name that looks like another. */
+  signals: Array<string>;
+};
 
 const RANK: Record<Severity, number> = { additive: 0, breaking: 1, dangerous: 2 };
 
@@ -50,6 +69,11 @@ export function worst(items: ReadonlyArray<{ severity: Severity }>): Severity {
 /** Worst first, the order a report reads in. */
 export function byWorst(a: { severity: Severity }, b: { severity: Severity }): number {
   return RANK[b.severity] - RANK[a.severity];
+}
+
+/** Worst first, and within a severity, the finding with more to read first. */
+export function byConcern(a: Finding, b: Finding): number {
+  return byWorst(a, b) || b.signals.length - a.signals.length;
 }
 
 export type Verdict = { summary: string; failed: boolean };
@@ -185,9 +209,29 @@ function annotationReasons(before: Definition, after: Definition): Array<Reason>
   return reasons.length > 0 ? reasons : [{ severity: 'additive', message: 'annotations changed' }];
 }
 
-/** One line naming the change, one saying what it means. */
-export function finding(severity: Severity, head: string, meaning: string): Finding {
-  return { severity, lines: [`  ${head}  [${severity}]`, `      ${meaning}`] };
+/** A finding with nothing changed inside it: a capability that came, went or was never there. */
+export function finding(about: {
+  severity: Severity;
+  change: Change;
+  subject: string;
+  meaning: string;
+  signals?: Array<string>;
+}): Finding {
+  return { ...about, reasons: [], fields: [], signals: about.signals ?? [] };
+}
+
+/** A finding as the text report prints it: what and how bad, what it means, then the detail. */
+export function findingLines(item: Finding): Array<string> {
+  return [
+    `  ${MARK[item.change]} ${item.subject}  [${item.severity}]`,
+    `      ${item.meaning}`,
+    ...item.reasons.map((reason) => `      ${reason.severity}: ${reason.message}`),
+    ...item.fields.flatMap(({ field, was, now }) => [
+      `      ${field} was: ${was}`,
+      `      ${field} now: ${now}`,
+    ]),
+    ...item.signals.map((signal) => `      ⚠ ${signal}`),
+  ];
 }
 
 /** The findings worst first under a count, and whether any reaches `failOn`. */
@@ -197,8 +241,8 @@ export function report(
   { failOn, next }: { failOn: Severity; next: ReadonlyArray<string> },
 ): { text: string } & Verdict {
   const { summary, failed } = verdict(findings, failOn);
-  const sorted = findings.toSorted(byWorst);
-  const lines = [`${title} (${summary}):`, '', ...sorted.flatMap((item) => item.lines), '', ...next];
+  const sorted = findings.toSorted(byConcern);
+  const lines = [`${title} (${summary}):`, '', ...sorted.flatMap((item) => findingLines(item)), '', ...next];
 
   if (!failed) {
     lines.push(
@@ -213,7 +257,7 @@ export function report(
 export function changes(
   name: string,
   { recorded, live }: { recorded: Definition | undefined; live: Definition },
-  state: string,
+  state?: string,
 ): Array<Finding> {
   if (recorded === undefined || changedFields(recorded, live).length === 0) {
     return [];
@@ -230,24 +274,20 @@ export function changes(
 export function describeChange(
   name: string,
   { recorded, live }: { recorded: Definition; live: Definition },
-  state: string,
+  state?: string,
 ): Finding {
   const fields = changedFields(recorded, live);
   const reasons = classify(recorded, live);
-  const severity = worst(reasons);
+  const changed = `${fields.join(', ')} changed`;
 
   return {
-    severity,
-    lines: [
-      `  ~ ${name}  [${severity}]`,
-      `      ${fields.join(', ')} changed since recorded; ${state} until you approve it`,
-      ...reasons.map((reason) => `      ${reason.severity}: ${reason.message}`),
-      ...fields.flatMap((field) => [
-        `      ${field} was: ${shown(recorded, field)}`,
-        `      ${field} now: ${shown(live, field)}`,
-      ]),
-      ...suspicious(live).map((warning) => `      ⚠ now ${warning}`),
-    ],
+    severity: worst(reasons),
+    change: 'changed',
+    subject: name,
+    meaning: state === undefined ? changed : `${changed} since recorded; ${state} until you approve it`,
+    reasons,
+    fields: fields.map((field) => ({ field, was: shown(recorded, field), now: shown(live, field) })),
+    signals: [...addedSignals(recorded, live), ...suspicious(live).map((warning) => `now ${warning}`)],
   };
 }
 
