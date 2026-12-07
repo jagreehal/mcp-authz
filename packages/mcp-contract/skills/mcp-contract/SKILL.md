@@ -1,6 +1,6 @@
 ---
 name: mcp-contract
-description: Pin a stdio MCP server's tool definitions and limit which tools it shows a model, with mcp-contract. Use when adding an MCP server to .mcp.json, Cursor, VS Code or Claude Desktop, when a server exposes tools the session should not have, or when `mcp-contract check` or `doctor` reports drift.
+description: Pin an MCP server's tool definitions and limit which tools it shows a model, with mcp-contract. Use when adding an MCP server to .mcp.json, Cursor, VS Code or Claude Desktop, when a server exposes tools the session should not have, or when `mcp-contract check` or `doctor` reports drift.
 ---
 
 # Wrapping a stdio MCP server
@@ -15,8 +15,7 @@ since it was recorded, until a person approves the change.
   config it finds and writes `mcp-contract/<server>.jsonc` for each stdio server,
   then `init --apply` switches each client config over to
   `npx -y mcp-contract@<version> wrap <config>`, pinned to the version that ran. Remote (`url`) servers are listed, not
-  wrapped: they need `createMcpProxy` from the mcp-authz package (its mcp-authz-proxy skill covers it) or
-  `-- npx -y mcp-remote <url>`.
+  wrapped: record each with `record <name>.jsonc --url <url>` (below).
 - One server: `npx mcp-contract record <name>.jsonc --client-out .mcp.json -- <command> [args...]`.
 
 Only tools the server marks read-only start switched on. Do not uncomment a
@@ -44,6 +43,14 @@ commit both.
   `npx mcp-contract history <package>` and show the user what changed between
   releases; then edit the version in the config and `approve`.
 - `npx mcp-contract diff <old> <new>` compares two records offline.
+- A remote server: `npx mcp-contract record <name>.jsonc --url <url> --header 'Authorization: Bearer ${TOKEN}' --env TOKEN`.
+  Never write a token into a header value: use `${NAME}` and put the value
+  in the client config's `env`. The client then runs `wrap` as a stdio entry.
+- `server.env` in a config lists the only variables the server gets. Suggest
+  it with the names the server needs, so it never sees the rest of the shell.
+- `--sandbox` on `check`, `approve` or `history` starts the server in a
+  locked-down Docker container. Suggest it for a server the user has not run
+  before; the action takes `sandbox: true`.
 
 ## Diagnose
 

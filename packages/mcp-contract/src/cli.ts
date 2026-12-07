@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { changedFields, INSTRUCTIONS, reveal, suspicious } from './definitions';
 import type { Definition } from './definitions';
-import { announce, checkCommand, checkOne, diffCommand, historyCommand } from './check';
+import { announce, checkCommand, checkOne, diffCommand, historyCommand, sandboxImage } from './check';
 import { describeChange, findingLines } from './drift';
 import { npmSettings, npmViewFor, npxPackage, resolvePackage } from './package-pin';
 import type { NpmView, PackagePin } from './package-pin';
@@ -11,16 +11,18 @@ import { doctor, init } from './setup';
 import type { ToolCommands } from './setup';
 import { formatTokens, startTelemetry, wrap } from './wrap';
 import type { WrapOptions } from './wrap';
+import { sandboxed } from './sandbox';
 import { discoverOrExplain } from './start-failure';
 import {
   clientEntry,
   writeClientConfig,
   readWrapConfig,
   recordedToolsIfAny,
+  remoteLaunch,
   schemaPathFor,
   writeWrapConfig,
 } from './wrap-config';
-import type { Discovered, PreviousConfig, WrittenConfig } from './wrap-config';
+import type { Discovered, PreviousConfig, ServerSpec, WrittenConfig } from './wrap-config';
 
 /**
  * Which of a server's tools should this session see, and has the server
@@ -35,11 +37,13 @@ import type { Discovered, PreviousConfig, WrittenConfig } from './wrap-config';
 const USAGE = `mcp-contract — pin an MCP server's tool definitions and hold it to them
 
   mcp-contract list -- <command> [args...]
-  mcp-contract record <name.jsonc> [--client-out <mcp.json>] -- <command> [args...]
-  mcp-contract check <name.jsonc>... [--fail-on <level>] [--as <client,...>] [report options]
-  mcp-contract approve <name.jsonc>
+  mcp-contract list --url <url> [--header 'Name: value']...
+  mcp-contract record <name.jsonc> [--env <A,B>] [--client-out <mcp.json>] -- <command> [args...]
+  mcp-contract record <name.jsonc> --url <url> [--header 'Name: value']... [--env <A,B>]
+  mcp-contract check <name.jsonc>... [--fail-on <level>] [--as <client,...>] [--sandbox] [report options]
+  mcp-contract approve <name.jsonc> [--sandbox]
   mcp-contract diff <old> <new> [--fail-on <level>] [report options]
-  mcp-contract history <package> [--last <n>] [report options] [-- args...]
+  mcp-contract history <package> [--last <n>] [--sandbox] [report options] [-- args...]
   mcp-contract wrap <name.jsonc>
   mcp-contract wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]
   mcp-contract init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--trust-launch] [--skills [--skills-dir <dir>]]
@@ -56,6 +60,12 @@ record
   mcpServers file. An npx package is pinned to the exact version the registry
   serves now, and the record keeps its tarball hash; wrap refuses a config
   that runs another version until you approve it.
+  --url records a remote server instead; write a secret in --header as
+  \${NAME} and it is read from the environment, never written down.
+  --env A,B limits the server's environment to those variables, beside
+  what any process needs. A server never gets mcp-contract's own settings
+  (MCP_CONTRACT_*), the runner's tokens (ACTIONS_*), or GITHUB_TOKEN and
+  GH_TOKEN unless --env names them.
 
 check
   Runs the server each config names and compares it with the record. Exits 1
@@ -65,6 +75,9 @@ check
   to catch a server that shows each client something different. A changed
   definition is flagged for what it adds: a URL, a file path, a credential,
   wording that tells the model what to do, or a name like another tool's.
+  --sandbox runs each server in a throwaway Docker container (read-only,
+  no capabilities, only the variables in its config's server.env);
+  --sandbox-image picks the image (default node:24-slim).
 
 diff
   Compares two records offline, each a config or a .schema.json: the one in
@@ -84,7 +97,7 @@ wrap
   front of the server in your client's MCP config. With a config it also
   hides a tool whose definition differs from the record. With neither flag
   every tool passes through; names are exact and comma-separated. For a
-  remote server, wrap the bridge: -- npx -y mcp-remote <url>
+  remote server, record it with --url and wrap that config.
 
 init
   Reads the servers your clients already run (.mcp.json, .cursor/mcp.json,
@@ -144,6 +157,11 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
       'skills-dir': { type: 'string' },
       offline: { type: 'boolean' },
       'trust-launch': { type: 'boolean' },
+      url: { type: 'string' },
+      header: { type: 'string', multiple: true },
+      env: { type: 'string' },
+      sandbox: { type: 'boolean' },
+      'sandbox-image': { type: 'string' },
       format: { type: 'string' },
       report: { type: 'string', multiple: true },
       github: { type: 'boolean' },
@@ -160,6 +178,14 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
   const [command, ...paths] = positionals.slice(0, positionals.length - upstream.length);
   const [path] = paths;
 
+  // How list and record reach the server, when it is not a command after --.
+  const server = {
+    url: values.url,
+    header: values.header,
+    envAllow: values.env,
+    sandbox: sandboxImage(values),
+  };
+
   if (values.help === true || command === undefined) {
     process.stdout.write(USAGE);
 
@@ -168,19 +194,19 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
 
   switch (command) {
     case 'list': {
-      return listTools(upstream, {});
+      return listTools(upstream, server);
     }
 
     case 'record': {
       return path === undefined
         ? refuse('record needs a config to write, e.g. record cases.jsonc -- npx -y some-mcp')
-        : listTools(upstream, { out: path, 'client-out': values['client-out'] });
+        : listTools(upstream, { ...server, out: path, 'client-out': values['client-out'] });
     }
 
     case 'approve': {
       return path === undefined
         ? refuse('approve needs the config to record again, e.g. approve cases.jsonc')
-        : listTools(upstream, { refresh: path, 'client-out': values['client-out'] });
+        : listTools(upstream, { refresh: path, 'client-out': values['client-out'], sandbox: server.sandbox });
     }
 
     case 'check': {
@@ -225,10 +251,7 @@ function refuse(message: string): number {
  * Print the names `wrap` takes, with the hints that help choose between them,
  * and for `record` or `approve` save them as a config `wrap <file>` runs.
  */
-function listTools(
-  upstream: ReadonlyArray<string>,
-  flags: { out?: string; refresh?: string; 'client-out'?: string; env?: Record<string, string> },
-): number | Promise<number> {
+function listTools(upstream: ReadonlyArray<string>, flags: ListFlags): number | Promise<number> {
   const problem = toolsProblem(upstream, flags);
 
   if (problem !== undefined) {
@@ -238,11 +261,15 @@ function listTools(
   // A saved config already holds the command, arguments and directory, so a
   // refresh reruns exactly what was saved rather than asking for it again.
   const saved = flags.refresh === undefined ? undefined : readSaved(flags.refresh);
-  const [command, ...args] = saved === undefined ? upstream : [saved.command, ...saved.args];
+  const remote = saved === undefined ? remoteFrom(flags) : saved.remote;
+  const allow = saved === undefined ? namesFrom(flags.envAllow) : saved.env;
+  const [command, ...args] = startOf(remote, saved ?? upstream);
   const cwd = saved?.cwd ?? process.cwd();
 
   if (command === undefined) {
-    return refuse('list and record need the server command after --, e.g. list -- npx -y some-mcp');
+    return refuse(
+      'list and record need the server command after --, e.g. list -- npx -y some-mcp, or --url for a remote server',
+    );
   }
 
   const target = flags.refresh ?? flags.out;
@@ -254,19 +281,20 @@ function listTools(
 
     try {
       pinned =
-        target === undefined
+        target === undefined || remote !== undefined
           ? undefined
-          : await pinPackage(
-              command,
-              args,
-              npmViewFor({ cwd, env: flags.env, settings: npmSettings(command, args) }),
-            );
+          : await pinFor(command, args, { cwd, env: flags.env });
     } catch (error) {
       return refuse(error instanceof Error ? error.message : String(error));
     }
 
     const launch = pinned?.args ?? args;
-    const discovered = await discoverOrExplain(command, launch, { cwd, env: flags.env });
+
+    const discovered = await discoverIn(
+      flags.sandbox,
+      launchFor(remote, { command, args: launch, cwd, env: allow }),
+      flags.env,
+    );
 
     if (discovered === undefined) {
       return 1;
@@ -281,11 +309,125 @@ function listTools(
     }
 
     return saveTools(
-      { command, args: launch, cwd },
+      specFor(remote, { command, args: launch, cwd, env: allow }),
       { ...discovered, package: pinned?.pin },
-      { target, clientOut },
+      {
+        target,
+        clientOut,
+      },
     );
   })();
+}
+
+type ListFlags = {
+  out?: string | undefined;
+  refresh?: string | undefined;
+  'client-out'?: string | undefined;
+  /** The env a client config gives the server, from init. */
+  env?: Record<string, string> | undefined;
+  url?: string | undefined;
+  header?: Array<string> | undefined;
+  /** --env: the variables the server may read, comma-separated. */
+  envAllow?: string | undefined;
+  /** The image to list the server in, for --sandbox. */
+  sandbox?: string | undefined;
+};
+
+/**
+ * The launch discovery runs. A remote server keeps its `remote` field, so the
+ * sandbox knows only the bridge runs here and leaves it on the host.
+ */
+function launchFor(
+  remote: WrapOptions['remote'],
+  local: {
+    command: string;
+    args: ReadonlyArray<string>;
+    cwd: string;
+    env: ReadonlyArray<string> | undefined;
+  },
+): WrapOptions & { cwd: string } {
+  const launch: WrapOptions & { cwd: string } = { command: local.command, args: local.args, cwd: local.cwd };
+
+  if (local.env !== undefined) {
+    launch.env = local.env;
+  }
+
+  if (remote !== undefined) {
+    launch.remote = remote;
+  }
+
+  return launch;
+}
+
+/** Discovery on this machine, or in a sandbox container when an image is given. */
+function discoverIn(
+  image: string | undefined,
+  launch: WrapOptions & { cwd: string },
+  env: Record<string, string> | undefined,
+) {
+  const run = image === undefined ? launch : sandboxed(launch, image);
+
+  return discoverOrExplain(run.command, run.args, { cwd: run.cwd, env, allow: run.env });
+}
+
+/** A remote server named on the command line, its headers as `Name: value`. */
+function remoteFrom({ url, header = [] }: ListFlags): WrapOptions['remote'] {
+  if (url === undefined) {
+    return undefined;
+  }
+
+  const headers = Object.fromEntries(
+    header.map((line) => {
+      const colon = line.indexOf(':');
+
+      if (colon < 1) {
+        throw new Error(`--header takes "Name: value", not "${line}".`);
+      }
+
+      return [line.slice(0, colon).trim(), line.slice(colon + 1).trim()];
+    }),
+  );
+
+  return { url, headers };
+}
+
+function namesFrom(list: string | undefined): Array<string> | undefined {
+  return list === undefined ? undefined : toolNames(list);
+}
+
+/** The command and arguments that start the server: the bridge for a remote one. */
+function startOf(
+  remote: WrapOptions['remote'],
+  local: ReadonlyArray<string> | { command: string; args: ReadonlyArray<string> },
+): Array<string> {
+  if (remote !== undefined) {
+    const { command, args } = remoteLaunch(remote.url, remote.headers);
+
+    return [command, ...args];
+  }
+
+  return 'command' in local ? [local.command, ...local.args] : [...local];
+}
+
+/** What the config records: the command that ran, or the URL it reached. */
+function specFor(
+  remote: WrapOptions['remote'],
+  local: {
+    command: string;
+    args: ReadonlyArray<string>;
+    cwd: string;
+    env: ReadonlyArray<string> | undefined;
+  },
+): ServerSpec {
+  return remote === undefined ? local : { ...remote, env: local.env };
+}
+
+function pinFor(
+  command: string,
+  args: ReadonlyArray<string>,
+  { cwd, env }: { cwd: string; env: Record<string, string> | undefined },
+) {
+  return pinPackage(command, args, npmViewFor({ cwd, env, settings: npmSettings(command, args) }));
 }
 
 /**
@@ -321,10 +463,12 @@ async function pinPackage(
   return { args: args.with(target.index, `${pin.name}@${pin.version}`), pin };
 }
 
-function toolsProblem(upstream: ReadonlyArray<string>, { refresh }: { refresh?: string }) {
-  return refresh !== undefined && upstream.length > 0
-    ? 'approve reruns the server its config names, so it takes no command after --.'
-    : undefined;
+function toolsProblem(upstream: ReadonlyArray<string>, { refresh, url }: ListFlags) {
+  if (refresh !== undefined && (upstream.length > 0 || url !== undefined)) {
+    return 'approve reruns the server its config names, so it takes no command after -- and no --url.';
+  }
+
+  return url !== undefined && upstream.length > 0 ? 'Give --url or a command after --, not both.' : undefined;
 }
 
 /** A saved config, without its record: a refresh is how a missing or damaged one is replaced. */
@@ -367,7 +511,7 @@ function printTools({ tools, instructions }: Discovered): void {
 }
 
 function saveTools(
-  server: { command: string; args: ReadonlyArray<string>; cwd: string },
+  server: ServerSpec,
   discovered: Discovered,
   { target, clientOut }: { target: string; clientOut: string | undefined },
 ): number {

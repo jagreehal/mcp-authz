@@ -160,14 +160,14 @@ async function findOwned<T>(
 }
 
 function api(env: Env, fetchFn: typeof fetch): Call {
-  const {
-    GITHUB_TOKEN: token = '',
-    GITHUB_REPOSITORY: repo = '',
-    GITHUB_API_URL: host = 'https://api.github.com',
-  } = env;
+  // Its own name, so the token stays out of the environment a server starts with.
+  const token = env.MCP_CONTRACT_GITHUB_TOKEN ?? env.GITHUB_TOKEN ?? '';
+  const { GITHUB_REPOSITORY: repo = '', GITHUB_API_URL: host = 'https://api.github.com' } = env;
 
   if (token === '' || repo === '') {
-    throw new Error('--github needs GITHUB_TOKEN and GITHUB_REPOSITORY to comment or open an issue.');
+    throw new Error(
+      '--github needs MCP_CONTRACT_GITHUB_TOKEN (or GITHUB_TOKEN) and GITHUB_REPOSITORY to comment or open an issue.',
+    );
   }
 
   const base = `${host}/repos/${repo}`;

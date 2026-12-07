@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -68,6 +68,11 @@ try {
     if (help.status !== 0 || !`${help.stdout}${help.stderr}`.includes(`${cli} `)) {
       throw new Error(`${cli} --help through its bin link printed no usage.`);
     }
+  }
+
+  // A remote config starts this file beside the CLI, so it has to ship.
+  if (!existsSync(join(consumer, 'node_modules', 'mcp-contract', 'dist', 'bridge.js'))) {
+    throw new Error('mcp-contract ships without dist/bridge.js, which remote configs run.');
   }
 
   if (bin('mcp-contract', ['check', 'missing.jsonc']).status === 0) {

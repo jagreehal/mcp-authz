@@ -37,7 +37,7 @@ const forbidden: typeof fetch = async () => new Response('no', { status: 403 });
 const dir = mkdtempSync(join(tmpdir(), 'mcp-contract-github-'));
 
 const base = {
-  GITHUB_TOKEN: 't',
+  MCP_CONTRACT_GITHUB_TOKEN: 't',
   GITHUB_REPOSITORY: 'acme/app',
   GITHUB_API_URL: 'https://api.test',
   GITHUB_SERVER_URL: 'https://github.test',
@@ -232,7 +232,7 @@ describe('publishing to GitHub', () => {
 
   it('says what it needs when the token is missing', async () => {
     await expect(publishToGitHub(report, { differs: true, failed: true }, { env: {} })).rejects.toThrow(
-      '--github needs GITHUB_TOKEN and GITHUB_REPOSITORY',
+      '--github needs MCP_CONTRACT_GITHUB_TOKEN',
     );
   });
 

@@ -383,15 +383,29 @@ the list to choose from.
 
 ## A remote server
 
-`wrap` speaks stdio. For a server you reach by URL, wrap
-[`mcp-remote`](https://www.npmjs.com/package/mcp-remote), which bridges it to
-stdio and handles the server's sign-in:
+Record a server you reach by URL with `--url`. Write a token in a header as
+`${NAME}` and mcp-contract reads it from the environment, so it never lands
+in the config:
+
+```bash
+CASES_TOKEN=… npx -y mcp-contract record cases.jsonc \
+  --url https://mcp.cases.example/mcp \
+  --header 'Authorization: Bearer ${CASES_TOKEN}' \
+  --env CASES_TOKEN
+```
+
+`check`, `approve`, `diff` and CI work as for any server. `wrap cases.jsonc`
+speaks stdio to your client and HTTP to the server, so your client runs it as a
+stdio entry and gets the same hiding at runtime. Put `CASES_TOKEN` in that
+entry's `env`.
+
+For a server that signs you in with OAuth, wrap
+[`mcp-remote`](https://www.npmjs.com/package/mcp-remote), which handles the
+sign-in:
 
 ```bash
 npx -y mcp-contract record linear.jsonc -- npx -y mcp-remote https://mcp.linear.app/mcp
 ```
-
-Everything above then works as written.
 
 ## Hidden tools
 

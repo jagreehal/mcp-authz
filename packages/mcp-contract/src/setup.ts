@@ -134,8 +134,7 @@ async function initOne(
 
     case 'remote': {
       process.stderr.write(
-        `remote (${plan.url}). Put createMcpProxy in front of it, or wrap the bridge: ` +
-          `mcp-contract record ${out} -- npx -y mcp-remote ${plan.url}\n`,
+        `remote (${plan.url}). Record it with: mcp-contract record ${out} --url ${plan.url}\n`,
       );
 
       return 0;
@@ -366,7 +365,7 @@ async function examine(
 ): Promise<[Status, string]> {
   switch (plan.kind) {
     case 'remote': {
-      return ['warn', 'remote, not covered here; put createMcpProxy in front of it'];
+      return ['warn', 'remote and not checked; record it with mcp-contract record <name>.jsonc --url <url>'];
     }
 
     case 'stdio': {

@@ -1,7 +1,7 @@
 ---
 name: mcp-contract
 description: >
-  Use when a stdio MCP server exposes more tools than a model should reach:
+  Use when an MCP server, stdio or remote, exposes more tools than a model should reach:
   mcp-contract record to save the catalogue, a JSONC allow list, wrap <file> in
   the client entry, check and approve when the server changes.
 metadata:
@@ -144,8 +144,18 @@ forwards every other line byte for byte.
 
 ### Remote servers
 
-`wrap` speaks stdio only. Wrap the bridge:
-`mcp-contract record x.jsonc -- npx -y mcp-remote https://host/mcp`.
+`record x.jsonc --url https://host/mcp --header 'Authorization: Bearer ${TOKEN}' --env TOKEN`
+records a server reached by URL. The config keeps `${TOKEN}`, and the bridge
+reads its value from the environment. `check`, `approve` and `wrap` then treat
+it like a stdio server: `wrap` speaks stdio to the client and HTTP to the server.
+
+### What a server can see
+
+`server.env` lists the only environment variables a server gets, beside what
+any process needs to run. mcp-contract's own `MCP_CONTRACT_*` settings and the
+runner's `ACTIONS_*` tokens never reach it. With `server.env`, npm credentials
+reach it only when named; in GitHub Actions, so do `GITHUB_TOKEN` and `GH_TOKEN`. `check`, `approve` and `history`
+take `--sandbox` to start the server in a locked-down Docker container.
 
 ## Common Mistakes
 

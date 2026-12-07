@@ -7,11 +7,13 @@ The `mcp-contract` package ships an `mcp-contract` binary. Run it with `npx`:
 
 ```bash
 npx -y mcp-contract list -- <command> [args...]
-npx -y mcp-contract record <name.jsonc> [--client-out <mcp.json>] -- <command> [args...]
-npx -y mcp-contract check <name.jsonc>... [--fail-on <level>] [--as <client,...>] [report options]
+npx -y mcp-contract list --url <url> [--header 'Name: value']...
+npx -y mcp-contract record <name.jsonc> [--env <A,B>] [--client-out <mcp.json>] -- <command> [args...]
+npx -y mcp-contract record <name.jsonc> --url <url> [--header 'Name: value']... [--env <A,B>]
+npx -y mcp-contract check <name.jsonc>... [--fail-on <level>] [--as <client,...>] [--sandbox] [report options]
 npx -y mcp-contract approve <name.jsonc>
 npx -y mcp-contract diff <old> <new> [--fail-on <level>] [report options]
-npx -y mcp-contract history <package> [--last <n>] [report options] [-- args...]
+npx -y mcp-contract history <package> [--last <n>] [--sandbox] [report options] [-- args...]
 npx -y mcp-contract wrap <name.jsonc>
 npx -y mcp-contract wrap [--allow <a,b> | --deny <a,b>] -- <command> [args...]
 npx -y mcp-contract init [--from <mcp.json>] [--out-dir <dir>] [--apply] [--trust-launch] [--skills [--skills-dir <dir>]]
@@ -37,6 +39,12 @@ version the registry serves now, writes `<package>@<version>` into the config,
 and keeps the tarball's hash in the record. `wrap` refuses a config that runs
 another version until you `approve` it.
 
+`--url` records a remote server. Write a secret in `--header` as `${NAME}` and
+it is read from the environment when the server is reached, never written
+down. `--env A,B` limits the server's environment to those variables, beside
+what any process needs; see
+[What a server sees](/mcp-authz/contract/ci/#what-a-server-sees).
+
 ## `check`
 
 Runs the server each config names and compares it with the record. It exits 1
@@ -51,6 +59,14 @@ name looks like another's or matches a tool of another config in the same run.
 
 For a pinned package, `check` asks the registry whether the version still has
 the contents you approved, and notes a newer release.
+
+### `--sandbox`
+
+Starts each server in a throwaway Docker container: read-only, no
+capabilities, the server's working directory mounted read-only without its
+`.git`, and only the variables in the config's `server.env`. `history`
+mounts nothing. `--sandbox-image` picks the image (default
+`node:24-slim`). See [A sandbox](/mcp-authz/contract/ci/#a-sandbox).
 
 ### `--as`
 
@@ -86,7 +102,8 @@ runs these.
 
 ## `approve`
 
-Records the server as it is now and keeps your choices. New and changed tools
+Records the server as it is now and keeps your choices. `--sandbox` runs it
+in a container, as `check --sandbox` does. New and changed tools
 stay commented out. Read the diff `check` printed before you approve: approving
 is what accepts it.
 
@@ -96,7 +113,7 @@ Runs a stdio MCP server and hides tools from whoever connects. Put it in front
 of the server in your client's MCP config. With a config it also hides a tool
 whose definition differs from the record. With neither `--allow` nor `--deny`
 every tool passes through; names are exact and comma-separated. For a remote
-server, wrap the bridge: `-- npx -y mcp-remote <url>`.
+server, record it with `--url` and wrap that config.
 
 ## `init` and `doctor`
 
