@@ -529,7 +529,7 @@ describe('createMcpProxy', () => {
     story.and('onSecurityEvent receives the change, with a hash of each definition and how much it matters');
     await vi.waitFor(() => expect(events).toHaveLength(1));
     const [event] = events;
-    story.json({ label: 'Security event', value: event });
+    story.json({ label: 'Security event', value: { ...event, at: '<timestamp>' } });
     expect(event).toMatchObject({
       type: 'mcp_contract.security.v1',
       event: 'definition_changed',
