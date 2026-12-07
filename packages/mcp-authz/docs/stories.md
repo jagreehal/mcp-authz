@@ -933,7 +933,7 @@ Tags: `proxy`, `security`
   ```json
   {
     "type": "mcp_contract.security.v1",
-    "at": "2026-12-07T08:04:16.537Z",
+    "at": "2026-12-07T09:13:33.141Z",
     "event": "definition_changed",
     "kind": "tool",
     "name": "search_cases",

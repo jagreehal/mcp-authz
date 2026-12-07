@@ -9,8 +9,10 @@ import {
   readServers,
 } from './client-config';
 import type { ConfigScope, Plan, ServerEntry } from './client-config';
+import { toolsOf } from './compare';
+import { lookalikes } from './signals';
 import { installSkills } from './skills';
-import { readWrapConfig } from './wrap-config';
+import { readWrapConfig, recordedTools } from './wrap-config';
 
 /**
  * `init` and `doctor`: the client config a project already has, as the place
@@ -224,7 +226,68 @@ export async function doctor(
     }
   }
 
+  for (const line of sharedNames(shownTools(sources))) {
+    say('warn', line);
+  }
+
   return results.includes('FAIL') ? 1 : 0;
+}
+
+/** The tools each wrapped server shows, by its config. A config doctor cannot read is reported above. */
+function shownTools(sources: ReadonlyArray<string>): Map<string, Array<string>> {
+  const shown = new Map<string, Array<string>>();
+
+  for (const source of sources) {
+    let servers: Map<string, ServerEntry>;
+
+    try {
+      servers = readServers(source);
+    } catch {
+      continue;
+    }
+
+    for (const [name, entry] of servers) {
+      const plan = planFor(name, entry);
+
+      if (plan.kind !== 'wrapped' || shown.has(plan.config)) {
+        continue;
+      }
+
+      try {
+        const { allow, deny } = readWrapConfig(plan.config, { record: false });
+        const recorded = toolsOf(recordedTools(plan.config));
+
+        shown.set(plan.config, allow ? [...allow] : recorded.filter((tool) => deny?.includes(tool) !== true));
+      } catch {
+        // examine has already said what is wrong with it.
+      }
+    }
+  }
+
+  return shown;
+}
+
+/**
+ * Names two servers both show, or that look alike: a client that routes a
+ * call by tool name can send it to the wrong server.
+ */
+function sharedNames(shown: ReadonlyMap<string, ReadonlyArray<string>>): Array<string> {
+  const configs = [...shown.entries()];
+
+  return configs.flatMap(([config, tools], index) =>
+    configs
+      .slice(index + 1)
+      .flatMap(([other, theirs]) =>
+        tools.flatMap((tool) => [
+          ...(theirs.includes(tool)
+            ? [`${tool} is shown by both ${config} and ${other}; a client may call the wrong one`]
+            : []),
+          ...lookalikes(tool, theirs).map(
+            (twin) => `${tool} (${config}) looks like ${twin} (${other}); a client may call the wrong one`,
+          ),
+        ]),
+      ),
+  );
 }
 
 /** One client config's lines, headed by the file and whose it is. */

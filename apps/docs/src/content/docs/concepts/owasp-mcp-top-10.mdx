@@ -24,7 +24,7 @@ they did.
 | MCP01 Token mismanagement and secret exposure       | Partial  | mcp-authz: audience checks, one upstream credential, hashed identifiers                                                |
 | MCP02 Privilege escalation via scope creep          | Yes      | mcp-authz: deny-by-default policy, boot-time checks, `record --check`                                                  |
 | MCP03 Tool poisoning                                | Yes      | mcp-contract: pinned definitions, drift severity, answer screening; the mcp-authz proxy applies them to remote servers |
-| MCP04 Supply chain attacks                          | Partial  | mcp-contract: pinned definitions, unpinned-package warnings                                                            |
+| MCP04 Supply chain attacks                          | Partial  | mcp-contract: pinned definitions, npx packages pinned to a release and its hash                                        |
 | MCP05 Command injection and execution               | Partial  | mcp-contract: argument checks, launch-command warnings; mcp-authz: human approval                                      |
 | MCP06 Intent flow subversion                        | Partial  | mcp-authz: per-person tool lists, approval; both: answer notices                                                       |
 | MCP07 Insufficient authentication and authorization | Yes      | mcp-authz: OAuth resource server and per-call policy                                                                   |

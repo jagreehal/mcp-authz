@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Definition } from './definitions';
-import { classify, failOnFrom, verdict } from './drift';
+import { classify, failOnFrom, finding, verdict } from './drift';
 
 const tool = (inputSchema: Definition, extra: Definition = {}): Definition => ({
   name: 'search',
@@ -121,8 +121,8 @@ describe('classify', () => {
 
 describe('--fail-on', () => {
   const findings = [
-    { severity: 'additive' as const, lines: [] },
-    { severity: 'breaking' as const, lines: [] },
+    finding({ severity: 'additive', change: 'added', subject: 'a', meaning: 'new' }),
+    finding({ severity: 'breaking', change: 'removed', subject: 'b', meaning: 'gone' }),
   ];
 
   it('fails on anything by default, and only at or above the level asked', () => {

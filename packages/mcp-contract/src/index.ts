@@ -22,10 +22,13 @@ export {
   finding,
   report,
   worst,
+  type Change,
   type Finding,
   type Reason,
   type Severity,
 } from './drift';
+
+export { addedSignals, lookalikes } from './signals';
 
 export { checkArguments, screenResult, withNotice, type Screened, type ToolResult } from './screen';
 
