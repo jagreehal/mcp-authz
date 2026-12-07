@@ -1,5 +1,12 @@
 # mcp-authz
 
+## 0.11.1
+
+### Patch Changes
+
+- Updated dependencies [50948ea]
+  - mcp-contract@0.2.0
+
 ## 0.11.0
 
 ### Minor Changes
