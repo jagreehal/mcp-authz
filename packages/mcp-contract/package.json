@@ -1,6 +1,6 @@
 {
   "name": "mcp-contract",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Pin an MCP server's tool definitions and hold it to them: drift checks in CI, a stdio wrapper that hides changed tools, and launch checks for client configs",
   "repository": {
     "type": "git",
