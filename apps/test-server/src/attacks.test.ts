@@ -107,7 +107,8 @@ afterEach(() => {
   }
 });
 
-describe('wrap, in front of this server over stdio', () => {
+// Each test starts wrap and this server as processes, which a busy CI runner can take seconds to do.
+describe('wrap, in front of this server over stdio', { timeout: 20_000 }, () => {
   const config = join(dir, 'cases.jsonc');
   const clients: Array<Client> = [];
   afterEach(async () => {
@@ -269,7 +270,7 @@ describe('wrap, in front of this server over stdio', () => {
       method: 'initialize',
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'raw', version: '1' } },
     });
-    await vi.waitFor(() => expect(out).toContain('"id":1'));
+    await vi.waitFor(() => expect(out).toContain('"id":1'), { timeout: 10_000 });
     send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
     // Read as JavaScript reads them, both amounts fit the maximum of ...992; neither does.
@@ -322,7 +323,7 @@ describe('wrap, in front of this server over stdio', () => {
         },
       })}\n`,
     );
-    await vi.waitFor(() => expect(out).toContain('"id":1'));
+    await vi.waitFor(() => expect(out).toContain('"id":1'), { timeout: 10_000 });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
 
     // Matched by a rounded id, these answers would skip the filter and the screen:

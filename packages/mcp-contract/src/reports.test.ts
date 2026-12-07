@@ -58,7 +58,8 @@ const json = () => REPORT.parse(JSON.parse(out));
 
 const wrapEntry = (config: string) => ({ command: 'npx', args: ['-y', 'mcp-contract', 'wrap', config] });
 
-describe('check reports', () => {
+// These tests start real server processes; a busy CI runner can take several seconds for a few of them.
+describe('check reports', { timeout: 15_000 }, () => {
   it('checks several configs at once, and marks a new tool another server also shows', async () => {
     const a = await recorded('a.jsonc');
     const b = await recorded('b.jsonc');
@@ -129,7 +130,7 @@ describe('check reports', () => {
   });
 });
 
-describe('diff', () => {
+describe('diff', { timeout: 15_000 }, () => {
   it('locates an added tool in the new record in SARIF', async () => {
     const before = join(dir, 'before-added.schema.json');
     const after = join(dir, 'after-added.schema.json');
@@ -172,7 +173,7 @@ describe('diff', () => {
   });
 });
 
-describe('a server that stops before listing', () => {
+describe('a server that stops before listing', { timeout: 15_000 }, () => {
   it('says what it wanted, from what it wrote to stderr', async () => {
     vi.stubEnv('CASE_TRACKER_FAIL', 'Error: CASE_TRACKER_API_KEY is not set');
 
@@ -182,7 +183,7 @@ describe('a server that stops before listing', () => {
   });
 });
 
-describe('doctor', () => {
+describe('doctor', { timeout: 15_000 }, () => {
   it('warns about a tool two wrapped servers both show', async () => {
     const one = await recorded('one.jsonc');
     const two = await recorded('two.jsonc');

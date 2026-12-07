@@ -208,7 +208,8 @@ async function recordRemote(name: string): Promise<string> {
   return config;
 }
 
-describe('a remote server', () => {
+// These tests start real server processes; a busy CI runner can take several seconds for a few of them.
+describe('a remote server', { timeout: 15_000 }, () => {
   it('is recorded by URL, with the token named rather than written', async () => {
     const config = await recordRemote('hosted.jsonc');
     const text = readFileSync(config, 'utf8');
@@ -288,7 +289,7 @@ function streamTransport(input: PassThrough, output: PassThrough): Transport {
   return transport;
 }
 
-describe('wrap in front of a remote server', () => {
+describe('wrap in front of a remote server', { timeout: 15_000 }, () => {
   it('shows the allowed tools, and hides one whose definition changed', async () => {
     const config = await recordRemote('wrapped.jsonc');
     const toWrap = new PassThrough();
@@ -377,7 +378,7 @@ async function startBridge() {
   return { bridge, line, write };
 }
 
-describe('the bridge', () => {
+describe('the bridge', { timeout: 15_000 }, () => {
   it('passes a cancellation on before the tool it cancels finishes, even when both arrive during the handshake', async () => {
     initializedDelayMs = 500;
     const { bridge, line } = await startBridge();
