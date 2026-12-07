@@ -13,6 +13,7 @@ import type { Definition, ListedItem } from './definitions';
 import { createOtelSecuritySink } from './otel';
 import { checkArguments, screenResult, withNotice } from './screen';
 import { definitionChanged, instructionsChanged, outputScreened, securityReporter } from './security-event';
+import { serverEnv } from './server-env';
 import { hasDuplicateKey, holdsInexactNumber, parseChecked, PARSED_JSON, PARSED_OBJECT } from './strict-json';
 import { windowsJobCommand } from './windows-job';
 
@@ -48,6 +49,10 @@ export type WrapOptions = {
   pinned?: ReadonlyMap<string, Definition>;
   /** Where the server runs. Defaults to this process's working directory. */
   cwd?: string;
+  /** The only variables, beyond what any process needs, the server gets. Without it, all but mcp-contract's own. */
+  env?: ReadonlyArray<string>;
+  /** A server reached over HTTP, which `command` runs a bridge to. */
+  remote?: { url: string; headers: Readonly<Record<string, string>> };
   /** How long each shutdown step waits before the next, harder one. */
   graceMs?: number;
 };
@@ -1001,6 +1006,7 @@ function spawnUpstream(options: WrapOptions) {
     detached: !windows,
     windowsHide: true,
     cwd: options.cwd === '' ? undefined : options.cwd,
+    env: serverEnv(process.env, options.env),
   });
 
   return { windows, upstream, child };

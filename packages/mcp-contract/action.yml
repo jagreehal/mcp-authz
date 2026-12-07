@@ -20,6 +20,15 @@ inputs:
   webhook-url:
     description: 'An https Slack, Teams, Google Chat or Discord webhook, told when the issue opens, changes or closes. Pass it from a secret.'
     default: ''
+  sandbox:
+    description: 'true runs each server in a throwaway Docker container that gets only the variables its config lists in server.env.'
+    default: 'false'
+  sandbox-image:
+    description: 'The image the sandbox runs servers in, such as one with Python for a uvx server.'
+    default: 'node:24-slim'
+  refresh-pr:
+    description: 'true opens a pull request with the record change when a server differs, on any run but a pull request. New and changed tools stay switched off in it. Needs contents: write.'
+    default: 'false'
   node-version:
     description: 'The Node version to run mcp-contract on, 24 or newer.'
     default: '24'
@@ -49,7 +58,10 @@ runs:
         CONFIGS: ${{ inputs.configs }}
         FAIL_ON: ${{ inputs.fail-on }}
         AS_CLIENTS: ${{ inputs.as }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
+        SANDBOX: ${{ inputs.sandbox }}
+        SANDBOX_IMAGE: ${{ inputs.sandbox-image }}
+        REFRESH_PR: ${{ inputs.refresh-pr }}
+        MCP_CONTRACT_GITHUB_TOKEN: ${{ inputs.github-token }}
         MCP_CONTRACT_WEBHOOK_URL: ${{ inputs.webhook-url }}
       run: |
         # The CLI release this commit of the action belongs to, so pinning the action pins the CLI.
@@ -60,13 +72,22 @@ runs:
         sarif="$reports/report.sarif"
         echo "json=$json" >> "$GITHUB_OUTPUT"
         echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
-        as=()
-        if [ -n "$AS_CLIENTS" ]; then as=(--as "$AS_CLIENTS"); fi
+        markdown="$reports/report.md"
+        options=()
+        if [ -n "$AS_CLIENTS" ]; then options+=(--as "$AS_CLIENTS"); fi
+        if [ "$SANDBOX" = true ]; then options+=(--sandbox --sandbox-image "$SANDBOX_IMAGE"); fi
         set +e
         # CONFIGS is split and globbed on purpose: it names one or more files.
         # shellcheck disable=SC2086
-        npx -y "mcp-contract@$version" check $CONFIGS --fail-on "$FAIL_ON" "${as[@]}" --github --report "$json" --report "$sarif"
+        npx -y "mcp-contract@$version" check $CONFIGS --fail-on "$FAIL_ON" "${options[@]}" --github \
+          --report "$json" --report "$sarif" --report "$markdown"
         code=$?
         set -e
         if [ "$code" = 0 ]; then echo "failed=false" >> "$GITHUB_OUTPUT"; else echo "failed=true" >> "$GITHUB_OUTPUT"; fi
+        # A scheduled or manual run on a branch is the one that proposes a record change.
+        case "$GITHUB_EVENT_NAME" in schedule | workflow_dispatch)
+          if [ "$code" != 0 ] && [ "$REFRESH_PR" = true ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            bash "$ACTION_PATH/refresh-pr.sh" "$version" "$markdown"
+          fi
+        esac
         exit "$code"

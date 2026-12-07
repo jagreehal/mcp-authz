@@ -61,14 +61,17 @@ one by hand.
 Pin the action to the commit of an `mcp-contract@<version>` release tag. It
 runs the CLI version from that commit, so one pin covers both.
 
-| Input          | Default                | Sets                                                                                 |
-| -------------- | ---------------------- | ------------------------------------------------------------------------------------ |
-| `configs`      | `mcp-contract/*.jsonc` | the configs to check, separated by spaces                                            |
-| `fail-on`      | `any`                  | the least severe difference that fails the step                                      |
-| `as`           |                        | client names to list the tools again as; see [`--as`](/mcp-authz/contract/cli/#--as) |
-| `github-token` | `github.token`         | the token that writes the comment and the issue                                      |
-| `webhook-url`  |                        | an https chat webhook; pass it from a secret                                         |
-| `node-version` | `24`                   | the Node that runs the CLI                                                           |
+| Input           | Default                | Sets                                                                                                    |
+| --------------- | ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `configs`       | `mcp-contract/*.jsonc` | the configs to check, separated by spaces                                                               |
+| `fail-on`       | `any`                  | the least severe difference that fails the step                                                         |
+| `as`            |                        | client names to list the tools again as; see [`--as`](/mcp-authz/contract/cli/#--as)                    |
+| `github-token`  | `github.token`         | the token that writes the comment and the issue                                                         |
+| `webhook-url`   |                        | an https chat webhook; pass it from a secret                                                            |
+| `sandbox`       | `false`                | `true` runs each server in a container; see [A sandbox](#a-sandbox)                                     |
+| `sandbox-image` | `node:24-slim`         | the image the sandbox runs servers in                                                                   |
+| `refresh-pr`    | `false`                | `true` opens a pull request with the record change; see [Refresh pull requests](#refresh-pull-requests) |
+| `node-version`  | `24`                   | the Node that runs the CLI                                                                              |
 
 Its outputs are `failed`, and `json` and `sarif`: the paths of the two reports
 it writes.
@@ -79,6 +82,62 @@ it writes.
   servers that need none; do not switch to `pull_request_target` to get them. Pin each action to a commit SHA
   rather than a tag.
 </Aside>
+
+## What a server sees
+
+A server runs with the step's environment, minus mcp-contract's own settings
+(`MCP_CONTRACT_*`, which is how the action passes its GitHub token), the
+runner's `ACTIONS_*` tokens, and the job's `GITHUB_TOKEN` and `GH_TOKEN` unless
+its config lists them in `env`. Narrow it further in the config:
+
+```jsonc
+"server": {
+  "command": "npx",
+  "args": ["-y", "@acme/cases-mcp@1.4.2"],
+  "env": ["CASES_API_KEY"]
+}
+```
+
+With `env`, the server gets those variables and what any process needs to run
+(`PATH`, `HOME`, proxy settings, and npm's registry and cache settings) and
+nothing else. An npm token or password reaches it only when `env` names it.
+`record --env CASES_API_KEY`
+writes it for you. `wrap` applies the same list on your machine.
+
+## A sandbox
+
+`check` starts each server, which runs its code on the runner. With
+`sandbox: true` the action starts it in a throwaway Docker container instead:
+a read-only filesystem, a writable `/tmp`, no capabilities, and of the
+environment only the names in `server.env`. The server's working directory is
+mounted read-only at its own path, with its `.git` hidden. That directory has
+to sit inside the one the check runs in, and the server can read every file in
+it. The
+container keeps the network, which a server needs to install itself and reach
+its API. Set `sandbox-image` for a server that needs more than Node, such as
+`ghcr.io/astral-sh/uv:python3.12-bookworm-slim` for a `uvx` server.
+
+The CLI takes the same as `check --sandbox [--sandbox-image <image>]`, and
+`history --sandbox` runs each release it compares in one with nothing of the
+host's mounted.
+
+## Refresh pull requests
+
+With `refresh-pr: true`, a scheduled or manual (`workflow_dispatch`) run on a
+branch that finds a difference runs
+`approve` and opens a pull request with the record change, the report as its
+description. New and changed tools stay switched off in it, so merging accepts
+the record, and switching a tool on stays a separate edit. A later run of the
+same check updates the same pull request. Each workflow, job and set of
+configs gets its own branch, so matrix jobs checking different configs each
+open their own. With `sandbox: true`, `approve` runs each server in
+the same container `check` did.
+
+Give the job `contents: write` as well, and turn on "Allow GitHub Actions to
+create and approve pull requests" in the repository's Actions settings, or pass
+a token of your own. GitHub does not start workflows for a
+pull request the job's own token opens; run your checks on it by hand, or pass
+a token of your own as `github-token`.
 
 ## Code scanning
 
@@ -109,7 +168,7 @@ npx -y mcp-contract@0.1.0 check mcp-contract/*.jsonc --fail-on dangerous --repor
 `--format` sets what stdout gets: `text`, `json`, `sarif` or `markdown`. Each
 `--report <file>` writes one more, in the format its extension names. In
 GitHub Actions, `--github` writes the job summary, the comment and the issue
-with `GITHUB_TOKEN`. Set `MCP_CONTRACT_WEBHOOK_URL` and the webhook hears of
+with `MCP_CONTRACT_GITHUB_TOKEN` (or `GITHUB_TOKEN`). Set `MCP_CONTRACT_WEBHOOK_URL` and the webhook hears of
 each failing run, or with `--github`, of each change to the issue.
 
 ## Reading a report
@@ -174,9 +233,20 @@ stays the same.
 
 ## A remote server
 
-For a server you reach by URL and front with
-[`createMcpProxy`](/mcp-authz/typescript/proxy/), mcp-authz checks the
-recorded permission map the same way:
+A config recorded with `--url` is checked like any other, with the token its
+header names given to the step:
+
+```yaml
+- uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
+  with:
+    configs: mcp-contract/cases.jsonc
+  env:
+    CASES_TOKEN: ${{ secrets.CASES_LIST_TOKEN }}
+```
+
+The server runs elsewhere, so nothing of it runs on the runner. For a server
+you front with [`createMcpProxy`](/mcp-authz/typescript/proxy/), mcp-authz
+checks the recorded permission map the same way:
 
 ```bash
 npx -y mcp-authz record --upstream https://vendor.example.com/mcp --check permissions.ts

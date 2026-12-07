@@ -37,6 +37,7 @@ entry `record` printed (or pass `--client-out .mcp.json` to have it written):
 | ------------------------------------------- | --------------------------------------------------------------------------- |
 | `list -- <command>`                         | Prints a stdio server's tools, their hints and token cost                   |
 | `record <name.jsonc> -- <command>`          | Saves the tools as a config and records each definition                     |
+| `record <name.jsonc> --url <url>`           | The same for a remote server; a token in `--header` is read from the env    |
 | `check <name.jsonc>... [--fail-on <level>]` | Compares each server with its record; exits 1 on a difference               |
 | `approve <name.jsonc>`                      | Records the server as it is now, keeping your choices                       |
 | `diff <old> <new>`                          | Compares two records offline                                                |
@@ -51,6 +52,9 @@ entry `record` printed (or pass `--client-out .mcp.json` to have it written):
 (`--format`, `--report <file>`). A changed definition is flagged for what it
 adds: a URL, a file path, a credential, wording that tells the model what to
 do. `record` pins an `npx` package to the exact release and its tarball hash.
+`check --sandbox` runs each server in a throwaway Docker container, and a
+server never sees mcp-contract's own settings; `server.env` in its config
+narrows what it sees further.
 `init` and `doctor` do not start a project server with a risky launch command
 until you pass `--trust-launch`. See the
 [CLI reference](https://jagreehal.github.io/mcp-authz/contract/cli/).
@@ -94,7 +98,8 @@ jobs:
 
 The action writes the job summary, keeps one comment on a pull request, and on
 a schedule opens one issue while a server differs and closes it when the
-server matches again. The webhook (Slack, Teams, Google Chat or Discord) hears
+server matches again. With `refresh-pr: true` it also opens a pull request
+with the record change, new and changed tools left switched off. The webhook (Slack, Teams, Google Chat or Discord) hears
 when that issue opens, changes or closes. `check` starts the server the config
 names, so give it a credential scoped to listing. See
 [Check servers in CI](https://jagreehal.github.io/mcp-authz/contract/ci/).

@@ -17,6 +17,7 @@ import {
   stableVersions,
 } from './package-pin';
 import type { NpmView, PackagePin } from './package-pin';
+import { isolated, SANDBOX_IMAGE, sandboxed } from './sandbox';
 import { discoverOrExplain } from './start-failure';
 import { notifyWebhook, webhookMessage } from './webhook';
 import type { WrapOptions } from './wrap';
@@ -57,7 +58,7 @@ function outputsFrom(flags: ReportFlags): Outputs {
 export async function checkCommand(
   paths: ReadonlyArray<string>,
   upstream: ReadonlyArray<string>,
-  flags: ReportFlags & { as?: string | undefined },
+  flags: ReportFlags & SandboxFlags & { as?: string | undefined },
 ): Promise<number> {
   if (paths.length === 0) {
     return refuse('check needs a config, e.g. check cases.jsonc');
@@ -77,7 +78,7 @@ export async function checkCommand(
   const results: Array<CheckResult> = [];
 
   for (const path of paths) {
-    results.push(await checkConfig(path, { clients }));
+    results.push(await checkConfig(path, { clients, sandbox: sandboxImage(flags) }));
   }
 
   crossServerSignals(results);
@@ -93,9 +94,20 @@ export async function checkOne(path: string, env: Record<string, string>): Promi
   return emit([await checkConfig(path, { env })], outputsFrom({}));
 }
 
+/** --sandbox, and the image to run it in. */
+export type SandboxFlags = { sandbox?: boolean | undefined; 'sandbox-image'?: string | undefined };
+
+export function sandboxImage(flags: SandboxFlags): string | undefined {
+  return flags.sandbox === true ? (flags['sandbox-image'] ?? SANDBOX_IMAGE) : undefined;
+}
+
 async function checkConfig(
   path: string,
-  { env, clients = [] }: { env?: Record<string, string>; clients?: ReadonlyArray<string> },
+  {
+    env,
+    clients = [],
+    sandbox,
+  }: { env?: Record<string, string>; clients?: ReadonlyArray<string>; sandbox?: string | undefined },
 ): Promise<CheckResult> {
   const base: CheckResult = {
     target: path,
@@ -119,7 +131,15 @@ async function checkConfig(
 
   announce(options, path);
 
-  const found = await discoverOrExplain(options.command, options.args, { cwd: options.cwd, env });
+  const sandboxing = inSandbox(options, sandbox);
+
+  if ('error' in sandboxing) {
+    return { ...base, error: sandboxing.error };
+  }
+
+  const { run } = sandboxing;
+
+  const found = await discoverOrExplain(run.command, run.args, { cwd: run.cwd, env, allow: run.env });
 
   if (found === undefined) {
     return { ...base, error: 'the server did not list its tools; why is above' };
@@ -143,7 +163,7 @@ async function checkConfig(
   }
 
   for (const client of clients) {
-    findings.push(...(await asClient(options, { live, client, env })));
+    findings.push(...(await asClient(run, { live, client, env })));
   }
 
   const missing = findings.some((item) => item.change === 'missing');
@@ -222,7 +242,12 @@ async function asClient(
   options: WrapOptions,
   { live, client, env }: { live: Listing; client: string; env: Record<string, string> | undefined },
 ): Promise<Array<Finding>> {
-  const seen = await discoverOrExplain(options.command, options.args, { cwd: options.cwd, env, client });
+  const seen = await discoverOrExplain(options.command, options.args, {
+    cwd: options.cwd,
+    env,
+    client,
+    allow: options.env,
+  });
 
   if (seen === undefined) {
     return [
@@ -280,9 +305,10 @@ export function diffCommand(paths: ReadonlyArray<string>, flags: ReportFlags): P
 export async function historyCommand(
   spec: string | undefined,
   extra: ReadonlyArray<string>,
-  flags: ReportFlags & { last?: string | undefined },
+  flags: ReportFlags & SandboxFlags & { last?: string | undefined },
 ): Promise<number> {
   const target = spec === undefined ? undefined : npxPackage('npx', [spec]);
+  const image = sandboxImage(flags);
 
   if (target === undefined || target.range !== undefined) {
     return refuse('history takes an npm package name without a version, e.g. history @acme/cases-mcp');
@@ -301,18 +327,7 @@ export async function historyCommand(
     return refuse(`${target.name} has ${versions.length} release; history needs two to compare.`);
   }
 
-  const releases: Array<{ version: string; listing: Listing | undefined }> = [];
-
-  for (const version of versions) {
-    process.stderr.write(`Listing ${target.name}@${version}\n`);
-
-    // Install scripts stay off: these are releases nobody has approved yet.
-    const found = await discoverOrExplain('npx', ['-y', `${target.name}@${version}`, ...extra], {
-      env: { npm_config_ignore_scripts: 'true' },
-    });
-
-    releases.push({ version, listing: found === undefined ? undefined : listingOf(found) });
-  }
+  const releases = await listReleases(target.name, versions, { extra, image });
 
   const results = releases.slice(1).map((after, index) => {
     const before = releases[index] ?? after;
@@ -321,6 +336,51 @@ export async function historyCommand(
   });
 
   return emit(results, outputs);
+}
+
+/** The launch in its sandbox, or why it cannot have one. */
+function inSandbox(
+  options: WrapOptions,
+  image: string | undefined,
+): { run: WrapOptions } | { error: string } {
+  try {
+    return { run: image === undefined ? options : sandboxed(options, image) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Each release's listing, or none for one that did not start. */
+async function listReleases(
+  name: string,
+  versions: ReadonlyArray<string>,
+  { extra, image }: { extra: ReadonlyArray<string>; image: string | undefined },
+): Promise<Array<{ version: string; listing: Listing | undefined }>> {
+  const releases: Array<{ version: string; listing: Listing | undefined }> = [];
+
+  for (const version of versions) {
+    process.stderr.write(`Listing ${name}@${version}\n`);
+
+    // Install scripts stay off: these are releases nobody has approved yet.
+    const launch: WrapOptions = {
+      command: 'npx',
+      args: ['-y', `${name}@${version}`, ...extra],
+      env: ['npm_config_ignore_scripts'],
+    };
+
+    const run = image === undefined ? launch : isolated(launch, image);
+
+    const found = await discoverOrExplain(run.command, run.args, {
+      cwd: run.cwd,
+      env: { npm_config_ignore_scripts: 'true' },
+      // A release nobody has approved gets that setting and what a process needs, nothing more.
+      allow: run.env,
+    });
+
+    releases.push({ version, listing: found === undefined ? undefined : listingOf(found) });
+  }
+
+  return releases;
 }
 
 function compareReleases(
@@ -425,8 +485,13 @@ async function toGitHub(
 }
 
 /** Say what is about to run when the command comes from a file. */
-export function announce(options: { command: string; args: ReadonlyArray<string> }, path: string): void {
-  process.stderr.write(`Running ${[options.command, ...options.args].join(' ')} from ${path}\n`);
+export function announce(options: WrapOptions, path: string): void {
+  const doing =
+    options.remote === undefined
+      ? `Running ${[options.command, ...options.args].join(' ')}`
+      : `Reaching ${options.remote.url}`;
+
+  process.stderr.write(`${doing} from ${path}\n`);
 }
 
 function refuse(message: string): number {

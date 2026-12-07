@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   captureListings,
   changedFields,
@@ -16,6 +17,7 @@ import type { Client as McpClient } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import type { WrapOptions } from './wrap';
 import { PACKAGE, pinMismatch, pinOf } from './package-pin';
+import { serverEnv } from './server-env';
 import type { PackagePin } from './package-pin';
 
 /**
@@ -92,11 +94,14 @@ export async function discover(
     cwd,
     env: extraEnv = {},
     client: clientName = 'mcp-contract-tools',
+    allow,
   }: {
     cwd?: string | undefined;
     env?: Readonly<Record<string, string>> | undefined;
     /** The name this client gives the server, to see whether it lists differently for another. */
     client?: string | undefined;
+    /** The config's `server.env`: the only variables, beyond what any process needs, the server gets. */
+    allow?: ReadonlyArray<string> | undefined;
   } = {},
 ): Promise<Discovered> {
   // Imported here so check and explain do not load an MCP client to read JSON.
@@ -107,8 +112,10 @@ export async function discover(
   // so discovery has to reach a modern server and a 2025 one alike.
   const client = new Client({ name: clientName, version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
 
-  // A client config's own env is laid over the inherited one, as the client would.
-  const env = { ...inheritedEnv(), ...extraEnv };
+  // The SDK would pass only PATH, HOME and a few others, and a server that reads
+  // its API key from the shell would start without one; this inherits what wrap
+  // passes on. A client config's own env is laid over it, as the client would.
+  const env = { ...serverEnv(process.env, allow), ...extraEnv };
 
   const transport = new StdioClientTransport({ command, args: [...args], env, cwd, stderr: 'pipe' });
   // Passed on as it arrives, and its end kept, to say why a server that stops did.
@@ -175,17 +182,6 @@ function discoveredTool(tool: ListedTool, raw: Definition | undefined): Discover
   };
 }
 
-/**
- * The SDK passes a child only PATH, HOME and a few others unless told
- * otherwise, and a server that reads its API key from the shell would then
- * start without one. `wrap` inherits everything; discovery has to match it.
- */
-function inheritedEnv(): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  );
-}
-
 /** Where the schema for a config lives: beside it, named after it. */
 export function schemaPathFor(configPath: string): string {
   return join(dirname(configPath), `${basename(configPath, extname(configPath))}.schema.json`);
@@ -202,7 +198,7 @@ export function schemaPathFor(configPath: string): string {
  */
 export function writeWrapConfig(
   configPath: string,
-  server: { command: string; args: ReadonlyArray<string>; cwd: string },
+  server: ServerSpec,
   { tools, instructions, package: pin, previous }: Discovered & { previous?: PreviousConfig | undefined },
 ): WrittenConfig {
   const schemaPath = schemaPathFor(configPath);
@@ -246,14 +242,7 @@ export function writeWrapConfig(
   const text = [
     '{',
     `  "$schema": ${JSON.stringify(`./${basename(schemaPath)}`)},`,
-    '  // The server `mcp-contract wrap` runs. Its env comes from your client config.',
-    `  "server": {`,
-    `    "command": ${JSON.stringify(server.command)},`,
-    `    "args": [${server.args.map((arg) => JSON.stringify(arg)).join(', ')}],`,
-    '    // Where the server runs, relative to this file, so relative paths in',
-    '    // "args" mean the same wherever the client starts it.',
-    `    "cwd": ${JSON.stringify(storedCwd(configPath, server.cwd))}`,
-    '  },',
+    ...serverLines(configPath, server),
     '  // The tools this session may see. Anything not listed is hidden, including',
     '  // tools the server adds later. Uncomment a line to switch a tool on.',
     '  "allow": [',
@@ -273,6 +262,41 @@ export function writeWrapConfig(
     changed: tools.filter((tool) => isChanged(tool)).length,
     tokens: { allowed: sum(on), total: sum(tools) },
   };
+}
+
+/** The "server" block: how to start it or where to reach it, and the env it may read. */
+function serverLines(configPath: string, server: ServerSpec): Array<string> {
+  const env =
+    server.env === undefined
+      ? []
+      : [
+          '    // The only variables it gets, beside what any process needs to run.',
+          `    "env": [${server.env.map((name) => JSON.stringify(name)).join(', ')}],`,
+        ];
+
+  if ('url' in server) {
+    return [
+      '  // The server `mcp-contract wrap` reaches over HTTP.',
+      '  "server": {',
+      ...env,
+      `    // Values name environment variables as \${NAME}, so a token stays out of this file.`,
+      `    "headers": ${JSON.stringify(server.headers)},`,
+      `    "url": ${JSON.stringify(server.url)}`,
+      '  },',
+    ];
+  }
+
+  return [
+    '  // The server `mcp-contract wrap` runs. Its env comes from your client config.',
+    '  "server": {',
+    `    "command": ${JSON.stringify(server.command)},`,
+    `    "args": [${server.args.map((arg) => JSON.stringify(arg)).join(', ')}],`,
+    ...env,
+    '    // Where the server runs, relative to this file, so relative paths in',
+    '    // "args" mean the same wherever the client starts it.',
+    `    "cwd": ${JSON.stringify(storedCwd(configPath, server.cwd))}`,
+    '  },',
+  ];
 }
 
 /** The config a refresh replaces: its choices, and the definitions they approved. */
@@ -317,12 +341,23 @@ function schemaFor(
       $schema: { type: 'string' },
       server: {
         type: 'object',
-        required: ['command'],
+        oneOf: [{ required: ['command'] }, { required: ['url'] }],
         additionalProperties: false,
         properties: {
           command: { type: 'string' },
           args: { type: 'array', items: { type: 'string' } },
           cwd: { type: 'string', description: 'Where the server runs, relative to this file or absolute.' },
+          url: { type: 'string', description: 'A remote server, reached over HTTP.' },
+          headers: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: `Sent with each request. Write a secret as \${NAME} to read it from the environment.`,
+          },
+          env: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'The only environment variables the server gets, beside what any process needs.',
+          },
         },
       },
       allow: { ...names, description: 'Only these tools are shown.' },
@@ -439,12 +474,7 @@ export function recordedToolsIfAny(configPath: string): Map<string, Definition> 
  */
 export function readWrapConfig(configPath: string, { record = true } = {}): WrapOptions {
   const { server, allow, deny } = parseWrapConfig(configPath, readConfigFile(configPath));
-
-  const options: WrapOptions = {
-    command: server.command,
-    args: server.args ?? [],
-    cwd: resolve(dirname(resolve(configPath)), server.cwd ?? '.'),
-  };
+  const options = launchOf(configPath, server);
 
   if (record) {
     options.pinned = coveringRecord(configPath, allow ?? deny ?? []);
@@ -457,6 +487,25 @@ export function readWrapConfig(configPath: string, { record = true } = {}): Wrap
 
   if (deny !== undefined) {
     options.deny = deny;
+  }
+
+  return options;
+}
+
+function launchOf(configPath: string, server: z.infer<typeof STDIO> | z.infer<typeof REMOTE>): WrapOptions {
+  const here = dirname(resolve(configPath));
+
+  const options: WrapOptions =
+    'url' in server
+      ? {
+          ...remoteLaunch(server.url, server.headers ?? {}),
+          cwd: here,
+          remote: { url: server.url, headers: server.headers ?? {} },
+        }
+      : { command: server.command, args: server.args ?? [], cwd: resolve(here, server.cwd ?? '.') };
+
+  if (server.env !== undefined) {
+    options.env = server.env;
   }
 
   return options;
@@ -528,15 +577,49 @@ function readConfigFile(configPath: string): Json {
 const COMMAND_PROBLEM = '"server.command" must be a string.';
 const ARGS_PROBLEM = '"server.args" must be a list of strings.';
 
+const ENV_PROBLEM = '"server.env" must be a list of environment variable names.';
+
 // Checked in the order a person would fix them: the command, then where it runs, then its arguments.
-const SERVER = z.object(
+const STDIO = z.object(
   {
     command: z.string({ error: COMMAND_PROBLEM }),
     cwd: z.string({ error: '"server.cwd" must be a path.' }).nullish(),
     args: z.array(z.string({ error: ARGS_PROBLEM }), { error: ARGS_PROBLEM }).nullish(),
+    env: z.array(z.string({ error: ENV_PROBLEM }), { error: ENV_PROBLEM }).optional(),
   },
   { error: COMMAND_PROBLEM },
 );
+
+const HEADERS_PROBLEM = '"server.headers" must map header names to strings.';
+
+const REMOTE = z.object({
+  url: z.url({
+    protocol: /^https?$/u,
+    error: '"server.url" must be an http or https URL.',
+  }),
+  headers: z.record(z.string(), z.string({ error: HEADERS_PROBLEM }), { error: HEADERS_PROBLEM }).optional(),
+  env: z.array(z.string({ error: ENV_PROBLEM }), { error: ENV_PROBLEM }).optional(),
+});
+
+/** A server the config runs, or one it reaches over HTTP. */
+export type ServerSpec =
+  | { command: string; args: ReadonlyArray<string>; cwd: string; env?: ReadonlyArray<string> | undefined }
+  | { url: string; headers: Readonly<Record<string, string>>; env?: ReadonlyArray<string> | undefined };
+
+/**
+ * How the CLI reaches a remote server: through `bridge`, a stdio process that
+ * speaks HTTP to it, so wrap and every listing treat it as any other server.
+ */
+/** A command and its arguments, as a server is started. */
+export type Launch = { command: string; args: Array<string> };
+
+export function remoteLaunch(url: string, headers: Readonly<Record<string, string>>): Launch {
+  const built = fileURLToPath(new URL('bridge.js', import.meta.url));
+  // Run from source in tests, where Node strips the types.
+  const bridge = existsSync(built) ? built : fileURLToPath(new URL('bridge.ts', import.meta.url));
+
+  return { command: process.execPath, args: [bridge, url, JSON.stringify(headers)] };
+}
 
 function toolNames(key: string) {
   const error = `"${key}" must be a list of tool names.`;
@@ -555,17 +638,13 @@ function parseWrapConfig(configPath: string, value: Json) {
 
   const problem =
     unknownKey(value, ['$schema', 'server', 'allow', 'deny'], '') ??
-    unknownKey(config?.server, ['command', 'args', 'cwd'], 'server.');
+    unknownKey(config?.server, ['command', 'args', 'cwd', 'url', 'headers', 'env'], 'server.');
 
   if (problem !== undefined) {
     throw configError(configPath, problem);
   }
 
-  const server = SERVER.safeParse(config?.server);
-
-  if (!server.success) {
-    throw configError(configPath, firstProblem(server.error));
-  }
+  const server = serverOf(configPath, config?.server);
 
   if (config?.allow !== undefined && config.deny !== undefined) {
     throw configError(configPath, 'use "allow" or "deny", not both.');
@@ -577,7 +656,19 @@ function parseWrapConfig(configPath: string, value: Json) {
     throw configError(configPath, firstProblem(lists.error));
   }
 
-  return { server: server.data, ...lists.data };
+  return { server, ...lists.data };
+}
+
+/** The "server" block, read as a command to run or a URL to reach by which of the two it names. */
+function serverOf(configPath: string, value: Json | undefined) {
+  const remote = JSON_OBJECT.safeParse(value).data?.url !== undefined;
+  const server = (remote ? REMOTE : STDIO).safeParse(value);
+
+  if (!server.success) {
+    throw configError(configPath, firstProblem(server.error));
+  }
+
+  return server.data;
 }
 
 function unknownKey(

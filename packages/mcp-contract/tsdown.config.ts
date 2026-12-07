@@ -7,6 +7,7 @@ export default defineConfig({
     index: 'src/index.ts',
     otel: 'src/otel.ts',
     cli: 'src/cli.ts',
+    bridge: 'src/bridge.ts',
   },
   format: ['esm'],
   dts: true,

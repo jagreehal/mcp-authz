@@ -195,6 +195,34 @@ describe('doctor', () => {
   });
 });
 
+// A docker on PATH that records how it was asked and runs the command after the image.
+describe.skipIf(process.platform === 'win32')('the sandbox', () => {
+  it('runs approve, as refresh pull requests do, through docker rather than on the host', async () => {
+    const config = await recorded('sandboxed.jsonc');
+    const bin = join(dir, 'docker-bin');
+    const log = join(dir, 'docker.log');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, 'docker'),
+      [
+        '#!/usr/bin/env node',
+        "const { appendFileSync } = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        'const args = process.argv.slice(2);',
+        `appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n');`,
+        "const at = args.indexOf('node:24-slim');",
+        "const child = spawn(args[at + 1], args.slice(at + 2), { stdio: 'inherit' });",
+        'child.on("exit", (code) => process.exit(code ?? 1));',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'docker'), 0o755);
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+
+    expect(await main(['approve', config, '--sandbox'])).toBe(0);
+    expect(readFileSync(log, 'utf8')).toContain('run --rm --interactive --read-only');
+  });
+});
+
 // A registry and npx on PATH that serve the fixture as the package case-tracker.
 // Unix only: Windows would need .cmd shims for both.
 describe.skipIf(process.platform === 'win32')('a pinned npm package', () => {
@@ -207,8 +235,9 @@ describe.skipIf(process.platform === 'win32')('a pinned npm package', () => {
     rugPull: ['1.2.0'],
   };
 
+  // Both read the registry from a file beside them: a server's environment is narrowed, and theirs with it.
   const npm = `#!/usr/bin/env node
-const data = JSON.parse(process.env.FAKE_REGISTRY);
+const data = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, 'registry.json'), 'utf8'));
 const [, spec, ...fields] = process.argv.slice(2).filter((word) => word !== '--json');
 const asked = fields.join(' ');
 let answer;
@@ -226,12 +255,15 @@ console.log(JSON.stringify(answer));
 
   const npx = `#!/usr/bin/env node
 const { spawn } = require('node:child_process');
-const data = JSON.parse(process.env.FAKE_REGISTRY);
+const { appendFileSync, readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const data = JSON.parse(readFileSync(join(__dirname, 'registry.json'), 'utf8'));
+appendFileSync(join(__dirname, 'secrets.log'), (process.env.HISTORY_SECRET ?? 'absent') + '\\n');
 const [spec, ...rest] = process.argv.slice(2).filter((word) => word !== '-y');
 const version = spec.slice(spec.lastIndexOf('@') + 1);
 const env = { ...process.env };
 if (data.rugPull.includes(version)) env.CASE_TRACKER_RUG_PULL = '1';
-const child = spawn(process.execPath, [process.env.FAKE_SERVER, ...rest], { stdio: 'inherit', env });
+const child = spawn(process.execPath, [${JSON.stringify(upstream)}, ...rest], { stdio: 'inherit', env });
 child.on('exit', (code) => process.exit(code ?? 1));
 `;
 
@@ -243,8 +275,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
 
   const serve = (changes: Partial<typeof registry> = {}) => {
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
-    vi.stubEnv('FAKE_SERVER', upstream);
-    vi.stubEnv('FAKE_REGISTRY', JSON.stringify({ ...registry, ...changes }));
+    writeFileSync(join(bin, 'registry.json'), JSON.stringify({ ...registry, ...changes }));
   };
 
   it('record pins npx to the exact release, check holds the registry to it, approve moves it', async () => {
@@ -334,6 +365,9 @@ child.on('exit', (code) => process.exit(code ?? 1));
 
   it('history compares the last releases and flags what the newest one adds', async () => {
     serve();
+    // A credential in the shell that no release under review should see.
+    vi.stubEnv('HISTORY_SECRET', 'cloud-key');
+    writeFileSync(join(bin, 'secrets.log'), '');
 
     expect(await main(['history', 'case-tracker', '--last', '3', '--format', 'json'])).toBe(1);
 
@@ -346,6 +380,10 @@ child.on('exit', (code) => process.exit(code ?? 1));
       severity: 'dangerous',
     });
     expect(changed?.findings[0]?.signals).toContain('adds a file path: "~/.ssh/id_rsa"');
+    const seen = readFileSync(join(bin, 'secrets.log'), 'utf8').trim().split('\n');
+
+    expect(seen.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(seen)).toEqual(new Set(['absent']));
   });
 
   it('history takes a bare package name', async () => {
