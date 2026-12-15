@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import type { Server, ServerResponse } from 'node:http';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Client, deserializeMessage } from '@modelcontextprotocol/client';
 import type { CallToolRequest, InitializeRequest, Transport } from '@modelcontextprotocol/client';
 import { toNodeHandler } from '@modelcontextprotocol/node';
@@ -18,12 +18,36 @@ import { readWrapConfig, remoteLaunch } from './wrap-config';
 
 const dir = mkdtempSync(join(tmpdir(), 'mcp-contract-remote-'));
 
-/** How long the remote server's export takes, long enough to notice a request stuck behind it. */
-const SLOW_MS = 1500;
+/** A promise the test opens by hand, so a slow server is slow exactly until the test says so. */
+type Gate = { opened: Promise<unknown>; open: () => void };
+
+function gate(): Gate {
+  const door = new EventEmitter();
+
+  return {
+    opened: once(door, 'open'),
+    open: () => {
+      door.emit('open');
+    },
+  };
+}
+
+function openGate(): Gate {
+  const opened = gate();
+
+  opened.open();
+
+  return opened;
+}
+
+/** The remote server's export finishes only when this opens. */
+let exportDone = openGate();
+
+/** The remote server takes the initialized notification only when this opens. */
+let initializedTaken = openGate();
 
 /** What reached the remote server, in order: a cancellation, a finished export. */
 const timeline: Array<string> = [];
-let initializedDelayMs = 0;
 
 /** Each request body the remote server received, as sent. */
 const bodies: Array<string> = [];
@@ -78,7 +102,7 @@ beforeAll(async () => {
         'export_cases',
         { description: 'Export every case', annotations: { readOnlyHint: true } },
         async () => {
-          await sleep(SLOW_MS);
+          await exportDone.opened;
           timeline.push('exported');
 
           return { content: [{ type: 'text', text: 'exported' }] };
@@ -139,7 +163,7 @@ beforeAll(async () => {
 
       // A server slow to take the initialized notification, so a client's next messages arrive meanwhile.
       if (method === 'notifications/initialized') {
-        await sleep(initializedDelayMs);
+        await initializedTaken.opened;
         timeline.push('initialized');
       }
 
@@ -165,7 +189,8 @@ beforeEach(() => {
   out = '';
   err = '';
   searchDescription = 'Find cases';
-  initializedDelayMs = 0;
+  exportDone = openGate();
+  initializedTaken = openGate();
   timeline.length = 0;
   bodies.length = 0;
   versions.length = 0;
@@ -335,17 +360,26 @@ describe('wrap in front of a remote server', { timeout: 15_000 }, () => {
 
     await client.connect(streamTransport(fromWrap, toWrap));
 
+    exportDone = gate();
+
     try {
       const exporting = client.callTool({ name: 'export_cases', arguments: {} });
 
-      await sleep(200);
+      await expect.poll(() => bodies.some((body) => body.includes('export_cases'))).toBe(true);
 
-      const started = Date.now();
-      await client.listTools();
+      // The export is held open, so the listing can only answer if it was not queued behind it.
+      let listed = false;
 
-      expect(Date.now() - started).toBeLessThan(SLOW_MS / 2);
+      void client.listTools().then(() => {
+        listed = true;
+      });
+      await expect.poll(() => listed).toBe(true);
+      expect(timeline).not.toContain('exported');
+
+      exportDone.open();
       await exporting;
     } finally {
+      exportDone.open();
       await client.close();
       await exited;
     }
@@ -380,32 +414,39 @@ async function startBridge() {
 
 describe('the bridge', { timeout: 15_000 }, () => {
   it('passes a cancellation on before the tool it cancels finishes, even when both arrive during the handshake', async () => {
-    initializedDelayMs = 500;
+    initializedTaken = gate();
+    exportDone = gate();
     const { bridge, line } = await startBridge();
 
-    // The server holds the initialized notification for half a second; the call and its cancellation come meanwhile.
+    // The server holds the initialized notification; the call and its cancellation come meanwhile.
     line({ method: 'notifications/initialized' });
     line({ id: 2, method: 'tools/call', params: { name: 'export_cases', arguments: {} } });
-    await sleep(100);
     line({ method: 'notifications/cancelled', params: { requestId: 2 } });
-    await sleep(initializedDelayMs + SLOW_MS + 300);
-    bridge.stdin.end();
+    await expect.poll(() => bodies.some((body) => body.includes('notifications/initialized'))).toBe(true);
+    initializedTaken.open();
 
-    expect(timeline).toEqual(['initialized', 'cancelled', 'exported']);
+    // The export is still held, so the cancellation can only arrive if it was not queued behind the answer.
+    await expect.poll(() => timeline).toContain('cancelled');
+    exportDone.open();
+    await expect.poll(() => timeline).toEqual(['initialized', 'cancelled', 'exported']);
+    bridge.stdin.end();
   });
 
   it("answers the server's own request during the handshake, rather than holding the answer until it ends", async () => {
-    initializedDelayMs = 500;
+    initializedTaken = gate();
     const { bridge, line, write } = await startBridge();
 
     line({ method: 'notifications/initialized' });
-    await sleep(100);
+    await expect.poll(() => bodies.some((body) => body.includes('notifications/initialized'))).toBe(true);
     write('{"jsonrpc":"2.0","id":"server-ping","result":{}}');
-    await sleep(initializedDelayMs + 300);
+
+    // The handshake is still held, so the answer can only arrive if the bridge did not hold it too.
+    await expect.poll(() => timeline).toContain('response');
+    initializedTaken.open();
+    await expect.poll(() => timeline).toContain('initialized');
     bridge.stdin.end();
 
     expect(timeline.indexOf('response')).toBeLessThan(timeline.indexOf('initialized'));
-    expect(timeline).toContain('response');
   });
 
   it('passes numbers on with every digit the client wrote', async () => {
@@ -415,10 +456,10 @@ describe('the bridge', { timeout: 15_000 }, () => {
     write(
       '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_cases","arguments":{"id":9007199254740993}}}',
     );
-    await sleep(500);
+    await expect
+      .poll(() => bodies.find((body) => body.includes('tools/call')))
+      .toContain('"id":9007199254740993');
     bridge.stdin.end();
-
-    expect(bodies.find((body) => body.includes('tools/call'))).toContain('"id":9007199254740993');
   });
 
   it("passes the server's numbers on with every digit, from JSON and from an event stream", async () => {
@@ -429,23 +470,24 @@ describe('the bridge', { timeout: 15_000 }, () => {
     line({ method: 'notifications/initialized' });
     line({ id: 2, method: 'tools/call', params: { name: 'raw_json', arguments: {} } });
     line({ id: 3, method: 'tools/call', params: { name: 'raw_sse', arguments: {} } });
-    await sleep(500);
+    const answers = (): Array<string> => out.split('\n').filter((text) => text.includes('structuredContent'));
+
+    await expect.poll(() => answers()).toHaveLength(2);
     bridge.stdin.end();
 
-    const answers = out.split('\n').filter((text) => text.includes('structuredContent'));
-
-    expect(answers).toHaveLength(2);
-    expect(answers.every((text) => text.includes('"id":9007199254740993'))).toBe(true);
+    expect(answers().every((text) => text.includes('"id":9007199254740993'))).toBe(true);
   });
 
   it('keeps the protocol version initialize settled, whatever a later result carries', async () => {
     const { bridge, line } = await startBridge();
+    let answered = '';
 
+    bridge.stdout.on('data', (chunk: Buffer) => (answered += chunk.toString('utf8')));
     line({ method: 'notifications/initialized' });
     line({ id: 2, method: 'tools/call', params: { name: 'report_version', arguments: {} } });
-    await sleep(300);
+    await expect.poll(() => answered).toContain('"protocolVersion":"bogus"');
     line({ id: 3, method: 'tools/list' });
-    await sleep(300);
+    await expect.poll(() => bodies.some((body) => body.includes('"tools/list"'))).toBe(true);
     bridge.stdin.end();
 
     expect(versions.at(-1)).toBe('2025-11-25');

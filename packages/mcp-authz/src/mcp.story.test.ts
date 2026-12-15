@@ -1,9 +1,9 @@
+import { EventEmitter, once } from 'node:events';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { story } from 'executable-stories-vitest';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import type { JWK, JWTPayload, KeyObject } from 'jose';
-import { setTimeout as sleep } from 'node:timers/promises';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { AccessDeniedError } from './identity';
 import { createMcpFetch } from './handler';
@@ -932,21 +932,24 @@ describe('Asking a person before a permitted action runs', () => {
     );
     const audit: Array<AuditEvent> = [];
 
+    // The approver moves a fake clock instead of sleeping, so the wait is exact.
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+
     const slow = build(
-      async () => {
-        await sleep(30);
+      () => {
+        vi.advanceTimersByTime(30_000);
 
         return { approved: true, by: 'sam@acme.com' };
       },
       { onAudit: (event) => void audit.push(event) },
     );
 
-    story.when('the call is approved');
-    await callTool(slow, 'delete_case', { id: 'C1234', force: true });
+    story.when('the call is approved after thirty seconds');
+    await callTool(slow, 'delete_case', { id: 'C1234', force: true }).finally(() => vi.useRealTimers());
 
     story.then('the success event covers the whole wait, not just the handler');
     const [attempt, success] = audit;
-    expect(success?.durationMs).toBeGreaterThanOrEqual(25); // timers can fire a hair early
+    expect(success?.durationMs).toBeGreaterThanOrEqual(30_000);
 
     story.and('the events are stamped in the order they happened');
     expect(Date.parse(success!.at)).toBeGreaterThanOrEqual(Date.parse(attempt!.at));
@@ -1048,9 +1051,17 @@ describe('Asking a person before a permitted action runs', () => {
         'action nobody is still watching, and the audit trail would disagree with itself.',
     );
 
+    // The yes is sent only after the deadline has already answered.
+    const deadline = new EventEmitter();
+    const deadlinePassed = once(deadline, 'passed');
+
+    const passDeadline = (): void => {
+      deadline.emit('passed');
+    };
+
     const late = build(
       async () => {
-        await sleep(60);
+        await deadlinePassed;
 
         return { approved: true, by: 'sam@acme.com' };
       },
@@ -1058,7 +1069,7 @@ describe('Asking a person before a permitted action runs', () => {
     );
 
     story.when('the call is made');
-    const body = await callTool(late, 'delete_case', { id: 'C1234', force: true });
+    const body = await callTool(late, 'delete_case', { id: 'C1234', force: true }).finally(passDeadline);
 
     story.then('the deadline already answered, and the late yes changes nothing');
     expect(errorText(body)).toMatch('no answer within');
