@@ -67,6 +67,10 @@ function capabilityKey(
       return `resource:${name}`;
     }
 
+    case 'skills/get': {
+      return `skill:${name}`;
+    }
+
     default: {
       return undefined;
     }

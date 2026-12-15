@@ -49,6 +49,9 @@ const AUTHENTICATE = 'authenticate.ts';
 const UPSTREAM_RECORD = 'upstream-record.ts';
 const EVALUATE = 'evaluate.ts';
 const PROXY_APPROVAL = 'proxy-approval.ts';
+const PROXY_STATE = 'proxy-state.ts';
+const PROXY_REWRITE = 'proxy-rewrite.ts';
+const RESOURCE_URIS = 'resource-uris.ts';
 
 const never = (file: string, condition: string): Mutation => ({
   file,
@@ -419,6 +422,48 @@ export const CONTROLS: ReadonlyArray<Control> = [
         find: "if ('url' in config.login) {",
         replace: "if ('url' in config.login && false) {",
       },
+    ],
+  }),
+  defineControl({
+    id: 'AUTHZ-022',
+    threat:
+      "A caller reads, answers or cancels another person's task by its id, on the service credential the upstream trusts",
+    guarantee:
+      'A task is reachable only by the person who started it, on the server it started on, while they may still call the tool that started it',
+    code: '`proxy.ts` `taskRefusal`, `proxy-rewrite.ts` `taskRecorder`',
+    stories: ['answers about a task only to the person who started it'],
+    mutations: [never(PROXY, '!owns(owner, principal, context.options.server)')],
+  }),
+  defineControl({
+    id: 'AUTHZ-023',
+    threat:
+      'A client forges, replays or moves a requestState to resume a call the upstream never issued it for, or to skip an approval',
+    guarantee:
+      "The client holds the upstream's requestState sealed to the caller, the method and the call's params; a retry with any other state is refused before it is forwarded",
+    code: '`proxy-state.ts` `stateSeal`, `proxy.ts` `resume`',
+    stories: [
+      'refuses a requestState from another caller, for other arguments, or written by the client',
+      'seals the upstream requestState to the caller and the call, and asks for approval once',
+    ],
+    mutations: [
+      never(PROXY_STATE, 'claims === undefined || claims.call !== (await callDigest(call))'),
+      { file: PROXY, find: 'const sealed = retriedState(route);', replace: 'const sealed = undefined;' },
+    ],
+  }),
+  defineControl({
+    id: 'AUTHZ-024',
+    threat:
+      "A skill's files are read without the skill's permission, or an upstream rewrites a skill file behind an unchanged listing",
+    guarantee:
+      "Every file under a skill's folder costs the skill's price, a path cannot climb out of it, and each file read is held to the digest recorded for it",
+    code: '`resource-uris.ts` `uriEntry`, `proxy-rewrite.ts` `skillFileCheck`',
+    stories: [
+      'lists only the skills a caller may read, and prices each file by its skill',
+      'withholds a skill file whose content is not the one recorded, though the listing still matches',
+    ],
+    mutations: [
+      never(PROXY_REWRITE, 'expected?.digest !== digest'),
+      { file: RESOURCE_URIS, find: '!PARENT.test(target)', replace: 'true' },
     ],
   }),
 ];

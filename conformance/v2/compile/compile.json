@@ -427,6 +427,305 @@
           }
         ]
       }
+    },
+    {
+      "name": "skills priced by name, each covering the files under its SKILL.md",
+      "policy": {
+        "version": 1,
+        "roles": {
+          "reader": ["payments:read"],
+          "lead": ["payments:read", "payments:write"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "lead",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "lead@acme.com"
+            },
+            "role": "lead"
+          }
+        ],
+        "servers": {
+          "payments": {
+            "tools": {
+              "refund": "payments:write"
+            },
+            "skills": {
+              "refunds": "payments:read",
+              "payouts": "payments:write",
+              "legacy": false
+            }
+          }
+        }
+      },
+      "contracts": {
+        "payments": {
+          "refund": {
+            "name": "refund",
+            "description": "Refund a payment"
+          },
+          "skill:refunds": {
+            "uri": "skill://refunds/SKILL.md",
+            "frontmatter": {
+              "name": "refunds",
+              "description": "Refund a payment."
+            },
+            "resources": [
+              {
+                "uri": "skill://refunds/SKILL.md",
+                "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              {
+                "uri": "skill://refunds/references/policy.md",
+                "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+              }
+            ]
+          },
+          "skill:payouts": {
+            "uri": "skill://payouts/SKILL.md",
+            "frontmatter": {
+              "name": "payouts"
+            }
+          },
+          "skill:legacy": {
+            "uri": "skill://legacy/SKILL.md"
+          },
+          "resource:io.modelcontextprotocol/skills": {
+            "name": "io.modelcontextprotocol/skills",
+            "uriTemplate": "skill://{+path}"
+          },
+          "resource:refunds-policy": {
+            "name": "refunds-policy",
+            "uri": "skill://refunds/references/policy.md"
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "diagnostics": [],
+        "provenance": {
+          "schemaVersion": 1,
+          "evaluator": "mcp-authz-evaluator/2",
+          "policyDigest": "sha256:54c286c86511be7354a4dc1a004eff4c650d8d2518e1e5d5d7ce253b56a06b87",
+          "contractDigests": {
+            "payments": "sha256:1b5814f2bac0ff02c9419891ed30b7d041ad615a0e669b4c42b8f2b5f978c27b"
+          },
+          "bundleDigest": "sha256:a4c864a568ce81f0bae93943b7300b898c596f2a9f7b29da117d3d4de1370a03"
+        },
+        "document": {
+          "version": 1,
+          "roles": {
+            "reader": ["payments:read"],
+            "lead": ["payments:read", "payments:write"]
+          },
+          "rules": [
+            {
+              "id": "staff",
+              "match": {
+                "issuer": "https://auth.acme.com",
+                "domain": "acme.com"
+              },
+              "role": ["reader"],
+              "deny": false
+            },
+            {
+              "id": "lead",
+              "match": {
+                "issuer": "https://auth.acme.com",
+                "email": "lead@acme.com"
+              },
+              "role": ["lead"],
+              "deny": false
+            }
+          ],
+          "servers": {
+            "payments": {
+              "tools": {
+                "refund": "payments:write"
+              },
+              "prompts": {},
+              "resources": {},
+              "skills": {
+                "refunds": "payments:read",
+                "payouts": "payments:write",
+                "legacy": false
+              }
+            }
+          }
+        },
+        "decisions": [
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "sub": "dana",
+              "email": "dana@acme.com",
+              "emailVerified": true,
+              "claims": {}
+            },
+            "server": "payments",
+            "label": "skill:refunds",
+            "decision": {
+              "effect": "allow",
+              "permission": "payments:read"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "sub": "dana",
+              "email": "dana@acme.com",
+              "emailVerified": true,
+              "claims": {}
+            },
+            "server": "payments",
+            "label": "skill:payouts",
+            "decision": {
+              "effect": "deny",
+              "reason": "no-permission",
+              "permission": "payments:write"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "sub": "lee",
+              "email": "lead@acme.com",
+              "emailVerified": true,
+              "claims": {}
+            },
+            "server": "payments",
+            "label": "skill:payouts",
+            "decision": {
+              "effect": "allow",
+              "permission": "payments:write"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "sub": "lee",
+              "email": "lead@acme.com",
+              "emailVerified": true,
+              "claims": {}
+            },
+            "server": "payments",
+            "label": "skill:legacy",
+            "decision": {
+              "effect": "deny",
+              "reason": "disabled"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a server that prices no skill keeps the shape, and the digest, it had before skills",
+      "policy": {
+        "version": 1,
+        "roles": {
+          "payer": ["payments:send"]
+        },
+        "rules": [
+          {
+            "id": "finance",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "payer"
+          }
+        ],
+        "servers": {
+          "payments": {
+            "tools": {
+              "send_payment": {
+                "permission": "payments:send",
+                "approval": {
+                  "when": [
+                    {
+                      "argument": "amount",
+                      "above": 999.5
+                    },
+                    {
+                      "argument": "currency",
+                      "in": ["BTC", "ETH"]
+                    }
+                  ]
+                }
+              }
+            },
+            "skills": {}
+          }
+        }
+      },
+      "contracts": {
+        "payments": {
+          "send_payment": {
+            "name": "send_payment",
+            "description": "Send a payment",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "type": "number"
+                },
+                "currency": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "diagnostics": [],
+        "provenance": {
+          "schemaVersion": 1,
+          "evaluator": "mcp-authz-evaluator/2",
+          "policyDigest": "sha256:ccf0b698b4d5deaa1e0a72e3316304e6e0580dcef2372db89462be8e71614633",
+          "contractDigests": {
+            "payments": "sha256:a3668809818987b60ba13d6a9aa2f8d905d38998590549d0fe0ad80e022f7780"
+          },
+          "bundleDigest": "sha256:b6e5ec0b6c79e876c2c1680fa4340f4e91624887bea86fa43d4a8ab2e82370de"
+        },
+        "decisions": [
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "sub": "erin",
+              "email": "erin@acme.com",
+              "emailVerified": true,
+              "claims": {}
+            },
+            "server": "payments",
+            "label": "send_payment",
+            "decision": {
+              "effect": "require-approval",
+              "permission": "payments:send",
+              "when": [
+                {
+                  "argument": "amount",
+                  "above": 999.5
+                },
+                {
+                  "argument": "currency",
+                  "in": ["BTC", "ETH"]
+                }
+              ]
+            }
+          }
+        ]
+      }
     }
   ]
 }

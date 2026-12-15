@@ -13,6 +13,7 @@ export { AccessDeniedError, type DenialReason, type Identity } from './identity'
 export {
   definePolicy,
   definePermissions,
+  parsePolicy,
   createPrincipal,
   reconcile,
   type Explanation,

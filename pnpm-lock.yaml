@@ -131,9 +131,6 @@ importers:
       mcp-authz:
         specifier: workspace:*
         version: link:../../packages/mcp-authz
-      mcp-contract:
-        specifier: workspace:*
-        version: link:../../packages/mcp-contract
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -229,9 +226,6 @@ importers:
       mcp-authz:
         specifier: workspace:*
         version: link:../../packages/mcp-authz
-      mcp-contract:
-        specifier: workspace:*
-        version: link:../../packages/mcp-contract
     devDependencies:
       '@types/node':
         specifier: ^26.6.12

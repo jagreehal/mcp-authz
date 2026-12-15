@@ -29,9 +29,9 @@ Current fixture groups:
   languages cover the same identities.
 - `canonicalisation/rfc8785.json`: the canonical JSON vectors those digests
   rest on, including UTF-16 key order and ECMAScript number output.
-- `protocol/scopes.json`: scope selection for tools, prompts and resources.
+- `protocol/scopes.json`: scope selection for tools, prompts, resources and skills.
 - `protocol/routing.json`: the trusted 2026 request-routing ladder used before
-  per-capability scope enforcement.
+  per-capability scope enforcement, a task's id held to `Mcp-Name` included.
 - `audit/events.json`: the two records both packages emit, by type string and
   JSON key. A deployment running both languages holds them in one store for
   years, so a renamed key is a broken query rather than a detail.

@@ -2,6 +2,8 @@ import { getOAuthProtectedResourceMetadataUrl, oauthMetadataResponse } from '@mo
 import type { AuthInfo } from '@modelcontextprotocol/server';
 import { err, isUnexpectedError, ok, run } from 'awaitly';
 import type { AsyncResult } from 'awaitly';
+import { memoryTaskStore, listenedTasks, owns } from './proxy-tasks';
+import { retriedState, stateSeal, unsealedRequest } from './proxy-state';
 import { checkArguments, securityReporter } from 'mcp-contract';
 import { z } from 'zod';
 import { AccessDeniedError } from './identity';
@@ -47,6 +49,8 @@ import type { Answered } from './proxy-rewrite';
 
 export { authenticatorFor } from './proxy-context';
 export type { McpProxyOptions } from './proxy-context';
+export { memoryTaskStore } from './proxy-tasks';
+export type { TaskOwner, TaskStore } from './proxy-tasks';
 
 export function createMcpProxy<P extends string = string>(
   options: McpProxyOptions<P>,
@@ -94,10 +98,17 @@ export function createMcpProxy<P extends string = string>(
       // Resolved once: the contract is checked against what the upstream shows the credential the call goes on.
       const credential = await credentialFor(upstream, principal, { token: auth.token });
       await s.price(principal, route, credential);
+      await s.resume(call, route, principal);
       const audited = await s.audit(call, route, principal);
       await s.approve(call, route, audited);
       const upstreamResponse = await s.forward(call, credential);
-      const answer = await s.rewrite(upstreamResponse, { route, principal, credential });
+
+      const answer = await s.rewrite(upstreamResponse, {
+        route,
+        principal,
+        credential,
+        approvedBy: audited?.approvedBy,
+      });
 
       // The call ends when the client has the whole answer, not when headers arrive.
       return call.finish ? recordedOnCompletion(answer, call.finish, stopped) : answer;
@@ -162,6 +173,8 @@ export function prepare<P extends string>(options: McpProxyOptions<P>): ProxyCon
     mapIdentity,
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(options.resourceServerUrl),
     authenticate: authenticatorOf(tokenVerifier, { ...options, requiredScopes }),
+    tasks: options.tasks ?? memoryTaskStore(),
+    seal: stateSeal(options.requestStateKey, `${options.resourceServerUrl.href} ${options.server}`),
   };
 }
 
@@ -416,6 +429,32 @@ function proxySteps<P extends string>(context: ProxyContext<P>) {
       return denied ? err(denied) : ok(undefined);
     },
 
+    /** Open the sealed `requestState` a retry carries, and send the upstream its own. */
+    resume: async (
+      call: Call,
+      route: TrustedMcpRoute,
+      principal: Principal<P>,
+    ): AsyncResult<undefined, Response> => {
+      const sealed = retriedState(route);
+
+      if (sealed === undefined) {
+        return ok(undefined);
+      }
+
+      const opened = await context.seal.open(sealed, { principal, route });
+
+      if (!opened.ok) {
+        return err(
+          jsonRpcError(400, { code: -32_602, message: `Invalid params: ${opened.why}.` }, idOf(route)),
+        );
+      }
+
+      call.resumed = opened.resumed;
+      call.request = unsealedRequest(call.request, route, opened.resumed);
+
+      return ok(undefined);
+    },
+
     /** Name the call for the audit log, and record the attempt when a sink is configured. */
     audit: async (
       call: Call,
@@ -434,6 +473,15 @@ function proxySteps<P extends string>(context: ProxyContext<P>) {
       route: TrustedMcpRoute,
       audited: Audited | undefined,
     ): AsyncResult<undefined, Response> => {
+      // Approved on an earlier round of this same call, by the same caller.
+      if (call.resumed?.approvedBy !== undefined) {
+        if (audited !== undefined) {
+          audited.approvedBy = call.resumed.approvedBy;
+        }
+
+        return ok(undefined);
+      }
+
       const refused = await approval(route, audited, context);
 
       if (refused === undefined) {
@@ -486,16 +534,19 @@ function reachedScopes<P extends string>(
   const scopes = reached.flatMap((target) =>
     target.method === 'resources/read'
       ? coveringResources(context.resources, target.name).flatMap((entry) =>
-          scopesForCapability(
-            { method: target.method, name: entry.label.slice('resource:'.length) },
-            capabilityScopes,
-            baseline,
-          ),
+          scopesForCapability(readOf(entry.label), capabilityScopes, baseline),
         )
       : scopesForCapability(target, capabilityScopes, baseline),
   );
 
   return scopes.length > 0 ? [...new Set(scopes)] : undefined;
+}
+
+/** What reading under a label is, for its scopes: a skill's files are its skill's, a resource's its own. */
+function readOf(label: string): { method: string; name: string } {
+  return label.startsWith('skill:')
+    ? { method: 'skills/get', name: label.slice('skill:'.length) }
+    : { method: 'resources/read', name: label.slice('resource:'.length) };
 }
 
 /**
@@ -515,6 +566,7 @@ const PASS_THROUGH = new Set([
   'prompts/list',
   'resources/list',
   'resources/templates/list',
+  'skills/list',
   'notifications/cancelled',
   'notifications/progress',
 ]);
@@ -532,47 +584,68 @@ function granting<P extends string>(
 
 async function authorizeMessage<P extends string>(
   context: ProxyContext<P>,
-  { principal, credential }: { principal: Principal<P>; credential: UpstreamCredential },
+  who: { principal: Principal<P>; credential: UpstreamCredential },
   route: TrustedMcpRoute,
 ): Promise<Response | undefined> {
   if (PASS_THROUGH.has(route.method)) {
     return undefined;
   }
 
+  const refusal = await refusalOf(context, who, route);
+
+  if (refusal === undefined || 'response' in refusal) {
+    return refusal?.response;
+  }
+
   const { onDecision, emitter } = context.options;
 
-  const refuse = async (because: string): Promise<Response> => {
-    await emitDecision(onDecision, principal, {
-      decision: 'deny',
-      reason: 'policy_denied',
-      emitter: present(emitter) ? emitter : undefined,
-    });
+  await emitDecision(onDecision, who.principal, {
+    decision: 'deny',
+    reason: 'policy_denied',
+    emitter: present(emitter) ? emitter : undefined,
+  });
 
-    return policyDenied(AccessDeniedError.notPermitted(principalLabel(principal), because));
-  };
+  return policyDenied(AccessDeniedError.notPermitted(principalLabel(who.principal), refusal.because));
+}
+
+/** A policy refusal, and why; or an answer that is not one, such as a malformed request. */
+type Refusal = { because: string } | { response: Response };
+
+async function refusalOf<P extends string>(
+  context: ProxyContext<P>,
+  { principal, credential }: { principal: Principal<P>; credential: UpstreamCredential },
+  route: TrustedMcpRoute,
+): Promise<Refusal | undefined> {
+  const can = granting(principal, context.permissions);
+  const tasks = await taskRefusal(context, { principal, can }, route);
+
+  if (tasks !== undefined || TASK_METHODS.has(route.method)) {
+    return tasks;
+  }
 
   const reached = reach(route);
 
   if (reached === undefined) {
-    return jsonRpcError(
-      400,
-      { code: -32_601, message: `Method not found: this proxy does not forward ${route.method}.` },
-      idOf(route),
-    );
+    return {
+      response: jsonRpcError(
+        400,
+        { code: -32_601, message: `Method not found: this proxy does not forward ${route.method}.` },
+        idOf(route),
+      ),
+    };
   }
 
   if (!Array.isArray(reached)) {
-    return refuse(reached);
+    return { because: reached };
   }
 
-  const can = granting(principal, context.permissions);
   const labels: Array<string> = [];
 
   for (const target of reached) {
     const priced = priceTarget(target, context, can);
 
     if (!Array.isArray(priced)) {
-      return refuse(priced);
+      return { because: priced };
     }
 
     labels.push(...priced);
@@ -583,18 +656,63 @@ async function authorizeMessage<P extends string>(
   const changed = await context.record.refuse(labels, credential);
 
   if (present(changed)) {
-    return refuse(changed);
+    return { because: changed };
   }
 
-  // The arguments a tool takes are part of what was approved.
-  const [tool] = reached;
+  return argumentRefusal(route, reached, context);
+}
 
+/** The arguments a tool takes are part of what was approved. */
+function argumentRefusal<P extends string>(
+  route: TrustedMcpRoute,
+  [tool]: ReadonlyArray<Target>,
+  context: ProxyContext<P>,
+): Refusal | undefined {
   const wrong =
     route.method === 'tools/call' && tool !== undefined ? wrongArguments(tool, context) : undefined;
 
   return present(wrong)
-    ? jsonRpcError(400, { code: -32_602, message: `Invalid params: ${wrong}` }, idOf(route))
+    ? { response: jsonRpcError(400, { code: -32_602, message: `Invalid params: ${wrong}` }, idOf(route)) }
     : undefined;
+}
+
+/**
+ * Why a message may not reach the tasks it names, or `undefined` when each
+ * was started by this caller through a tool they may still call. Someone
+ * else's task reads as no task at all: its id says nothing about whether it exists.
+ */
+async function taskRefusal<P extends string>(
+  context: ProxyContext<P>,
+  { principal, can }: { principal: Principal<P>; can: (permission: string) => boolean },
+  route: TrustedMcpRoute,
+): Promise<Refusal | undefined> {
+  const tasks = tasksReached(route);
+
+  if (tasks === undefined) {
+    return { because: `a ${route.method} that names no task, or names one other than by its id` };
+  }
+
+  for (const taskId of tasks) {
+    const owner = await context.tasks.get(taskId);
+
+    if (!owns(owner, principal, context.options.server)) {
+      return {
+        response: jsonRpcError(
+          400,
+          { code: -32_602, message: `Invalid params: no task '${taskId}'.` },
+          idOf(route),
+        ),
+      };
+    }
+
+    const permission = context.permissions.get(owner.tool);
+
+    if (permission === undefined || !can(permission)) {
+      return { because: `the permission for '${owner.tool}', which started task '${taskId}'` };
+    }
+  }
+
+  return undefined;
 }
 
 /** The record labels a target reaches when the principal may reach it, or why it may not. */
@@ -605,9 +723,14 @@ function priceTarget<P extends string>(
 ): Array<string> | string {
   if (target.method === 'resources/read') {
     // Every registration covering the URI has to be satisfied, since which
-    // one the upstream serves it from is its business.
-    const covering = coveringResources(context.resources, target.name);
-    const [off] = coveringResources(context.closed, target.name);
+    // one the upstream serves it from is its business. Inside a skill's folder
+    // the skill alone decides: the resources a skills server also lists there
+    // are the same files.
+    const all = coveringResources(context.resources, target.name);
+    const closed = coveringResources(context.closed, target.name);
+    const bySkill = [...all, ...closed].some((entry) => isSkill(entry.label));
+    const covering = bySkill ? all.filter((entry) => isSkill(entry.label)) : all;
+    const [off] = bySkill ? closed.filter((entry) => isSkill(entry.label)) : closed;
 
     if (off !== undefined) {
       return `the resource '${off.label}', which also covers this URI and is turned off`;
@@ -637,6 +760,10 @@ function priceTarget<P extends string>(
   return target.method === 'tools/call' ? [target.name, `tool:${target.name}`] : [`prompt:${target.name}`];
 }
 
+function isSkill(label: string): boolean {
+  return label.startsWith('skill:');
+}
+
 /** Why a tool call's arguments do not match its recorded definition, or `undefined` when they do. */
 function wrongArguments<P extends string>(tool: Target, context: ProxyContext<P>): string | undefined {
   const definition = context.definitions.get(tool.name) ?? context.definitions.get(`tool:${tool.name}`);
@@ -649,6 +776,23 @@ function wrongArguments<P extends string>(tool: Target, context: ProxyContext<P>
 }
 
 const URI_LIST = z.array(z.string());
+
+/** The requests about a task a tool call started. Each names it in `taskId` and `Mcp-Name`. */
+const TASK_METHODS = new Set(['tasks/get', 'tasks/update', 'tasks/cancel']);
+
+/** The tasks a message reaches, or `undefined` when it names them wrongly. */
+function tasksReached(route: TrustedMcpRoute): Array<string> | undefined {
+  if (TASK_METHODS.has(route.method)) {
+    return route.name === undefined || route.name === '' ? undefined : [route.name];
+  }
+
+  return route.method === 'subscriptions/listen' ? listenedTasks(route.body) : [];
+}
+
+/** A skill, or a folder of one, is reached by its URI, and read as the files under it are. */
+const READ_BY_URI = new Set(['skills/get', 'resources/directory/read']);
+
+const URI_PARAMS = z.object({ params: z.object({ uri: z.string().min(1) }) });
 
 const COMPLETION_REF = z.object({
   params: z.object({
@@ -681,6 +825,14 @@ function reach(route: TrustedMcpRoute): Array<Target> | string | undefined {
 
   if (route.method === 'completion/complete') {
     return reachedByCompletion(route);
+  }
+
+  if (READ_BY_URI.has(route.method)) {
+    const uri = URI_PARAMS.safeParse(route.body).data?.params.uri;
+
+    return uri === undefined
+      ? `a ${route.method} that names no URI`
+      : [{ ...route, method: 'resources/read', name: uri }];
   }
 
   if (route.method === 'subscriptions/listen') {

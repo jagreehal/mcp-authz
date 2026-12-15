@@ -16,8 +16,7 @@
     "@modelcontextprotocol/node": "^2.1.2",
     "autotel": "^9.10.0",
     "autotel-cloudflare": "^19.0.17",
-    "mcp-authz": "workspace:*",
-    "mcp-contract": "workspace:*"
+    "mcp-authz": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

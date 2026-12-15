@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -167,7 +167,8 @@ describe('check', () => {
 
   it('reads a policy from a module whose default export is the document', async () => {
     const path = join(dir, 'policy.mjs');
-    writeFileSync(path, `export default ${JSON.stringify(DOCUMENT)};\n`);
+    // A module may leave an optional field undefined, which JSON cannot say.
+    writeFileSync(path, `export default { ...${JSON.stringify(DOCUMENT)}, boundaries: undefined };\n`);
 
     expect(await main(['check', path, '--contracts', join(dir, 'contracts')])).toBe(0);
     expect(out).toContain('ok  2 roles');
@@ -364,6 +365,55 @@ describe('diff', () => {
     expect(out).toContain('restricted');
     await expect(main(['diff', policy, '--base', 'no-such-ref'])).rejects.toThrow('Could not read');
   });
+
+  it('compares a TypeScript policy against itself at a git ref, and leaves no copy behind', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'mcp-authz-git-'));
+
+    const git = (...args: Array<string>) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], {
+        cwd: repo,
+        stdio: 'ignore',
+      });
+
+    const policy = join(repo, 'policy.ts');
+
+    mkdirSync(join(repo, 'contracts'));
+    writeFileSync(
+      join(repo, 'contracts', 'cases.schema.json'),
+      JSON.stringify({ 'x-mcp-contract-tools': CASES }),
+    );
+    writeFileSync(policy, `export default ${JSON.stringify(DOCUMENT)};\n`);
+    git('init', '-q');
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    writeFileSync(
+      policy,
+      `export default ${JSON.stringify({ ...DOCUMENT, rules: DOCUMENT.rules.slice(1) })};\n`,
+    );
+
+    expect(await main(['diff', policy, '--base', 'HEAD', '--no-new-access'])).toBe(0);
+    expect(out).toContain('restricted');
+    expect(readdirSync(repo).toSorted()).toEqual(['.git', 'contracts', 'policy.ts']);
+
+    // Its roles would load as they are now, so the diff could miss new access.
+    writeFileSync(
+      policy,
+      `import roles from './roles.ts';\nexport default { ...${JSON.stringify(DOCUMENT)}, roles };\n`,
+    );
+    git('commit', '-qam', 'roles in their own file');
+
+    await expect(main(['diff', policy, '--base', 'HEAD'])).rejects.toThrow(
+      'imports ./roles.ts, which diff --base <ref> cannot read as it was at HEAD',
+    );
+
+    writeFileSync(
+      policy,
+      `import { roles } from '@acme/roles';\nexport default { ...${JSON.stringify(DOCUMENT)}, roles };\n`,
+    );
+    git('commit', '-qam', 'roles from a workspace package');
+
+    await expect(main(['diff', policy, '--base', 'HEAD'])).rejects.toThrow('imports @acme/roles');
+  });
 });
 
 /** A deployment config file trusting one issuer. */
@@ -452,5 +502,26 @@ describe('serve', () => {
 
     file('broken.json', { ...DOCUMENT, servers: { cases: { tools: { nope: 'cases:read' } } } });
     expect(await main(['serve', config])).toBe(1);
+  });
+
+  it('reads mcp-authz.policy.ts beside the config when the config names no policy', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-authz-serve-'));
+    const config = join(home, 'mcp-authz.config.json');
+
+    writeFileSync(
+      config,
+      JSON.stringify({
+        url: 'https://mcp.acme.com/mcp',
+        login: { provider: 'oidc', issuer: 'https://auth.acme.com' },
+        servers: {},
+      }),
+    );
+    writeFileSync(
+      join(home, 'mcp-authz.policy.ts'),
+      `export default ${JSON.stringify({ ...DOCUMENT, servers: { typed: { tools: { get_case: 'cases:read' } } } })};\n`,
+    );
+
+    expect(await main(['serve', config])).toBe(1);
+    expect(err).toContain("The policy prices 'typed', but no contract was given for it.");
   });
 });

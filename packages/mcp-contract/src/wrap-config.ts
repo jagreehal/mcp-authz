@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -7,10 +7,11 @@ import {
   definitionOf,
   hintOf,
   INSTRUCTIONS,
+  listSkills,
   reveal,
   suspicious,
 } from './definitions';
-import type { Definition, Hint } from './definitions';
+import type { Definition, Hint, Json as JsonValue } from './definitions';
 import type { Json, JsonObject } from './schema-change';
 import { estimateTokens, formatTokens, packageVersion } from './wrap';
 import type { Client as McpClient } from '@modelcontextprotocol/client';
@@ -54,9 +55,10 @@ const RECORDED = 'x-mcp-contract-tools';
 export type Discovered = {
   tools: Array<DiscoveredTool>;
   /**
-   * Its prompts and resources, labelled `prompt:<name>` and `resource:<name>`
-   * as mcp-authz prices them. Recorded so a policy can price them against what
-   * the server said; wrap passes them through, as it always has.
+   * Its prompts, resources and skills, labelled `prompt:<name>`,
+   * `resource:<name>` and `skill:<name>` as mcp-authz prices them. Recorded so
+   * a policy can price them against what the server said. wrap passes prompts
+   * and resources through, and holds skills to the record.
    */
   others?: ReadonlyMap<string, Definition>;
   instructions?: string;
@@ -154,7 +156,7 @@ export async function discover(
   try {
     const tools = await allTools(client, raw);
     const discovered: Discovered = { tools: tools.toSorted((a, b) => a.name.localeCompare(b.name)) };
-    const others = await promptsAndResources(client, raw);
+    const others = await otherCapabilities(client, raw);
 
     if (others.size > 0) {
       discovered.others = others;
@@ -188,22 +190,23 @@ async function allTools(client: McpClient, raw: ReadonlyMap<string, Definition>)
 }
 
 /**
- * The prompts and resources the server advertises, as it wrote them. Only what
- * it says it has is asked for: the SDK answers an unadvertised list with a
- * warning on stdout. The SDK follows `nextCursor` itself.
+ * The prompts, resources and skills the server advertises, as it wrote them.
+ * Only what it says it has is asked for: the SDK answers an unadvertised list
+ * with a warning on stdout. The SDK follows `nextCursor` itself.
  */
-async function promptsAndResources(client: McpClient, raw: ReadonlyMap<string, Definition>) {
+async function otherCapabilities(client: McpClient, raw: ReadonlyMap<string, Definition>) {
   const advertised = client.getServerCapabilities() ?? {};
 
   await Promise.all([
     advertised.prompts && client.listPrompts(),
     advertised.resources && client.listResources(),
     advertised.resources && client.listResourceTemplates(),
+    listSkills(client),
   ]);
 
   return new Map(
     [...raw]
-      .filter(([label]) => label.startsWith('prompt:') || label.startsWith('resource:'))
+      .filter(([label]) => ['prompt:', 'resource:', 'skill:'].some((prefix) => label.startsWith(prefix)))
       .toSorted(([a], [b]) => a.localeCompare(b))
       .map(([label, item]) => [label, definitionOf(item)] as const),
   );
@@ -305,6 +308,7 @@ export function writeWrapConfig(
     '',
   ].join('\n');
 
+  mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, text);
   writeFileSync(
     schemaPath,
@@ -488,13 +492,21 @@ function readRecord(schemaPath: string, advice: string): Map<string, Definition>
  * The record in a `.schema.json` already parsed, for a runtime that has no
  * filesystem, such as a Worker that imports the file as JSON.
  */
-export function recordFrom(schema: Json): Map<string, Definition> {
+export function recordFrom(schema: JsonValue): Map<string, Definition> {
   return parseRecord(schema, (problem) => {
     throw new Error(`${problem}. Give a record mcp-contract wrote.`);
   });
 }
 
-function parseRecord(schema: Json, fail: (problem: string) => never): Map<string, Definition> {
+/**
+ * A server's definitions by label, given as its `.schema.json` or as the
+ * definitions themselves. Each definition is checked either way.
+ */
+export function definitionsFrom(contract: JsonValue): Map<string, Definition> {
+  return recordFrom(SCHEMA_RECORD.safeParse(contract).success ? contract : { [RECORDED]: contract });
+}
+
+function parseRecord(schema: JsonValue, fail: (problem: string) => never): Map<string, Definition> {
   const parsed = SCHEMA_RECORD.safeParse(schema);
 
   if (!parsed.success) {

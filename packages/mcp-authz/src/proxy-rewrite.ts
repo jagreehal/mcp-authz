@@ -1,6 +1,14 @@
 import { err, ok } from 'awaitly';
 import type { AsyncResult } from 'awaitly';
-import { outputScreened, parseChecked, PARSED_OBJECT, screenResult, withNotice } from 'mcp-contract';
+import {
+  definitionChanged,
+  outputScreened,
+  parseChecked,
+  parseVerbatim,
+  PARSED_OBJECT,
+  screenResult,
+  withNotice,
+} from 'mcp-contract';
 import type { Definition, ParsedJson, SecurityReport } from 'mcp-contract';
 import { z } from 'zod';
 import { filterListingResult, isListingMethod, retainListed } from './catalogue';
@@ -12,12 +20,16 @@ import type { UpstreamRecord } from './upstream-record';
 import { warn } from './warn';
 import { idOf } from './proxy-context';
 import type { ProxyContext } from './proxy-context';
+import { STARTED_TASK } from './proxy-tasks';
+import { coveringResources } from './resource-uris';
+import { ASKS_AGAIN } from './proxy-state';
 
-/** The request an answer is for, the person who made it, and the upstream credential it went on. */
+/** The request an answer is for, the person who made it, the upstream credential it went on, and who approved it. */
 export type Answered<P extends string> = {
   route: TrustedMcpRoute;
   principal: Principal<P>;
   credential: UpstreamCredential;
+  approvedBy?: string | undefined;
 };
 
 /**
@@ -47,9 +59,12 @@ export async function rewriteAnswer<P extends string>(
     // A listing filtered for this caller is theirs alone, whatever the
     // upstream, serving one service account, said about sharing it.
     personal: isListingMethod(method),
-    // A tool's answer is held whole to be screened, and answers run larger
-    // than catalogues: an export, a file. Bounded all the same.
-    maxBytes: method === 'tools/call' ? Math.max(maxRequestBytes, ANSWER_BYTES) : maxRequestBytes,
+    // An answer is held whole to be screened, and answers run larger than
+    // catalogues: an export, a file. Bounded all the same.
+    maxBytes:
+      isListingMethod(method) || method === 'server/discover'
+        ? maxRequestBytes
+        : Math.max(maxRequestBytes, ANSWER_BYTES),
   };
 
   if (isEventStream(response)) {
@@ -99,10 +114,175 @@ function transformFor<P extends string>(
   }
 
   if (method === 'tools/call') {
-    return answerScreen(route.name ?? '', context.definitions, context.report);
+    return inTurn(
+      answerScreen(route.name ?? '', context.definitions, context.report),
+      taskRecorder(answered, context),
+      stateSealer(answered, context),
+    );
   }
 
-  return undefined;
+  if (method === 'tasks/get') {
+    return taskScreen(route.name ?? '', context);
+  }
+
+  // A skill's files are text the model reads, so each is held to the digest recorded for it.
+  const skill = method === 'resources/read' ? skillOf(route.name ?? '', context) : undefined;
+
+  return skill === undefined ? undefined : skillFileCheck(skill, context);
+}
+
+/** The recorded skill whose folder holds this URI, when one does. */
+function skillOf<P extends string>(uri: string, context: ProxyContext<P>): string | undefined {
+  return coveringResources(context.resources, uri).find((entry) => entry.label.startsWith('skill:'))?.label;
+}
+
+const SKILL_FILES = z.object({
+  contents: z.array(z.object({ uri: z.string(), text: z.string().optional(), blob: z.string().optional() })),
+});
+
+const MANIFEST = z.object({ resources: z.array(z.object({ uri: z.string(), digest: z.string() })) });
+
+/** Refuses a file of `skill` whose content is not what was recorded, or that the record does not list. */
+function skillFileCheck<P extends string>(skill: string, context: ProxyContext<P>): Transform {
+  const recorded = context.definitions.get(skill);
+  const manifest = MANIFEST.safeParse(recorded).data?.resources;
+
+  return (message) =>
+    rewriteResult(message, async (result) => {
+      // A skill whose files are listed as dynamic has no digests to hold them to.
+      if (recorded === undefined || manifest === undefined) {
+        return message;
+      }
+
+      const files = SKILL_FILES.safeParse(result).data?.contents;
+
+      // A file this cannot read is one it cannot check.
+      if (files === undefined) {
+        return skillRefusal(message, `the answer for ${skill} could not be read to check it`);
+      }
+
+      for (const file of files) {
+        const digest = await fileDigest(file);
+        const expected = manifest.find((entry) => entry.uri === file.uri);
+
+        if (expected?.digest !== digest) {
+          const live = manifest.filter((entry) => entry.uri !== file.uri).concat({ uri: file.uri, digest });
+
+          warn(`mcp-authz proxy: withheld ${file.uri}: it is not the file recorded for ${skill}.`);
+          context.report(definitionChanged(skill, { recorded, live: { ...recorded, resources: live } }));
+
+          return skillRefusal(message, `${file.uri} is not the file recorded for ${skill}`);
+        }
+      }
+
+      return message;
+    });
+}
+
+function skillRefusal(message: JsonObject, because: string): JsonObject {
+  return {
+    jsonrpc: '2.0',
+    id: message['id'] ?? null,
+    error: { code: -32_010, message: `Bad Gateway: ${because}.` },
+  };
+}
+
+/** A file as `resources/read` carries it, digested as a skill manifest writes it: `sha256:<hex>`. */
+async function fileDigest({
+  text,
+  blob,
+}: {
+  text?: string | undefined;
+  blob?: string | undefined;
+}): Promise<string> {
+  const bytes =
+    blob === undefined
+      ? new TextEncoder().encode(text ?? '')
+      : Uint8Array.from(atob(blob), (char) => char.charCodeAt(0));
+
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+
+  return `sha256:${[...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
+ * Each transform on what the one before it returned. The first gets the bytes
+ * as they arrived, so a transform that reads `raw` goes first.
+ */
+function inTurn(...transforms: ReadonlyArray<Transform>): Transform {
+  return async (message, raw) => {
+    let current: JsonObject | undefined = message;
+
+    for (const transform of transforms) {
+      current = current === undefined ? undefined : await transform(current, raw);
+    }
+
+    return current;
+  };
+}
+
+/** Notes who started each task a tool call starts, so only they can ask about it later. */
+function taskRecorder<P extends string>(
+  { route, principal }: Answered<P>,
+  context: ProxyContext<P>,
+): Transform {
+  return (message) =>
+    rewriteResult(message, async (result) => {
+      const task = STARTED_TASK.safeParse(result).data;
+
+      if (task !== undefined) {
+        const owner = {
+          server: context.options.server,
+          issuer: principal.issuer,
+          sub: principal.sub,
+          tool: route.name ?? '',
+        };
+
+        await context.tasks.set(task.taskId, owner, task.ttlMs);
+      }
+
+      return message;
+    });
+}
+
+/** Seals the state an answer asks the client to come back with, to this caller, this call and its approval. */
+function stateSealer<P extends string>(answered: Answered<P>, context: ProxyContext<P>): Transform {
+  return (message) =>
+    rewriteResult(message, async (result) => {
+      const asks = ASKS_AGAIN.safeParse(result).data;
+
+      if (asks === undefined) {
+        return message;
+      }
+
+      const resumed = answered.approvedBy === undefined ? asks : { ...asks, approvedBy: answered.approvedBy };
+
+      return { ...message, result: { ...result, requestState: await context.seal.seal(resumed, answered) } };
+    });
+}
+
+const COMPLETED_TASK = z.object({
+  result: z.object({ status: z.literal('completed'), result: PARSED_OBJECT }),
+});
+
+/** A finished task's result, screened against the tool that started it, as a direct answer would be. */
+function taskScreen<P extends string>(taskId: string, context: ProxyContext<P>): Transform {
+  return (message, raw) =>
+    rewriteResult(message, async (result) => {
+      const done = COMPLETED_TASK.safeParse(parseChecked(raw)).data;
+      const owner = done === undefined ? undefined : await context.tasks.get(taskId);
+
+      if (done === undefined || owner === undefined) {
+        return message;
+      }
+
+      const verbatim = JSON.stringify({ result: COMPLETED_TASK.parse(parseVerbatim(raw)).result.result });
+      const screened = screenAnswer(context, { tool: owner.tool, result: done.result.result, raw: verbatim });
+
+      return screened === 'pass'
+        ? message
+        : screened && { ...message, result: { ...result, result: screened } };
+    });
 }
 
 // The most a screened tool answer may hold.
@@ -123,7 +303,7 @@ function isJsonObject(value: unknown): value is JsonObject {
  * passed on: re-serializing would round any integer past 2^53. `raw` is the
  * message as it arrived, for a rewrite that must keep every digit.
  */
-type Transform = (message: JsonObject, raw: string) => JsonObject | undefined;
+type Transform = (message: JsonObject, raw: string) => Promise<JsonObject | undefined>;
 
 /** How one answer is rewritten, and what to say when it cannot be. */
 type Rewrite = {
@@ -146,10 +326,10 @@ function isScreenedAnswer(value: ParsedJson): value is z.infer<typeof SCREENED_A
  * none: an error reply and a notification pass untouched. `undefined` when it is
  * none of those, or its result is not an object.
  */
-function rewriteResult(
+async function rewriteResult(
   message: JsonObject,
-  rewrite: (result: JsonObject) => JsonObject | undefined,
-): JsonObject | undefined {
+  rewrite: (result: JsonObject) => JsonObject | undefined | Promise<JsonObject | undefined>,
+): Promise<JsonObject | undefined> {
   if (!('result' in message)) {
     return 'error' in message || 'method' in message ? message : undefined;
   }
@@ -163,8 +343,6 @@ function answerScreen(
   definitions: ReadonlyMap<string, Definition>,
   report: SecurityReport,
 ): Transform {
-  const definition = definitions.get(tool) ?? definitions.get(`tool:${tool}`) ?? {};
-
   return (message, raw) =>
     rewriteResult(message, () => {
       // Checked as written: a number the plain parse rounded would pass a bound
@@ -175,27 +353,48 @@ function answerScreen(
         return undefined;
       }
 
-      const screened = screenResult(tool, definition, checked.result);
-
-      if (screened.verdict === 'pass') {
+      // A task started, or a request for more input, is not the tool's answer yet.
+      if (NOT_YET.safeParse(checked.result).success) {
         return message;
       }
 
-      warn(`mcp-authz proxy: ${screened.warning}`);
-      report(outputScreened(tool, screened));
+      const screened = screenAnswer({ definitions, report }, { tool, result: checked.result, raw });
 
-      if (screened.verdict === 'withhold') {
-        return { ...message, result: screened.result };
-      }
-
-      const noticed = withNotice(raw, screened.notice);
-
-      return isJsonObject(noticed) ? noticed : undefined;
+      return screened === 'pass' ? message : screened && { ...message, result: screened };
     });
 }
 
+const NOT_YET = z.object({ resultType: z.enum(['task', 'input_required', 'upload_required']) });
+
+/**
+ * A tool's answer held to its definition: `pass`, or the result to send in
+ * its place. `raw` is a message whose `result` is the one screened, as it arrived.
+ */
+function screenAnswer(
+  { definitions, report }: { definitions: ReadonlyMap<string, Definition>; report: SecurityReport },
+  { tool, result, raw }: { tool: string; result: z.infer<typeof PARSED_OBJECT>; raw: string },
+): 'pass' | JsonObject | undefined {
+  const definition = definitions.get(tool) ?? definitions.get(`tool:${tool}`) ?? {};
+  const screened = screenResult(tool, definition, result);
+
+  if (screened.verdict === 'pass') {
+    return 'pass';
+  }
+
+  warn(`mcp-authz proxy: ${screened.warning}`);
+  report(outputScreened(tool, screened));
+
+  if (screened.verdict === 'withhold') {
+    return isJsonObject(screened.result) ? screened.result : undefined;
+  }
+
+  const noticed = withNotice(raw, screened.notice).result;
+
+  return isJsonObject(noticed) ? noticed : undefined;
+}
+
 /** A `server/discover` answer with its instructions held to the record. */
-function holdInstructions(message: JsonObject, record: UpstreamRecord): JsonObject | undefined {
+function holdInstructions(message: JsonObject, record: UpstreamRecord): Promise<JsonObject | undefined> {
   return rewriteResult(message, ({ instructions, ...result }) => {
     const kept = record.instructions(instructions);
 
@@ -226,7 +425,7 @@ async function filterJson(response: Response, rewrite: Rewrite): Promise<Respons
     return undefined;
   }
 
-  const filtered = isJsonObject(payload) ? rewrite.transform(payload, raw) : undefined;
+  const filtered = isJsonObject(payload) ? await rewrite.transform(payload, raw) : undefined;
 
   if (filtered === undefined) {
     return undefined;
@@ -308,7 +507,7 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
   // edge by at most three characters. The scan steps back that far and no more.
   const OVERLAP = 3;
 
-  const filterEvent = (block: string): string => {
+  const filterEvent = async (block: string): Promise<string> => {
     const { data, rest } = readFields(block);
 
     if (data.length === 0) {
@@ -325,7 +524,7 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
       )}`;
     }
 
-    const filtered = isJsonObject(payload) ? rewrite.transform(payload, data.join('\n')) : undefined;
+    const filtered = isJsonObject(payload) ? await rewrite.transform(payload, data.join('\n')) : undefined;
 
     if (filtered === payload) {
       return block;
@@ -336,7 +535,7 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
     return [...rest, `data: ${JSON.stringify(body)}`].join('\n');
   };
 
-  const drain = (controller: TransformStreamDefaultController<Uint8Array>): boolean => {
+  const drain = async (controller: TransformStreamDefaultController<Uint8Array>): Promise<boolean> => {
     for (;;) {
       const from = Math.max(0, scanned - OVERLAP);
       const found = EVENT_END.exec(buffered.slice(from));
@@ -365,12 +564,12 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
       buffered = buffered.slice(at + found[0].length);
       bufferedBytes -= consumed;
       scanned = 0;
-      controller.enqueue(encoder.encode(filterEvent(block) + found[0]));
+      controller.enqueue(encoder.encode((await filterEvent(block)) + found[0]));
     }
   };
 
   const stream = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
+    async transform(chunk, controller) {
       let text = decoder.decode(chunk, { stream: true });
 
       if (!started) {
@@ -387,7 +586,7 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
       buffered += text;
       bufferedBytes += encoder.encode(text).length;
 
-      if (drain(controller)) {
+      if (await drain(controller)) {
         return;
       }
 
@@ -404,7 +603,7 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
       bufferedBytes = 0;
       controller.terminate();
     },
-    flush(controller) {
+    async flush(controller) {
       buffered += decoder.decode();
 
       if (buffered.trim().length === 0) {
@@ -417,7 +616,7 @@ function filterEventStream(response: Response, rewrite: Rewrite): Response {
             ? `event: message\ndata: ${JSON.stringify(
                 unfilterableBody(`${method} sent an event over ${maxEventBytes} bytes`, id),
               )}\n\n`
-            : filterEvent(buffered),
+            : await filterEvent(buffered),
         ),
       );
     },

@@ -153,6 +153,20 @@ describe('compile', () => {
     expect(policy.decide(DANA, 'cases', 'get_case').effect).toBe('allow');
   });
 
+  it('reads a contract as the .schema.json mcp-contract wrote', async () => {
+    const schema = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      'x-mcp-contract-tools': CONTRACT,
+    };
+
+    const policy = await compiled(SPEC, { cases: schema });
+
+    expect(policy.decide(DANA, 'cases', 'get_case').effect).toBe('allow');
+    await expect(compiled(SPEC, { cases: { 'x-mcp-contract-tools': { get_case: 'yes' } } })).rejects.toThrow(
+      'the record for "get_case" is not a definition',
+    );
+  });
+
   it('fails on a priced server without a contract, and a price the contract never recorded', async () => {
     expect(await diagnosticsFor(SPEC, {})).toContain('no-contract');
 

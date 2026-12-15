@@ -29,5 +29,7 @@ def scopes_for_capability(
         key = f"prompt:{name}"
     elif method == "resources/read":
         key = f"resource:{name}"
+    elif method == "skills/get":
+        key = f"skill:{name}"
     required = capability_scopes.get(key, baseline) if key else baseline
     return [required] if isinstance(required, str) else list(required)

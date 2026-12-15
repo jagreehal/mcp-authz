@@ -7,6 +7,10 @@ import type { Definition } from 'mcp-contract';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import type { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+
+// A skill is priced with a permission or false: it is read, never run, so nothing waits for approval.
+const SKILL_PRICE = z.union([z.string().min(1), z.literal(false)]);
 
 /**
  * What a caller can reach, read from the server rather than from your notes.
@@ -93,9 +97,12 @@ export async function compileFlat({
   const tools: Record<string, CapabilityEntry> = {};
   const prompts: Record<string, CapabilityEntry> = {};
   const resources: Record<string, CapabilityEntry> = {};
+  const skills: Record<string, string | false> = {};
 
   for (const [label, entry] of Object.entries(permissions)) {
-    if (label.startsWith('prompt:')) {
+    if (label.startsWith('skill:')) {
+      skills[label.slice('skill:'.length)] = SKILL_PRICE.parse(entry);
+    } else if (label.startsWith('prompt:')) {
       prompts[label.slice('prompt:'.length)] = entry;
     } else if (label.startsWith('resource:')) {
       resources[label.slice('resource:'.length)] = entry;
@@ -104,7 +111,7 @@ export async function compileFlat({
     }
   }
 
-  const priced: ServerSpec = { tools, prompts, resources };
+  const priced: ServerSpec = { tools, prompts, resources, skills };
   const { document } = policy;
   const spec: PolicySpec = { roles: document.roles, rules: document.rules, servers: { [server]: priced } };
 

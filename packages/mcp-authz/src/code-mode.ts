@@ -346,7 +346,20 @@ function byServer(tools: ReadonlyArray<{ name: string }>): Run['tools'] {
 }
 
 /** The value a tool call gives a script: its structured content, or its text. */
+/** Results that are not the tool's answer yet: a script has no one to ask and nothing to poll with. */
+const NOT_YET = z.object({ resultType: z.enum(['task', 'input_required', 'upload_required']) });
+
 function valueOf(result: ParsedJson | undefined): ParsedJson {
+  const pending = NOT_YET.safeParse(result).data;
+
+  if (pending !== undefined) {
+    throw new Error(
+      pending.resultType === 'task'
+        ? 'The tool started a task. Call it directly to follow the task.'
+        : 'The tool needs input from the person. Call it directly to answer.',
+    );
+  }
+
   const parsed = CALL_RESULT.safeParse(result).data;
 
   const text = (parsed?.content ?? [])

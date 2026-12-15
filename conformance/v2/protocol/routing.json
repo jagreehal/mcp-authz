@@ -145,6 +145,44 @@
         "params": { "name": "mutate", "arguments": {} }
       },
       "expected": { "kind": "legacy" }
+    },
+    {
+      "name": "a task is named by its id",
+      "headers": { "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tasks/get", "Mcp-Name": "task-7f3a" },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tasks/get",
+        "params": {
+          "taskId": "task-7f3a",
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expected": { "kind": "modern", "method": "tasks/get", "name": "task-7f3a" }
+    },
+    {
+      "name": "a task id that disagrees with Mcp-Name",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tasks/get",
+        "Mcp-Name": "task-other"
+      },
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tasks/get",
+        "params": {
+          "taskId": "task-7f3a",
+          "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+          }
+        }
+      },
+      "expected": { "kind": "reject", "code": -32020 }
     }
   ]
 }

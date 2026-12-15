@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { recordFrom } from './index';
+import { definitionsFrom, recordFrom } from './index';
 
 describe('recordFrom', () => {
   it('reads the record from a parsed schema file', () => {
@@ -22,5 +22,21 @@ describe('recordFrom', () => {
     expect(() => recordFrom({ 'x-mcp-contract-tools': { get_case: 'yes' } })).toThrow(
       'the record for "get_case" is not a definition',
     );
+  });
+});
+
+describe('definitionsFrom', () => {
+  const tool = { name: 'get_case', inputSchema: { type: 'object' } };
+
+  it('reads a schema file or the definitions themselves', () => {
+    expect(definitionsFrom({ 'x-mcp-contract-tools': { get_case: tool } })).toEqual(
+      new Map([['get_case', tool]]),
+    );
+    expect(definitionsFrom({ get_case: tool })).toEqual(new Map([['get_case', tool]]));
+  });
+
+  it('checks every definition in either form', () => {
+    expect(() => definitionsFrom({ version: 1 })).toThrow('the record for "version" is not a definition');
+    expect(() => definitionsFrom('cases')).toThrow('no "x-mcp-contract-tools" record in it');
   });
 });

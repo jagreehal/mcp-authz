@@ -12,6 +12,7 @@ import { createPortal } from './portal';
 import { authenticatorFor, createMcpProxy } from './proxy';
 import type { McpProxyOptions } from './proxy';
 import type { ApprovalSink, AuditSink } from './tools';
+import type { TaskStore } from './proxy-tasks';
 
 /**
  * Where a deployment runs, who signs in and which servers it fronts: the half
@@ -125,7 +126,7 @@ export type DeploymentConfig = {
   url: Setting;
   /** Defaults to 8000. */
   port?: number;
-  /** The policy document, relative to this file. Defaults to `mcp-authz.policy.json`. */
+  /** The policy document, relative to this file. Defaults to `mcp-authz.policy.ts`, or `mcp-authz.policy.json` when there is no `.ts`. */
   policy?: string;
   /** The contracts directory, relative to this file. Defaults to `contracts`. */
   contracts?: string;
@@ -141,6 +142,12 @@ export type DeploymentConfig = {
    * each call priced and audited. Implies the portal's `server__name` names.
    */
   codeMode?: CodeModeOptions;
+  /**
+   * Signs the `requestState` a client holds while a call waits for input, at
+   * least 32 characters. Set it when more than one instance serves the
+   * deployment, so any of them can resume a call another started.
+   */
+  requestStateKey?: EnvRef;
 };
 
 const ENV_REF = z.strictObject({ $env: z.string() });
@@ -200,6 +207,7 @@ export const DEPLOYMENT_CONFIG: z.ZodType<DeploymentConfig> = z.strictObject({
   audit: z.enum(['console', 'off']).optional(),
   emitter: z.string().optional(),
   codeMode: z.strictObject({ timeoutMs: z.number().optional(), maxCalls: z.number().optional() }).optional(),
+  requestStateKey: ENV_REF.optional(),
 });
 
 /** Identity, for the types: a config file default-exports `defineConfig({...})`. */
@@ -217,6 +225,7 @@ function isRef(value: Setting | boolean | number | undefined): value is EnvRef {
 function envNames(config: DeploymentConfig): Array<string> {
   const settings: Array<Field> = [
     config.url,
+    config.requestStateKey,
     ...Object.values(config.login),
     ...Object.entries(config.servers).flatMap(([name, server]) =>
       serverFields(name, server).map(([, value]) => value),
@@ -329,6 +338,8 @@ export type FromConfigOptions<P extends string = string> = {
   upstreamFetch?: typeof globalThis.fetch;
   /** Told the deployment's warnings, such as a priced server it does not front. Errors throw instead. */
   onWarnings?: (warnings: ReadonlyArray<Diagnostic>) => void;
+  /** Who started each task. Defaults to memory: share one store when more than one instance serves the deployment. */
+  tasks?: TaskStore;
 };
 
 /**
@@ -339,7 +350,7 @@ export type FromConfigOptions<P extends string = string> = {
 export async function fromConfig<P extends string>(
   options: FromConfigOptions<P>,
 ): Promise<(request: Request) => Promise<Response>> {
-  const { config, compiled, onApproval } = options;
+  const { config, compiled } = options;
 
   const diagnostics = validateDeployment({ config, compiled, env: options.env });
   const problems = diagnostics.filter((diagnostic) => diagnostic.severity === 'error');
@@ -353,19 +364,7 @@ export async function fromConfig<P extends string>(
   const read = resolver(options.env);
   const resourceServerUrl = new URL(read(config.url));
   const login = await loginOf(config.login, read, resourceServerUrl);
-  const shared: Omit<McpProxyOptions<P>, 'server' | 'upstream'> = { resourceServerUrl, ...login, compiled };
-
-  if (onApproval !== undefined) {
-    shared.onApproval = onApproval;
-  }
-
-  if (config.audit !== 'off') {
-    shared.onAudit = consoleAudit;
-  }
-
-  if (config.emitter !== undefined) {
-    shared.emitter = config.emitter;
-  }
+  const shared = sharedOptions(options, { resourceServerUrl, ...login, compiled }, read);
 
   // Each server behind its own proxy, with its own credential: one upstream's key never reaches another.
   const proxies = Object.fromEntries(
@@ -395,6 +394,37 @@ export async function fromConfig<P extends string>(
   const portal = createPortal({ servers: proxies, compiled, authenticate });
 
   return config.codeMode === undefined ? portal : withCodeMode(portal, authenticate, config.codeMode);
+}
+
+/** What every server's proxy shares: the login, the policy, and the deployment-wide settings. */
+function sharedOptions<P extends string>(
+  { config, onApproval, tasks }: FromConfigOptions<P>,
+  base: Omit<McpProxyOptions<P>, 'server' | 'upstream'>,
+  read: (setting: Setting) => string,
+): Omit<McpProxyOptions<P>, 'server' | 'upstream'> {
+  const shared = { ...base };
+
+  if (onApproval !== undefined) {
+    shared.onApproval = onApproval;
+  }
+
+  if (config.audit !== 'off') {
+    shared.onAudit = consoleAudit;
+  }
+
+  if (config.emitter !== undefined) {
+    shared.emitter = config.emitter;
+  }
+
+  if (config.requestStateKey !== undefined) {
+    shared.requestStateKey = read(config.requestStateKey);
+  }
+
+  if (tasks !== undefined) {
+    shared.tasks = tasks;
+  }
+
+  return shared;
 }
 
 /** What the proxy forwards with: the service credential, or each caller's exchanged token. */
@@ -604,6 +634,7 @@ function settingsOf(config: DeploymentConfig): Map<string, string> {
     ['codeMode', config.codeMode !== undefined],
     ['codeMode.timeoutMs', config.codeMode?.timeoutMs],
     ['codeMode.maxCalls', config.codeMode?.maxCalls],
+    ['requestStateKey', config.requestStateKey],
     ...Object.entries(config.login).map(([key, value]): [string, Field] => [`login.${key}`, value]),
     ...Object.entries(config.servers).flatMap(([name, server]) => serverFields(name, server)),
   ];

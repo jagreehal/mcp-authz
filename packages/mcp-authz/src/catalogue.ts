@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { skillLabel } from 'mcp-contract';
 import type { ListedItem } from 'mcp-contract';
 import { capabilityLabel } from './ladder';
 import type { Principal } from './policy';
@@ -59,6 +60,7 @@ const LISTING_FIELDS = {
   'prompts/list': 'prompts',
   'resources/list': 'resources',
   'resources/templates/list': 'resourceTemplates',
+  'skills/list': 'skills',
 } as const;
 
 type ListingMethod = keyof typeof LISTING_FIELDS;
@@ -70,20 +72,29 @@ const LISTING_KINDS = {
   resourceTemplates: 'resource',
 } as const;
 
+// A skill is listed by URI and frontmatter rather than by name.
+const SKILL_ENTRY = z.looseObject({ uri: z.string() });
+
 /** A listing result: only the field a method lists is read, and the rest passes through. */
 export type ListingResult = {
   tools?: unknown;
   prompts?: unknown;
   resources?: unknown;
   resourceTemplates?: unknown;
+  skills?: unknown;
 };
 
 const ITEMS = z.array(z.unknown());
 const LISTED = z.looseObject({ name: z.string() });
+const OBJECT = z.record(z.string(), z.unknown());
 
 /** Checked, not parsed: the item kept is the one forwarded, and a parsed copy drops a key named `__proto__`. */
-function isListed(item: unknown): item is Named & ListedItem {
+function isNamed(item: unknown): item is Named & ListedItem {
   return LISTED.safeParse(item).success;
+}
+
+function isListed(item: unknown): item is ListedItem {
+  return OBJECT.safeParse(item).success;
 }
 
 /**
@@ -94,21 +105,27 @@ function isListed(item: unknown): item is Named & ListedItem {
 function keptItems(
   method: ListingMethod,
   result: ListingResult,
-  keep: (label: string, item: Named & ListedItem) => boolean,
+  keep: (label: string, item: ListedItem) => boolean,
 ): Array<unknown> | undefined {
   const field = LISTING_FIELDS[method];
   const items = ITEMS.safeParse(result[field]).data;
 
-  return items?.filter(
-    (item) => isListed(item) && keep(capabilityLabel(LISTING_KINDS[field], item.name), item),
-  );
+  return items?.filter((item) => {
+    if (field === 'skills') {
+      const skill = SKILL_ENTRY.safeParse(item);
+
+      return skill.success && isListed(item) && keep(skillLabel(skill.data), item);
+    }
+
+    return isNamed(item) && keep(capabilityLabel(LISTING_KINDS[field], item.name), item);
+  });
 }
 
 /** A listing with the items `keep` refuses taken out, judged by the label the gate gives each. */
 export function retainListed<R extends ListingResult>(
   method: ListingMethod,
   result: R,
-  keep: (label: string, item: Named & ListedItem) => boolean,
+  keep: (label: string, item: ListedItem) => boolean,
 ): R {
   const kept = keptItems(method, result, keep);
 

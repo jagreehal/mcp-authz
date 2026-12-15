@@ -503,8 +503,10 @@ the in-process seams do not have to:
   can read it as two different requests, and the one this priced might not be
   the one the upstream runs
 - only methods it knows how to price are forwarded: `server/discover`, `ping`,
-  the four listings, `tools/call`, `prompts/get`, `resources/read`,
-  `completion/complete` and `subscriptions/listen`, plus the
+  the five listings (`skills/list` among them), `tools/call`, `prompts/get`,
+  `resources/read`, `skills/get`, `resources/directory/read`, `tasks/get`,
+  `tasks/update`, `tasks/cancel`, `completion/complete` and
+  `subscriptions/listen`, plus the
   `notifications/cancelled` and `notifications/progress` notifications. Anything
   else is answered `-32601` here and never reaches the upstream
 - an invocation the policy does not price, or prices `false`, is refused, so a
@@ -587,6 +589,36 @@ business, not something to guess from the order of a map. A resource the policy
 prices `false`, or leaves unassigned, closes every URI it covers, whatever else
 covers it too. A priced resource recorded with no URI fails at construction
 rather than at the first read.
+
+### Skills, tasks and calls that need more input
+
+A policy prices a skill by name, under `servers.<name>.skills`, with a
+permission or `false`; an approval on one is refused, since a skill is read file
+by file. The price covers `skills/get`, `resources/directory/read` and every
+`resources/read` under the skill's folder, and a path with a `..` segment,
+written out or percent-encoded, is covered by nothing. Inside a skill's folder
+the skill alone decides, and the resources a skills server also lists there need
+no price of their own. `skills/list` is filtered per caller like any listing, and
+each file read is held to the digest its skill's record lists: another content
+is answered `-32010` in place of the file.
+
+A `tools/call` that starts a task notes who started it, for the task's `ttlMs`
+(an hour without one, a day at most). `tasks/get`, `tasks/update`,
+`tasks/cancel` and a `subscriptions/listen` naming `taskIds` reach a task only
+for that person, on this server, while they may still call the tool that started
+it; anyone else's task is answered `-32602` `no task` without asking the
+upstream. A finished task's result is screened as the tool's own answer would
+be. The record lives in this process unless you pass `tasks=`, a
+`mcp_authz.proxy.TaskStore` every instance shares.
+
+A `tools/call` answered `input_required` or `upload_required`, or with any
+`requestState`, goes back to the client with that state sealed to the caller,
+the call's params and any approval already given (HS256, 30 minutes). The retry
+is opened before it is forwarded: a state from another caller, for other
+arguments or written by the client is refused with `400` `-32602`, and the
+upstream gets back only the state it issued. The approver is not asked again on
+a retry. Pass `request_state_key=` (at least 32 characters) so every instance
+opens what another sealed; without one, a key is made at start-up.
 
 ### Approval
 

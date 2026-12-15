@@ -56,9 +56,16 @@ const LISTED = {
   'prompts/list': { key: 'prompts', prefixed: true },
   'resources/list': { key: 'resources', prefixed: false },
   'resources/templates/list': { key: 'resourceTemplates', prefixed: false },
+  'skills/list': { key: 'skills', prefixed: false },
 } as const;
 
-const LISTING_METHOD = z.enum(['tools/list', 'prompts/list', 'resources/list', 'resources/templates/list']);
+const LISTING_METHOD = z.enum([
+  'tools/list',
+  'prompts/list',
+  'resources/list',
+  'resources/templates/list',
+  'skills/list',
+]);
 
 type Listed = (typeof LISTED)[keyof typeof LISTED];
 
@@ -272,18 +279,80 @@ function serversFor(portal: Portal, uri: string): Array<string> {
 
 /** A URI goes to the one server that records it. Two claiming it is refused: neither can be trusted over the other. */
 async function byUri(portal: Portal, call: Call, uris: ReadonlyArray<string>): Promise<Response> {
-  const owners = [...new Set(uris.flatMap((uri) => serversFor(portal, uri)))];
-  const handler = owners.length === 1 ? portal.servers[owners[0] ?? ''] : undefined;
+  return toOwner(portal, call, {
+    asked: uris,
+    owners: uris.flatMap((uri) => serversFor(portal, uri)),
+    // A read names its URI in Mcp-Name; a skill, a folder, a completion or a subscription names none.
+    name: call.method === 'resources/read' ? uris[0] : undefined,
+  });
+}
+
+/** The one server that owns everything a request names, or a refusal that says why there is not one. */
+async function toOwner(
+  portal: Portal,
+  call: Call,
+  {
+    asked,
+    owners,
+    name,
+  }: { asked: ReadonlyArray<string>; owners: ReadonlyArray<string>; name: string | undefined },
+): Promise<Response> {
+  const servers = [...new Set(owners)];
+  const handler = servers.length === 1 ? portal.servers[servers[0] ?? ''] : undefined;
 
   if (handler === undefined) {
     const why =
-      owners.length === 0 ? 'no server here records it' : `it is recorded by ${owners.join(' and ')}`;
+      servers.length === 0 ? 'no server here records it' : `it is recorded by ${servers.join(' and ')}`;
 
-    return rpcError(call.id, -32_602, `Refused ${uris.join(', ')}: ${why}.`);
+    return rpcError(call.id, -32_602, `Refused ${asked.join(', ')}: ${why}.`);
   }
 
-  // A read names its URI in Mcp-Name; a completion or a subscription names none.
-  return handler(forwarded(call, call.message, call.method === 'resources/read' ? uris[0] : undefined));
+  return handler(forwarded(call, call.message, name));
+}
+
+const TASK = z.object({ taskId: z.string() }).loose();
+
+/**
+ * The server that started a task for this caller. Each proxy answers only
+ * for the tasks its caller started on it, so the one that answers `tasks/get`
+ * is the owner; the others refuse without asking their upstream.
+ */
+async function taskOwner(portal: Portal, call: Call, taskId: string): Promise<string | undefined> {
+  const probe = { jsonrpc: '2.0', id: call.id, method: 'tasks/get', params: { taskId } };
+  const servers = Object.keys(portal.servers);
+
+  const answers = await Promise.all(
+    servers.map(async (server) => {
+      const response = await ask(portal, server, forwarded(call, probe, taskId));
+
+      return response?.ok === true && (await resultOf(response)) !== undefined;
+    }),
+  );
+
+  return servers.find((_server, index) => answers[index] === true);
+}
+
+/** A request about tasks, and the resources it subscribes to, to the one server that holds them all. */
+async function byTask(
+  portal: Portal,
+  call: Call,
+  { taskIds, uris }: { taskIds: ReadonlyArray<string>; uris: ReadonlyArray<string> },
+): Promise<Response> {
+  const tasks = await Promise.all(taskIds.map((taskId) => taskOwner(portal, call, taskId)));
+
+  if (tasks.includes(undefined)) {
+    return rpcError(
+      call.id,
+      -32_602,
+      `Invalid params: no task '${taskIds[tasks.indexOf(undefined)] ?? ''}'.`,
+    );
+  }
+
+  return toOwner(portal, call, {
+    asked: [...taskIds, ...uris],
+    owners: [...tasks.flatMap((owner) => owner ?? []), ...uris.flatMap((uri) => serversFor(portal, uri))],
+    name: call.method.startsWith('tasks/') ? taskIds[0] : undefined,
+  });
 }
 
 const COMPLETION = z
@@ -291,7 +360,15 @@ const COMPLETION = z
   .loose();
 
 const SUBSCRIPTION = z
-  .object({ resourceSubscriptions: z.array(z.object({ uri: z.string() }).loose()).optional() })
+  .object({
+    notifications: z
+      .object({
+        resourceSubscriptions: z.array(z.string()).optional(),
+        taskIds: z.array(z.string()).optional(),
+      })
+      .loose()
+      .optional(),
+  })
   .loose();
 
 /** A prompt completion names its prompt inside `ref`, so the name is rewritten there. */
@@ -325,6 +402,37 @@ async function broadcast(portal: Portal, call: Call): Promise<Response> {
   return new Response(null, { status: 202 });
 }
 
+type Route = (portal: Portal, call: Call) => Promise<Response>;
+
+const byParamUri: Route = (portal, call) =>
+  byUri(portal, call, [PARAMS.parse(call.message['params'] ?? {}).uri ?? '']);
+
+const byTaskId: Route = (portal, call) =>
+  byTask(portal, call, { taskIds: [TASK.parse(call.message['params'] ?? {}).taskId], uris: [] });
+
+const listen: Route = (portal, call) => {
+  const { notifications } = SUBSCRIPTION.parse(call.message['params'] ?? {});
+  const uris = notifications?.resourceSubscriptions ?? [];
+  const taskIds = notifications?.taskIds ?? [];
+
+  return taskIds.length === 0 ? byUri(portal, call, uris) : byTask(portal, call, { taskIds, uris });
+};
+
+/** Where each method goes, besides listings and notifications. */
+const ROUTES = new Map<string, Route>([
+  ['server/discover', discover],
+  ['tools/call', byName],
+  ['prompts/get', byName],
+  ['resources/read', byParamUri],
+  ['resources/directory/read', byParamUri],
+  ['skills/get', byParamUri],
+  ['tasks/get', byTaskId],
+  ['tasks/update', byTaskId],
+  ['tasks/cancel', byTaskId],
+  ['completion/complete', completion],
+  ['subscriptions/listen', listen],
+]);
+
 function route(portal: Portal, call: Call): Promise<Response> {
   const listed = LISTING_METHOD.safeParse(call.method);
 
@@ -332,40 +440,15 @@ function route(portal: Portal, call: Call): Promise<Response> {
     return listing(portal, call, LISTED[listed.data]);
   }
 
-  switch (call.method) {
-    case 'server/discover': {
-      return discover(portal, call);
-    }
+  const routed = ROUTES.get(call.method);
 
-    case 'tools/call':
-    case 'prompts/get': {
-      return byName(portal, call);
-    }
-
-    case 'resources/read': {
-      return byUri(portal, call, [PARAMS.parse(call.message['params'] ?? {}).uri ?? '']);
-    }
-
-    case 'completion/complete': {
-      return completion(portal, call);
-    }
-
-    case 'subscriptions/listen': {
-      const uris = SUBSCRIPTION.parse(call.message['params'] ?? {}).resourceSubscriptions ?? [];
-
-      return byUri(
-        portal,
-        call,
-        uris.map((entry) => entry.uri),
-      );
-    }
-
-    default: {
-      return call.method.startsWith('notifications/')
-        ? broadcast(portal, call)
-        : portal.first(forwarded(call, call.message));
-    }
+  if (routed !== undefined) {
+    return routed(portal, call);
   }
+
+  return call.method.startsWith('notifications/')
+    ? broadcast(portal, call)
+    : portal.first(forwarded(call, call.message));
 }
 
 export function createPortal(options: PortalOptions): Handler {

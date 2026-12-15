@@ -553,3 +553,102 @@ describe('tool names outside ASCII', () => {
     expect(reached).toEqual([{ header: expect.stringMatching(/^=\?base64\?.+\?=$/u), name: '検索' }]);
   });
 });
+
+describe('tasks and skills behind a portal', () => {
+  const MESSAGE = z.looseObject({
+    method: z.string(),
+    params: z.looseObject({ taskId: z.string().optional(), uri: z.string().optional() }),
+  });
+
+  const REFUNDS = {
+    uri: 'skill://refunds/SKILL.md',
+    frontmatter: { name: 'refunds', description: 'Refund a payment.' },
+    resources: [{ uri: 'skill://refunds/SKILL.md', digest: `sha256:${'0'.repeat(64)}`, size: 10 }],
+  };
+
+  /** A server that knows one task and lists one skill, and says which requests reached it. */
+  const fake =
+    (name: string, owns: { task: string; skill: string }, asked: Array<string>): Handler =>
+    async (request) => {
+      const { method, params } = MESSAGE.parse(await request.json());
+
+      asked.push(`${name} ${method}`);
+
+      if (method === 'skills/list') {
+        return answering({ skills: [{ uri: owns.skill }] })();
+      }
+
+      if (method === 'skills/get') {
+        return answering({ skill: { uri: params.uri ?? '' } })();
+      }
+
+      return params.taskId === owns.task
+        ? answering(method === 'tasks/get' ? { taskId: owns.task, status: 'working' } : {})()
+        : Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32_602, message: 'Invalid params: no task.' },
+          });
+    };
+
+  async function portalOverFakes() {
+    const asked: Array<string> = [];
+
+    const compiled = await compileOrThrow({
+      policy: definePolicy({
+        ...SPEC,
+        servers: {
+          ...SPEC.servers,
+          billing: { ...SPEC.servers?.['billing'], skills: { refunds: 'cases:read' } },
+        },
+      }),
+      contracts: { cases: recorded(), billing: { ...billingContract(), 'skill:refunds': REFUNDS } },
+    });
+
+    const handler = createPortal({
+      servers: {
+        cases: fake('cases', { task: 'task-c', skill: 'skill://triage/SKILL.md' }, asked),
+        billing: fake('billing', { task: 'task-b', skill: REFUNDS.uri }, asked),
+      },
+      compiled,
+      authenticate: async () => ({ token: 'caller', clientId: 'claude', scopes: ['mcp'] }),
+    });
+
+    return { handler, asked };
+  }
+
+  it('sends a task request to the server that started the task, and to no other', async ({ task }) => {
+    story.init(task, { tags: ['portal', 'tasks'], covers: ['src/portal.ts'] });
+    const { handler, asked } = await portalOverFakes();
+
+    story.when('the caller cancels a task that billing started');
+    const cancel = await handler(await rpc('tasks/cancel', { taskId: 'task-b' }, { name: 'task-b' }));
+
+    story.then('only billing receives the cancel');
+    expect(await cancel.json()).toMatchObject({ result: {} });
+    expect(asked.filter((line) => line.endsWith('tasks/cancel'))).toEqual(['billing tasks/cancel']);
+
+    story.and('a task no server started is refused');
+    const unknown = await handler(await rpc('tasks/get', { taskId: 'task-x' }, { name: 'task-x' }));
+    expect(await unknown.json()).toMatchObject({ error: { code: -32_602 } });
+  });
+
+  it('lists every server skills together, and sends a skill to the server that recorded it', async ({
+    task,
+  }) => {
+    story.init(task, { tags: ['portal', 'skills'], covers: ['src/portal.ts'] });
+    const { handler, asked } = await portalOverFakes();
+
+    const listed = z
+      .object({ result: z.object({ skills: z.array(z.object({ uri: z.string() })) }) })
+      .parse(await (await handler(await rpc('skills/list', {}))).json());
+
+    expect(listed.result.skills.map((skill) => skill.uri).toSorted()).toEqual([
+      'skill://refunds/SKILL.md',
+      'skill://triage/SKILL.md',
+    ]);
+
+    await handler(await rpc('skills/get', { uri: REFUNDS.uri }));
+    expect(asked.at(-1)).toBe('billing skills/get');
+  });
+});

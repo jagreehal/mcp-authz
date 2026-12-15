@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseJsonc, recordAt } from 'mcp-contract';
-import type { Definition } from 'mcp-contract';
+import type { Definition, Json } from 'mcp-contract';
 import { z } from 'zod';
 import { compile } from './compile';
 import type { CompiledPolicy, CompileResult, Contract, Contracts, Diagnostic } from './compile';
@@ -17,9 +25,10 @@ import type { AccessDiff } from './diff';
 import { formatDiff } from './diff-report';
 import { runPolicyTests } from './policy-tests';
 import type { PolicyTestResult } from './policy-tests';
-import { definePolicy } from './policy';
-import type { Identity, MatchedRule, Policy, PolicySpec } from './policy';
+import { parsePolicy } from './policy';
+import type { Identity, MatchedRule, Policy } from './policy';
 import { VERIFIED_CLAIMS } from './identity';
+import { anObject } from './shapes';
 
 /**
  * Questions a policy cannot answer by being read.
@@ -352,32 +361,68 @@ async function compileBase(base: string, path: string, flags: Flags): Promise<Co
     return compileAt(base, flags['base-contracts']);
   }
 
-  if (!/\.jsonc?$/u.test(path)) {
+  const checkout = mkdtempSync(join(tmpdir(), 'mcp-authz-base-'));
+
+  // A module imports mcp-authz from the project, so its copy sits beside it, under a name nothing else uses.
+  const policyFile = /\.jsonc?$/u.test(path)
+    ? join(checkout, basename(path))
+    : join(dirname(path), `.${basename(checkout)}-${basename(path)}`);
+
+  try {
+    writeFileSync(policyFile, policyAt(base, path));
+
+    const servers = [...(await loadPolicy(policyFile)).servers.keys()];
+    const recorded = flags.contracts ?? join(dirname(path), 'contracts');
+
+    return await compileAt(
+      policyFile,
+      contractsAt(base, { servers, recorded, into: join(checkout, 'contracts') }),
+    );
+  } finally {
+    rmSync(checkout, { recursive: true, force: true });
+    rmSync(policyFile, { force: true });
+  }
+}
+
+/**
+ * The policy file as it was at `ref`. Only that file comes out of git, so a
+ * module that imports anything but mcp-authz and Node is refused: its imports
+ * would load as they are now, and the diff would compare the old policy
+ * against today's roles.
+ */
+function policyAt(ref: string, path: string): string {
+  const text = gitShow(ref, path);
+
+  const local = [...text.matchAll(/(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/gu)]
+    .map(([, specifier = '']) => specifier)
+    .find((specifier) => !/^(?:mcp-authz(?:\/|$)|node:)/u.test(specifier));
+
+  if (local !== undefined) {
     throw new Error(
-      `diff --base <ref> reads a .json or .jsonc policy from git; for a module, pass --base a file. ${base} is not a file either.`,
+      `${path} imports ${local}, which diff --base <ref> cannot read as it was at ${ref}. Check the base out and pass --base the file.`,
     );
   }
 
-  const checkout = mkdtempSync(join(tmpdir(), 'mcp-authz-base-'));
-  const policyFile = join(checkout, basename(path));
+  return text;
+}
 
-  writeFileSync(policyFile, gitShow(base, path));
+/** Each server's contract as it was at `base`, copied out of git into `into`. */
+function contractsAt(
+  base: string,
+  { servers, recorded, into }: { servers: ReadonlyArray<string>; recorded: string; into: string },
+): string {
+  mkdirSync(into);
 
-  const contracts = join(checkout, 'contracts');
-  const contractsAt = flags.contracts ?? join(dirname(path), 'contracts');
-
-  mkdirSync(contracts);
-
-  for (const server of (await loadPolicy(policyFile)).servers.keys()) {
-    const file = join(contractsAt, `${server}.schema.json`);
+  for (const server of servers) {
+    const file = join(recorded, `${server}.schema.json`);
 
     // A contract the base never had is the compiler's to report.
     if (existsAt(base, file)) {
-      writeFileSync(join(contracts, `${server}.schema.json`), gitShow(base, file));
+      writeFileSync(join(into, `${server}.schema.json`), gitShow(base, file));
     }
   }
 
-  return compileAt(policyFile, contracts);
+  return into;
 }
 
 function gitShow(ref: string, file: string): string {
@@ -438,13 +483,18 @@ async function configModule(path: string) {
   return loaded.data.default;
 }
 
+/** `mcp-authz.policy.ts` when there is one, else the JSON document. */
+function defaultPolicy(dir: string): string {
+  return existsSync(join(dir, 'mcp-authz.policy.ts')) ? 'mcp-authz.policy.ts' : 'mcp-authz.policy.json';
+}
+
 async function serveCommand(path: string | undefined): Promise<number> {
   const at = findConfig(path);
   const config = await loadConfig(at);
   const base = dirname(at);
 
   const result = await compileAt(
-    join(base, config.policy ?? 'mcp-authz.policy.json'),
+    join(base, config.policy ?? defaultPolicy(base)),
     join(base, config.contracts ?? 'contracts'),
   );
 
@@ -483,9 +533,6 @@ function refuse(message: string): number {
   return 1;
 }
 
-// definePolicy checks every field itself, with messages that name the field, so this only names the type.
-const POLICY_SPEC = z.custom<PolicySpec>();
-
 /** A definePolicy() result: a function carrying the document it was made from. */
 function isPolicy(value: unknown): value is Policy {
   return typeof value === 'function' && 'document' in value && 'analysis' in value;
@@ -493,10 +540,16 @@ function isPolicy(value: unknown): value is Policy {
 
 const POLICY_MODULE = z.object({ default: z.unknown() });
 
+/** An object, which parsePolicy checks field by field: a module's document may leave a field undefined. */
+const DOCUMENT_EXPORT = z.custom<Json>(
+  (value) => anObject.safeParse(value).success,
+  'The default export must be a policy document.',
+);
+
 /** A JSON or JSONC document, or a module whose default export is one, or a definePolicy() result. */
 export async function loadPolicy(path: string): Promise<Policy> {
   if (/\.jsonc?$/u.test(path)) {
-    return definePolicy(POLICY_SPEC.parse(parseJsonc(readFileSync(path, 'utf8'))));
+    return parsePolicy(parseJsonc(readFileSync(path, 'utf8')));
   }
 
   const loaded = POLICY_MODULE.safeParse(await import(pathToFileURL(resolve(path)).href));
@@ -507,7 +560,7 @@ export async function loadPolicy(path: string): Promise<Policy> {
 
   const exported = loaded.data.default;
 
-  return isPolicy(exported) ? exported : definePolicy(POLICY_SPEC.parse(exported));
+  return isPolicy(exported) ? exported : parsePolicy(DOCUMENT_EXPORT.parse(exported));
 }
 
 /** Each priced server's record, from `<dir>/<server>.schema.json`. A missing one is the compiler's to report. */

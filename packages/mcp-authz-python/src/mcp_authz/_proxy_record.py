@@ -8,20 +8,28 @@ upstream's own listings against it, and remembers for a while what it saw.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 
+from ._proxy_wire import Refused
 from .canonical_json import Json
 from .compile import INSTRUCTIONS, Contract
-from .definitions import changed_fields, definition_of, schema_error, strings_in, suspicious
+from .definitions import changed_fields, definition_of, schema_error, skill_label, strings_in, suspicious
 
 LISTING_FIELDS = {
     "tools/list": "tools",
     "prompts/list": "prompts",
     "resources/list": "resources",
     "resources/templates/list": "resourceTemplates",
+    "skills/list": "skills",
 }
+
+#: Results that are not the tool's answer yet: a task started, or a request for more input.
+NOT_YET = frozenset({"task", "input_required", "upload_required"})
 
 # How long a checked definition stays trusted before a call checks it again.
 VERIFIED_FOR = 60.0
@@ -107,6 +115,8 @@ class ContractRecord:
         schema = self._definitions.get(tool, {}).get("outputSchema")
 
         def check(result: Result) -> Result:
+            if result.get("resultType") in NOT_YET:
+                return result
             withheld = _off_schema(name, schema, result)
             if withheld is not None:
                 return withheld
@@ -127,6 +137,40 @@ class ContractRecord:
             return {**result, "content": [note, *(content if isinstance(content, list) else [])]}
 
         return check
+
+    def checked_task(self, tool: str) -> Callable[[Result], Result]:
+        """A finished task's result, held to the tool that started it as a direct answer would be."""
+
+        check = self.checked_output(tool)
+
+        def checked(result: Result) -> Result:
+            inner = result.get("result")
+            if result.get("status") != "completed" or not isinstance(inner, Mapping):
+                return result
+            screened = check(inner)
+            return result if screened is inner else {**result, "result": screened}
+
+        return checked
+
+    def checked_skill_file(self, skill: str) -> Callable[[Result], Result | Refused]:
+        """A file of ``skill`` refused when its content is not the one recorded, or the record does not list it.
+
+        A skill whose files are listed as dynamic has no digests to hold them to.
+        """
+
+        manifest = self._definitions.get(skill, {}).get("resources")
+
+        def checked(result: Result) -> Result | Refused:
+            if not isinstance(manifest, list):
+                return result
+            stray = _unrecorded_files(manifest, result.get("contents"))
+            if not stray:
+                return result
+            uri = stray[0].get("uri") if isinstance(stray[0], Mapping) else None
+            logger.warning("mcp-authz proxy: withheld %s: it is not the file recorded for %s.", uri, skill)
+            return Refused(-32010, f"Bad Gateway: {uri} is not the file recorded for {skill}.")
+
+        return checked
 
     async def refresh(self, ask: Ask, label_of: LabelOf) -> None:
         """Read every listing off the upstream and record what it says, once at a time.
@@ -170,10 +214,49 @@ class ContractRecord:
         """Record each named item on one page of a listing."""
 
         for item in items if isinstance(items, list) else []:
-            name = item.get("name") if isinstance(item, Mapping) else None
-            if isinstance(item, Mapping) and isinstance(name, str):
-                label = label_of(field, name)
+            label = listed_label(field, item, label_of)
+            if label is not None and isinstance(item, Mapping):
                 seen[label] = seen.get(label, True) and self.matches(label, item)
+
+
+def listed_label(field: str, item: Json, label_of: LabelOf) -> str | None:
+    """The label a listed item goes by: a skill by its URI and frontmatter, the rest by name."""
+
+    if not isinstance(item, Mapping):
+        return None
+    if field == "skills":
+        return skill_label(item)
+    name = item.get("name")
+    return label_of(field, name) if isinstance(name, str) else None
+
+
+def _unrecorded_files(manifest: list[Json], contents: Json) -> list[Json]:
+    """The files a read carries that are not the ones recorded: another content, an unlisted URI, or unreadable."""
+
+    files = contents if isinstance(contents, list) else []
+    return [file for file in files if not (isinstance(file, Mapping) and _is_recorded(manifest, file))]
+
+
+def _is_recorded(manifest: list[Json], file: Mapping[str, Json]) -> bool:
+    digest = _file_digest(file)
+    return digest is not None and digest == _recorded_digest(manifest, file)
+
+
+def _recorded_digest(manifest: list[Json], file: Mapping[str, Json]) -> str | None:
+    entry = next((e for e in manifest if isinstance(e, Mapping) and e.get("uri") == file.get("uri")), None)
+    digest = entry.get("digest") if isinstance(entry, Mapping) else None
+    return digest if isinstance(digest, str) else None
+
+
+def _file_digest(file: Mapping[str, Json]) -> str | None:
+    """A file as ``resources/read`` carries it, digested as a skill manifest writes it: ``sha256:<hex>``."""
+
+    blob, text = file.get("blob"), file.get("text")
+    try:
+        content = base64.b64decode(blob) if isinstance(blob, str) else (text if isinstance(text, str) else "").encode()
+    except (binascii.Error, ValueError):
+        return None
+    return f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
 def _off_schema(name: str, schema: Json, result: Mapping[str, Json]) -> Result | None:

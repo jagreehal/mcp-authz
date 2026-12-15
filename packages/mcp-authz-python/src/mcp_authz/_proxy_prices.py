@@ -9,28 +9,33 @@ from dataclasses import dataclass
 from mcp import UriTemplate
 
 from .canonical_json import Json
-from .compile import Capability, CompiledPolicy
+from .compile import Capability, CompiledPolicy, skill_covers
 from .conditions import Condition, approval_applies
 from .definitions import dumps_exact
 from .policy import Price
 
 INVOCATION_METHODS = ("tools/call", "prompts/get", "resources/read")
 RESOURCE_KINDS = ("resource", "resource-template")
+#: What a read is priced by: a resource at its URI or template, or a skill over its folder.
+READ_KINDS = (*RESOURCE_KINDS, "skill")
 
 
 class ResourceEntry:
-    """One ``resource:`` label and the URIs it covers."""
+    """One ``resource:`` or ``skill:`` label and the URIs it covers."""
 
     def __init__(self, label: str, uri: str) -> None:
         self.label = label
         self._uri = uri
-        self._template = UriTemplate.parse(uri) if UriTemplate.is_template(uri) else None
+        self.skill = label.startswith("skill:")
+        self._template = UriTemplate.parse(uri) if not self.skill and UriTemplate.is_template(uri) else None
 
     @property
     def templated(self) -> bool:
         return self._template is not None
 
     def matches(self, uri: str) -> bool:
+        if self.skill:
+            return skill_covers(self._uri, uri)
         # A template names every URI it covers, so it is held to the template
         # it is, not expanded as if its braces were literal characters.
         if UriTemplate.is_template(uri):
@@ -54,16 +59,33 @@ class Prices:
     closed: tuple[ResourceEntry, ...]
 
     def covering(self, uri: str) -> list[tuple[str, str]]:
-        """Each priced label covering a URI, with its permission."""
+        """Each priced label covering a URI, with its permission. Inside a skill's folder, only skills."""
 
-        return [(entry.label, permission) for entry, permission in self.resources if entry.matches(uri)]
+        by_skill = self._in_skill(uri)
+        return [
+            (entry.label, permission)
+            for entry, permission in self.resources
+            if entry.matches(uri) and (entry.skill or not by_skill)
+        ]
 
     def closed_over(self, method: str, name: str) -> str | None:
-        """The turned-off resource covering a read's URI, if any."""
+        """The turned-off resource covering a read's URI, if any. Inside a skill's folder, only skills."""
 
         if method != "resources/read":
             return None
-        return next((entry.label for entry in self.closed if entry.matches(name)), None)
+        by_skill = self._in_skill(name)
+        return next((e.label for e in self.closed if e.matches(name) and (e.skill or not by_skill)), None)
+
+    def skill_of(self, uri: str) -> str | None:
+        """The priced skill whose folder holds this URI, when one does."""
+
+        return next((entry.label for entry, _ in self.resources if entry.skill and entry.matches(uri)), None)
+
+    def _in_skill(self, uri: str) -> bool:
+        # The skill alone decides inside its folder: the resources a skills
+        # server also lists there are the same files.
+        entries = [*(entry for entry, _ in self.resources), *self.closed]
+        return any(entry.skill and entry.matches(uri) for entry in entries)
 
     def approval_needed(self, method: str, labels: Sequence[str], arguments: Json) -> str | None:
         """The label whose price asks a person about this call, with its own arguments, if any.
@@ -136,6 +158,6 @@ def _entries(capabilities: Iterable[Capability]) -> list[ResourceEntry]:
 
 
 def _entry(capability: Capability) -> ResourceEntry | None:
-    if capability.kind not in RESOURCE_KINDS or capability.uri is None:
+    if capability.kind not in READ_KINDS or capability.uri is None:
         return None
     return ResourceEntry(capability.label, capability.uri)

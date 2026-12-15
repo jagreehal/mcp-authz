@@ -81,6 +81,27 @@ const LISTED_ITEM = THROUGH_JSON.pipe(
   z.custom<Definition & { name: string }>((value) => isDefinition(value) && NAMED.safeParse(value).success),
 );
 
+const SKILL_ENTRY = z.object({ uri: z.string() });
+const SKILL_NAME = z.object({ name: z.string().min(1) });
+
+/** A `skills/list` entry: an object with the URI of its SKILL.md. */
+const LISTED_SKILL = THROUGH_JSON.pipe(
+  z.custom<Definition & { uri: string }>(
+    (value) => isDefinition(value) && SKILL_ENTRY.safeParse(value).success,
+  ),
+);
+
+/**
+ * The label a `skills/list` entry is recorded under: `skill:` and its
+ * frontmatter `name`, or, without one, the last directory of its URI
+ * (`skill://a/b/SKILL.md` is `skill:b`).
+ */
+export function skillLabel(entry: { uri: string; frontmatter?: unknown }): string {
+  const name = SKILL_NAME.safeParse(entry.frontmatter).data?.name ?? entry.uri.split('/').at(-2) ?? entry.uri;
+
+  return `skill:${name}`;
+}
+
 /** What a tool's annotations claim about it. A claim, not a fact. */
 export type Hint = 'read-only' | 'destructive' | 'unknown';
 
@@ -112,7 +133,7 @@ export function missingDefinitions(
   return [...labels].filter((label) => !isMapping(definitions.get(label)));
 }
 
-/** The parts of a listed tool, prompt or resource that are held to the record. */
+/** The parts of a listed tool, prompt, resource or skill that are held to the record. */
 export function definitionOf(item: ListedItem): Definition {
   const kept = Object.fromEntries(Object.entries(item).filter(([field]) => !UNRECORDED.has(field)));
 
@@ -277,6 +298,23 @@ function listingsIn(message: JSONRPCMessage): Array<[string, Definition]> {
     }
   }
 
+  return [...out, ...skillsIn(message)];
+}
+
+const SKILLS_PAGE = z.object({ result: z.object({ skills: z.array(z.unknown()) }) });
+
+/** Each skill in a `skills/list` page, keyed by label; nothing for any other message. */
+function skillsIn(message: JSONRPCMessage): Array<[string, Definition]> {
+  const out: Array<[string, Definition]> = [];
+
+  for (const raw of SKILLS_PAGE.safeParse(message).data?.result.skills ?? []) {
+    const entry = LISTED_SKILL.safeParse(raw).data;
+
+    if (entry !== undefined) {
+      out.push([skillLabel(entry), entry]);
+    }
+  }
+
   return out;
 }
 
@@ -308,7 +346,24 @@ export async function listCatalogue(client: Client, transport: Transport): Promi
     advertised.prompts && client.listPrompts(),
     advertised.resources && client.listResources(),
     advertised.resources && client.listResourceTemplates(),
+    listSkills(client),
   ]);
 
   return listed;
+}
+
+/**
+ * Every page of the server's skills, when it declares the skills extension.
+ * Nothing comes back: `captureListings` keeps each entry as the server wrote
+ * it. Entries the SDK would refuse are recorded too, so a malformed skill is
+ * still held to the record rather than skipped.
+ */
+export async function listSkills(client: Client): Promise<void> {
+  // Loaded here, so a runtime that only compares records never loads it.
+  const { SkillsClient } = await import('@modelcontextprotocol/client/ext/skills');
+  const skills = new SkillsClient(client, { skipInvalid: true });
+
+  if (skills.supported) {
+    await skills.list();
+  }
 }
