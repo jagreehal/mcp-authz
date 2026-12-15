@@ -2,6 +2,9 @@ import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
 import type { AuthInfo, OAuthMetadata, OAuthTokenVerifier } from '@modelcontextprotocol/server';
 import type { Provider } from './providers';
 
+export { clerk, github, google, microsoft, okta } from './providers';
+export type { Issued, Provider, Who } from './providers';
+
 /** What createMcpFetch or createMcpProxy needs to sign people in through a provider. */
 export type ProviderLogin = { oauthMetadata: OAuthMetadata; tokenVerifier: OAuthTokenVerifier };
 

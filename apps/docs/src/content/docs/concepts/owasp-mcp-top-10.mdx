@@ -22,7 +22,7 @@ they did.
 | Risk                                                | Coverage | Package and what does the work                                                                                         |
 | --------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
 | MCP01 Token mismanagement and secret exposure       | Partial  | mcp-authz: audience checks, one upstream credential, hashed identifiers                                                |
-| MCP02 Privilege escalation via scope creep          | Yes      | mcp-authz: deny-by-default policy, boot-time checks, `record --check`                                                  |
+| MCP02 Privilege escalation via scope creep          | Yes      | mcp-authz: deny-by-default policy, boot-time checks, `mcp-authz check`                                                 |
 | MCP03 Tool poisoning                                | Yes      | mcp-contract: pinned definitions, drift severity, answer screening; the mcp-authz proxy applies them to remote servers |
 | MCP04 Supply chain attacks                          | Partial  | mcp-contract: pinned definitions, npx packages pinned to a release and its hash                                        |
 | MCP05 Command injection and execution               | Partial  | mcp-contract: argument checks, launch-command warnings; mcp-authz: human approval                                      |
@@ -50,8 +50,9 @@ In mcp-authz, every capability needs a price, and a person reaches it only throu
 [policy](/mcp-authz/concepts/policies/) grants. Anything unpriced is refused.
 [Boot-time checks](/mcp-authz/concepts/reconciliation/) stop a server that
 prices a capability no role reaches, and warn about permissions nothing uses. `mcp-authz explain` answers why a person gets what they get, and
-`record --check` in CI fails when the server grows a capability nobody has
-priced.
+`mcp-authz check` in CI prints who reaches what and warns about a capability
+the recorded contract holds and nobody has priced, while `mcp-contract check`
+fails when the server changes.
 
 ## MCP03: tool poisoning
 

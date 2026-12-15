@@ -10,8 +10,8 @@ import {
   listCatalogue,
 } from 'mcp-contract';
 import type { Definition, ListedItem, SecurityReport } from 'mcp-contract';
-import { bearerFor, deadlineAfter, upstreamSignal } from './upstream';
-import type { UpstreamConfig } from './upstream';
+import { deadlineAfter, upstreamSignal } from './upstream';
+import type { UpstreamConfig, UpstreamCredential } from './upstream';
 import { warn } from './warn';
 
 /**
@@ -25,10 +25,16 @@ import { warn } from './warn';
  * A capability is only ever called after its live definition matched.
  */
 export type UpstreamRecord = {
-  /** Whether a listed item matches its record, noting the answer. Unrecorded items pass: pricing decides those. */
-  matches(label: string, item: ListedItem): boolean;
-  /** Why these labels may not be invoked, or `undefined` when each is recorded, checked and unchanged. */
-  refuse(labels: ReadonlyArray<string>): Promise<string | undefined>;
+  /**
+   * Whether a listed item matches its record, noting the answer for the
+   * credential the listing was made with. Unrecorded items pass: pricing decides those.
+   */
+  matches(label: string, item: ListedItem, credential: UpstreamCredential): boolean;
+  /**
+   * Why these labels may not be invoked, or `undefined` when each is recorded, checked and unchanged.
+   * A listing to check them is made with `credential`, the one the call goes on.
+   */
+  refuse(labels: ReadonlyArray<string>, credential: UpstreamCredential): Promise<string | undefined>;
   /** The instructions to pass on: the live ones when they match the record, otherwise none. */
   instructions<T>(live: T): T | undefined;
 };
@@ -36,23 +42,54 @@ export type UpstreamRecord = {
 // How long a checked definition stays trusted before a call checks it again.
 const FRESH_MS = 60_000;
 
+// The most credentials whose checks are held at once; the oldest goes first.
+const MAX_VIEWS = 1000;
+
+/** What one upstream credential has been shown: when each label last matched, what changed, the listing under way. */
+type View = {
+  checkedAt: Map<string, number>;
+  changed: Map<string, Array<string>>;
+  listing?: Promise<void>;
+};
+
 export function holdToRecord(
   definitions: ReadonlyMap<string, Definition>,
-  upstream: UpstreamConfig,
+  upstream: Pick<UpstreamConfig, 'url' | 'fetch' | 'timeoutMs'>,
   {
     report,
-    list = () => listUpstream(upstream),
-  }: { report: SecurityReport; list?: () => Promise<Map<string, Definition>> },
+    list = (bearer) => listUpstream(upstream, bearer),
+  }: { report: SecurityReport; list?: (bearer: string) => Promise<Map<string, Definition>> },
 ): UpstreamRecord {
-  const checkedAt = new Map<string, number>();
-  const changed = new Map<string, Array<string>>();
+  // Each upstream credential can be shown a different catalogue, so what one
+  // credential's listing proved says nothing about another's.
+  const views = new Map<string, View>();
+
+  const viewOf = (credential: UpstreamCredential): View => {
+    const { key } = credential;
+    let view = views.get(key);
+
+    if (view === undefined) {
+      if (views.size >= MAX_VIEWS) {
+        views.delete(views.keys().next().value ?? '');
+      }
+
+      view = { checkedAt: new Map(), changed: new Map() };
+      views.set(key, view);
+    }
+
+    return view;
+  };
+
   // Each live definition is reported once, so a listing repeated or alternated does not flood.
   const announced = new Set<string>();
   const MAX_ANNOUNCED = 1000;
-  const fresh = (label: string) => Date.now() - (checkedAt.get(label) ?? -Infinity) < FRESH_MS;
 
-  const matches = (label: string, item: ListedItem): boolean => {
+  const fresh = ({ checkedAt }: View, label: string) =>
+    Date.now() - (checkedAt.get(label) ?? -Infinity) < FRESH_MS;
+
+  const matches = (label: string, item: ListedItem, credential: UpstreamCredential): boolean => {
     const recorded = definitions.get(label);
+    const { checkedAt, changed } = viewOf(credential);
 
     if (recorded === undefined) {
       return true;
@@ -79,7 +116,7 @@ export function holdToRecord(
       announced.add(key);
       warn(
         `mcp-authz proxy: hid ${label}: its ${fields.join(', ')} changed since it was recorded. ` +
-          'Review with mcp-authz record --upstream <url> --check <permissions.ts>, then re-record to approve.',
+          'Review with mcp-contract check <server>.jsonc, then mcp-contract approve it to record the change.',
       );
       report(definitionChanged(label, { recorded, live }));
     }
@@ -90,30 +127,29 @@ export function holdToRecord(
     return false;
   };
 
-  // One listing at a time, however many calls are waiting on it.
-  let listing: Promise<void> | undefined;
-
-  const relist = () =>
-    (listing ??= list()
+  // One listing at a time per credential, however many calls are waiting on it.
+  const relist = (view: View, credential: UpstreamCredential) =>
+    (view.listing ??= list(credential.bearer)
       .then((listed) => {
         for (const [label, item] of listed) {
           if (label !== INSTRUCTIONS) {
-            matches(label, item);
+            matches(label, item, credential);
           }
         }
       })
-      .finally(() => (listing = undefined)));
+      .finally(() => (view.listing = undefined)));
 
   let warnedInstructions: unknown;
 
   return {
     matches,
-    async refuse(labels) {
+    async refuse(labels, credential) {
       const recorded = labels.filter((label) => definitions.has(label));
+      const view = viewOf(credential);
 
-      if (recorded.some((label) => !changed.has(label) && !fresh(label))) {
+      if (recorded.some((label) => !view.changed.has(label) && !fresh(view, label))) {
         try {
-          await relist();
+          await relist(view, credential);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
 
@@ -122,13 +158,13 @@ export function holdToRecord(
       }
 
       for (const label of recorded) {
-        const fields = changed.get(label);
+        const fields = view.changed.get(label);
 
         if (fields) {
           return `'${label}', whose ${fields.join(', ')} changed since it was recorded`;
         }
 
-        if (!fresh(label)) {
+        if (!fresh(view, label)) {
           return `'${label}', which the upstream no longer lists`;
         }
       }
@@ -144,7 +180,7 @@ export function holdToRecord(
         warnedInstructions = live;
         warn(
           "mcp-authz proxy: removed the upstream's instructions: they differ from the recorded ones. " +
-            'Review with mcp-authz record --upstream <url> --check <permissions.ts>, then re-record to approve.',
+            'Review with mcp-contract check <server>.jsonc, then mcp-contract approve it to record the change.',
         );
         report(
           instructionsChanged(definitions.get(INSTRUCTIONS), { instructions: isJson(live) ? live : null }),
@@ -156,8 +192,11 @@ export function holdToRecord(
   };
 }
 
-/** The upstream's catalogue, read with the service credential as a 2026-07-28 client. */
-async function listUpstream(upstream: UpstreamConfig): Promise<Map<string, Definition>> {
+/** The upstream's catalogue, read with `bearer` as a 2026-07-28 client. */
+async function listUpstream(
+  upstream: Pick<UpstreamConfig, 'url' | 'fetch' | 'timeoutMs'>,
+  bearer: string,
+): Promise<Map<string, Definition>> {
   const fetchFn = upstream.fetch ?? fetch;
 
   const transport = new StreamableHTTPClientTransport(new URL(upstream.url), {
@@ -173,7 +212,7 @@ async function listUpstream(upstream: UpstreamConfig): Promise<Map<string, Defin
 
       return fetchFn(input, deadlined);
     },
-    authProvider: { token: async () => bearerFor(upstream) },
+    authProvider: { token: () => Promise.resolve(bearer) },
   });
 
   const client = new Client(

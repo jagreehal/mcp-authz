@@ -17,6 +17,8 @@ import { verifierFor } from './verifier';
 import type { VerifierOptions } from './verifier';
 import { warn } from './warn';
 
+export { toPermissionsModule, UNASSIGNED } from './permissions-module';
+
 /**
  * The same bet as the MCP side, on the other catalogue an agent reads.
  *

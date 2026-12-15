@@ -5,10 +5,11 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { definePolicy } from 'mcp-authz';
+import { DOCUMENT } from './policy';
 import type { Policy } from 'mcp-authz';
 import { listenMcp } from 'mcp-authz/node';
 import { listen } from 'mcp-authz-test-server/src/server';
-import { google } from './providers';
+import { google } from 'mcp-authz/login';
 import { proxyFor } from './proxy';
 
 function required(name: string): string {
@@ -27,14 +28,10 @@ export function demoPolicy(
   userB: string,
 ): Policy<'cases:read' | 'cases:write' | 'cases:admin' | 'payroll:read'> {
   return definePolicy({
-    roles: {
-      reader: ['cases:read'],
-      editor: ['cases:read', 'cases:write'],
-      admin: ['cases:read', 'cases:write', 'cases:admin', 'payroll:read'],
-    },
+    ...DOCUMENT,
     rules: [
-      { match: { email: userA }, role: 'reader' },
-      { match: { email: userB }, role: 'editor' },
+      { id: 'user-a', match: { email: userA }, role: 'reader' },
+      { id: 'user-b', match: { email: userB }, role: 'editor' },
     ],
   });
 }
@@ -113,7 +110,7 @@ if (import.meta.main) {
   const upstream = await listen();
 
   await listenMcp(
-    proxyFor(google({ clientId: required('GOOGLE_CLIENT_ID') }), {
+    await proxyFor(google({ clientId: required('GOOGLE_CLIENT_ID') }), {
       resourceServerUrl,
       upstream: { url: upstream.url, bearer: upstreamToken },
       policy: demoPolicy(userA, userB),

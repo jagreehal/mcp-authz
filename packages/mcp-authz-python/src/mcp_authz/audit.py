@@ -41,7 +41,8 @@ class AuditEvent:
 
     ``domain`` is the verified Workspace domain, the nearest thing to an
     organisation this library can prove: key one by ``(issuer, domain)``.
-    ``emitter`` names the deployment, when you set it.
+    ``emitter`` names the deployment, when you set it. ``bundle`` is the digest of
+    the compiled policy that decided, when the call went through one (the proxy).
 
     A new optional field does not move the ``v1``. Changing what an existing
     field means does, because a stored query cannot tell that apart.
@@ -61,6 +62,7 @@ class AuditEvent:
     emitter: str | None = None
     resource: str | None = None
     approved_by: str | None = None
+    bundle: str | None = None
     duration_ms: float | None = None
     error: str | None = None
     type: str = AUDIT_EVENT_TYPE
@@ -86,6 +88,7 @@ class AuditEvent:
             ("emitter", self.emitter),
             ("resource", self.resource),
             ("approvedBy", self.approved_by),
+            ("bundle", self.bundle),
             ("durationMs", self.duration_ms),
             ("error", self.error),
         ):

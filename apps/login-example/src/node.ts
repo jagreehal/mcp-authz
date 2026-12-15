@@ -2,7 +2,7 @@
 import { listenMcp } from 'mcp-authz/node';
 import { proxyFromEnv } from './proxy';
 
-await listenMcp(proxyFromEnv(process.env), {
+await listenMcp(await proxyFromEnv(process.env), {
   port: Number(process.env.PORT ?? 8500),
   name: 'mcp-authz-login-example',
   info: {

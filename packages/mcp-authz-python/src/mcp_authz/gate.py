@@ -73,9 +73,7 @@ def gate(
         if not needed:
             return None
         if on_approval is None:
-            raise ValueError(
-                f"gate(): {kind} '{name}' asks for approval, but no 'on_approval' was passed."
-            )
+            raise ValueError(f"gate(): {kind} '{name}' asks for approval, but no 'on_approval' was passed.")
         return needed
 
     def _guard(
@@ -188,9 +186,7 @@ def gate(
         needed = _approval_for(label, "prompt", prompt_name)
         to_add = prompt
         if (needed is not None or on_audit is not None) and getattr(prompt, "fn", None) is not None:
-            wrapped_fn = _guard(
-                prompt.fn, kind="prompt", name=prompt_name, permission=permission, needed=needed
-            )
+            wrapped_fn = _guard(prompt.fn, kind="prompt", name=prompt_name, permission=permission, needed=needed)
             to_add = prompt.model_copy(update={"fn": wrapped_fn})
         original_add_prompt(to_add)
         if not principal.can(permission):
@@ -205,9 +201,7 @@ def gate(
         needed = _approval_for(label, "resource", uri)
         to_add = resource
         if (needed is not None or on_audit is not None) and getattr(resource, "fn", None) is not None:
-            wrapped_fn = _guard(
-                resource.fn, kind="resource", name=uri, permission=permission, needed=needed
-            )
+            wrapped_fn = _guard(resource.fn, kind="resource", name=uri, permission=permission, needed=needed)
             to_add = resource.model_copy(update={"fn": wrapped_fn})
         original_add_resource(to_add)
 
@@ -248,7 +242,6 @@ def gate(
     object.__setattr__(server, "add_resource", add_resource)
     object.__setattr__(server, "resource", resource)
     return server
-
 
 
 async def _call_audit(sink: AuditSink, event: AuditEvent) -> None:

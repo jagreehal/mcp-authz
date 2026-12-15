@@ -206,12 +206,8 @@ async def test_imperative_add_resource_skips_unpermitted() -> None:
     from mcp.server.mcpserver.resources import FunctionResource
 
     server = gate(MCPServer("theirs"), _reader(), RESOURCE_PERMISSIONS)
-    server.add_resource(
-        FunctionResource.from_function(fn=lambda: "secret", uri="case://secret", name="secret")
-    )
-    server.add_resource(
-        FunctionResource.from_function(fn=lambda: "all", uri="case://all", name="cases")
-    )
+    server.add_resource(FunctionResource.from_function(fn=lambda: "secret", uri="case://secret", name="secret"))
+    server.add_resource(FunctionResource.from_function(fn=lambda: "all", uri="case://all", name="cases"))
     uris = sorted(str(resource.uri) for resource in await server.list_resources())
     assert uris == ["case://all"]
 
@@ -307,9 +303,7 @@ async def test_imperative_resource_approval() -> None:
         approval={"resource:case://all": True},
         on_approval=refuse,
     )
-    server.add_resource(
-        FunctionResource.from_function(fn=lambda: "all", uri="case://all", name="cases")
-    )
+    server.add_resource(FunctionResource.from_function(fn=lambda: "all", uri="case://all", name="cases"))
 
     with pytest.raises(MCPError) as error:
         list(await server.read_resource("case://all"))

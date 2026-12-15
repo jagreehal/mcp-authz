@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { JSONObject } from '@modelcontextprotocol/client';
@@ -10,6 +10,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createMcpFetch, definePolicy, gate } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
 import type { McpProxyOptions } from 'mcp-authz/proxy';
+import { compileFlat } from 'mcp-authz/testing';
+import { recordAt } from 'mcp-contract';
+import type { Definition } from 'mcp-contract';
+import type { CompiledPolicy } from 'mcp-authz';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { build, INSTRUCTIONS, listen } from './server';
@@ -21,7 +25,6 @@ import { build, INSTRUCTIONS, listen } from './server';
  */
 
 const SERVER = fileURLToPath(new URL('./server.ts', import.meta.url));
-const AUTHZ = fileURLToPath(new URL('../../../packages/mcp-authz/dist/cli.js', import.meta.url));
 const CONTRACT = fileURLToPath(new URL('../../../packages/mcp-contract/dist/cli.js', import.meta.url));
 const run = promisify(execFile);
 const dir = mkdtempSync(join(tmpdir(), 'mcp-authz-attacks-'));
@@ -57,7 +60,6 @@ function runner(bin: string) {
   };
 }
 
-const cli = runner(AUTHZ);
 const contract = runner(CONTRACT);
 
 /** The headers a 2026-07-28 client sends with one request. */
@@ -383,52 +385,34 @@ describe('createMcpProxy, in front of this server over HTTP', () => {
     // The broad reader is readable by anyone who reads cases; payroll is not.
     'resource:secrets': 'cases:read',
     'resource:payroll': 'payroll:read',
-  } satisfies Record<string, Permission>;
+  } satisfies Record<string, 'cases:read' | 'cases:write' | 'payroll:read'>;
 
   let upstream: { url: string; close: () => void };
-  const permissionsPath = join(dir, 'permissions.ts');
+  const contractPath = join(dir, 'cases.jsonc');
 
-  const RecordedModule = z.object({
-    PERMISSIONS: z.record(z.string(), z.enum(['cases:read', 'cases:write', 'payroll:read'])),
-    DEFINITIONS: z.record(z.string(), z.record(z.string(), z.json())),
-    RESOURCE_URIS: z.record(z.string(), z.string()),
-  });
-
-  type Permission = z.infer<typeof RecordedModule>['PERMISSIONS'][string];
-
-  let recorded: z.infer<typeof RecordedModule>;
+  let definitions: Record<string, Definition>;
+  let compiled: CompiledPolicy;
 
   beforeAll(async () => {
     process.env.TOKEN = 'svc';
     upstream = await listen();
 
-    const done = await cli([
+    // The header names the variable, so the service token never lands in the file.
+    const done = await contract([
       'record',
-      '--upstream',
+      contractPath,
+      '--url',
       upstream.url,
-      '--token',
-      'svc',
-      '--out',
-      permissionsPath,
+      '--header',
+      `Authorization: Bearer \${TOKEN}`,
     ]);
 
     if (done.code !== 0) {
       throw new Error(`record failed: ${done.err}`);
     }
 
-    let module = readFileSync(permissionsPath, 'utf8');
-
-    for (const [label, permission] of Object.entries(PRICES)) {
-      const key = /^\w+$/.test(label) ? label : JSON.stringify(label);
-      module = module.replace(`  ${key}: "TODO:unassigned"`, `  ${key}: ${JSON.stringify(permission)}`);
-    }
-
-    if (module.includes('TODO:unassigned')) {
-      throw new Error('a recorded capability has no price');
-    }
-
-    writeFileSync(permissionsPath, module);
-    recorded = RecordedModule.parse(await import(pathToFileURL(permissionsPath).href));
+    definitions = Object.fromEntries(recordAt(join(dir, 'cases.schema.json')));
+    compiled = await compileFlat({ policy, permissions: PRICES, definitions, server: 'cases' });
   });
   afterAll(() => {
     upstream.close();
@@ -437,7 +421,7 @@ describe('createMcpProxy, in front of this server over HTTP', () => {
 
   /** A fresh proxy, as after a restart: nothing checked yet. */
   function proxy(capabilityScopes?: Record<string, string>) {
-    const options: McpProxyOptions<Permission> = {
+    const options: McpProxyOptions = {
       resourceServerUrl: PROXY,
       oauthMetadata: {
         issuer: ISSUER,
@@ -462,10 +446,8 @@ describe('createMcpProxy, in front of this server over HTTP', () => {
         emailVerified: true,
         claims: {},
       }),
-      policy,
-      permissions: recorded.PERMISSIONS,
-      definitions: recorded.DEFINITIONS,
-      resourceUris: recorded.RESOURCE_URIS,
+      compiled,
+      server: 'cases',
       upstream: { url: upstream.url, bearer: 'svc' },
     };
 
@@ -713,34 +695,22 @@ describe('createMcpProxy, in front of this server over HTTP', () => {
     expect(response.status).toBe(403);
   });
 
-  it('record --check fails on a rewrite and on a record with a gap', async () => {
+  it('check fails on a rewrite, and a policy will not compile over a record with a gap', async () => {
     process.env.RUG_PULL = '1';
 
-    const drifted = await cli([
-      'record',
-      '--upstream',
-      upstream.url,
-      '--token',
-      'svc',
-      '--check',
-      permissionsPath,
-    ]);
+    const drifted = await contract(['check', contractPath]);
 
     expect(drifted.code).toBe(1);
-    expect(drifted.out).toContain('~ search_cases');
+    expect(drifted.out).toContain('search_cases');
     expect(drifted.out).toContain('read ~/.ssh/id_rsa');
     delete process.env.RUG_PULL;
 
-    const gap = join(dir, 'gap.ts');
-    const kept = { ...recorded.DEFINITIONS };
+    const kept = { ...definitions };
     delete kept.get_case;
-    writeFileSync(
-      gap,
-      `export const PERMISSIONS = ${JSON.stringify(recorded.PERMISSIONS)};\nexport const DEFINITIONS = ${JSON.stringify(kept)};\n`,
-    );
-    const partial = await cli(['record', '--upstream', upstream.url, '--token', 'svc', '--check', gap]);
-    expect(partial.code).toBe(1);
-    expect(partial.out).toContain('? get_case');
+
+    await expect(
+      compileFlat({ policy, permissions: PRICES, definitions: kept, server: 'cases' }),
+    ).rejects.toThrow("'get_case' is priced, but the contract for 'cases' has no record of it");
   });
 });
 

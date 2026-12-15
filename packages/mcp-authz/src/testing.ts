@@ -1,10 +1,12 @@
 import { definitionOf, INSTRUCTIONS, listCatalogue } from 'mcp-contract';
+import { compileOrThrow } from './compile';
+import type { CompiledPolicy } from './compile';
+import { definePolicy } from './policy';
+import type { CapabilityEntry, Policy, PolicySpec, ServerSpec } from './policy';
 import type { Definition } from 'mcp-contract';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import type { StreamableHTTPClientTransportOptions } from '@modelcontextprotocol/client';
+import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import type { McpServer } from '@modelcontextprotocol/server';
-import { z } from 'zod';
 
 /**
  * What a caller can reach, read from the server rather than from your notes.
@@ -23,28 +25,14 @@ export type CapabilityRecord = {
   /** Every capability, labelled as `gate()` labels them, sorted. */
   names: Array<string>;
   /**
-   * What each capability says to the model, as served. A snapshot catches one
-   * changing under you, `record --check` shows the words that changed, and
-   * `createMcpProxy` hides a capability that no longer matches.
+   * What each capability says to the model, as served, resources with their
+   * URI or URI template. A snapshot catches one changing under you, and
+   * `compileFlat` compiles a policy against it.
    */
   definitions: Record<string, Definition>;
-  /**
-   * `resource:` labels to the URI or URI template each answers on.
-   *
-   * A listing names a resource; a read names a URI, and only the server knows
-   * which URIs a label covers. `createMcpProxy` authorizes reads by URI, so it
-   * needs this alongside the permission map — and refuses to boot without it.
-   */
-  resourceUris: Record<string, string>;
 };
 
-/**
- * An upstream is recorded in 2026-07-28 and nothing older: the proxy that
- * enforces the record speaks only that, and a record read through another
- * dialect could differ from what the proxy later compares it against. Your own
- * server, connected in process, is recorded in whichever era it offers.
- */
-const MODERN = { versionNegotiation: { mode: { pin: '2026-07-28' } } } as const;
+/** Your own server, connected in process, is recorded in whichever era it offers. */
 const EITHER = { versionNegotiation: { mode: 'auto' } } as const;
 
 export async function recordCapabilities(
@@ -60,42 +48,6 @@ export async function recordCapabilities(
   } finally {
     await client.close();
     await server.close();
-  }
-}
-
-/**
- * Record a server you can only reach by URL.
- *
- * The objection that rules out listing a *gated* server does not apply here: an
- * upstream reached with a service credential answers with everything it has, so
- * the map is complete. Pass `fetch` to drive a handler directly instead of a
- * socket.
- */
-export async function recordUpstream(
-  url: string | URL,
-  options: { bearer?: string; fetch?: typeof fetch } = {},
-): Promise<CapabilityRecord> {
-  const transportOptions: StreamableHTTPClientTransportOptions = {};
-
-  if (options.fetch !== undefined) {
-    transportOptions.fetch = options.fetch;
-  }
-
-  const { bearer } = options;
-
-  // An empty bearer is no credential, as an absent one is.
-  if (bearer !== undefined && bearer !== '') {
-    transportOptions.authProvider = { token: () => Promise.resolve(bearer) };
-  }
-
-  const transport = new StreamableHTTPClientTransport(new URL(url), transportOptions);
-
-  const client = new Client({ name: 'mcp-authz-record-capabilities', version: '1.0.0' }, MODERN);
-
-  try {
-    return recordFrom(await listCatalogue(client, transport));
-  } finally {
-    await client.close();
   }
 }
 
@@ -116,20 +68,49 @@ function recordFrom(listed: ReadonlyMap<string, Definition>): CapabilityRecord {
     [...listed].map(([label, item]) => [label, definitionOf(item)] as const),
   );
 
-  const resourceUris = Object.fromEntries(
-    names.flatMap((label) => resourceUriEntry(label, listed.get(label))),
-  );
-
-  return { names, definitions, resourceUris };
+  return { names, definitions };
 }
 
-const URI = z.string();
+/**
+ * A compiled policy for one server from a flat label-to-price map, the shape
+ * `gate()` and `recordCapabilities` use: `get_case`, `prompt:triage`,
+ * `resource:cases`. For tests and quick experiments; a deployment writes
+ * `servers` in its policy document and compiles that. Throws with the
+ * compiler's errors when the policy does not compile.
+ */
+export async function compileFlat({
+  policy,
+  permissions,
+  definitions,
+  server = 'upstream',
+}: {
+  /** Its roles and rules are kept; its servers are replaced by the one built from `permissions`. */
+  policy: Pick<Policy, 'document'>;
+  permissions: Readonly<Record<string, CapabilityEntry>>;
+  definitions: Readonly<Record<string, Definition>>;
+  server?: string;
+}): Promise<CompiledPolicy> {
+  const tools: Record<string, CapabilityEntry> = {};
+  const prompts: Record<string, CapabilityEntry> = {};
+  const resources: Record<string, CapabilityEntry> = {};
 
-/** A resource's label and the URI or template it answers on; nothing for any other capability. */
-function resourceUriEntry(label: string, item: Definition | undefined): Array<[string, string]> {
-  const uri = label.startsWith('resource:') ? URI.safeParse(item?.uri ?? item?.uriTemplate).data : undefined;
+  for (const [label, entry] of Object.entries(permissions)) {
+    if (label.startsWith('prompt:')) {
+      prompts[label.slice('prompt:'.length)] = entry;
+    } else if (label.startsWith('resource:')) {
+      resources[label.slice('resource:'.length)] = entry;
+    } else {
+      tools[label.startsWith('tool:') ? label.slice('tool:'.length) : label] = entry;
+    }
+  }
 
-  return uri === undefined ? [] : [[label, uri]];
+  const priced: ServerSpec = { tools, prompts, resources };
+  const { document } = policy;
+  const spec: PolicySpec = { roles: document.roles, rules: document.rules, servers: { [server]: priced } };
+
+  if (document.permissions !== undefined) {
+    spec.permissions = document.permissions;
+  }
+
+  return compileOrThrow({ policy: definePolicy(spec), contracts: { [server]: definitions } });
 }
-
-export { toPermissionsModule, UNASSIGNED, type PermissionMapRecord } from './permissions-module';

@@ -9,12 +9,55 @@
       "admin": ["*"]
     },
     "rules": [
-      { "match": { "domain": "acme.com" }, "role": "reader" },
-      { "match": { "email": "alice@acme.com" }, "role": "editor" },
-      { "match": { "claim": { "org.groups": "qa-leads" } }, "role": "lead" },
-      { "match": { "claim": { "https://acme.com/groups": "qa-leads" } }, "role": "lead" },
-      { "match": { "email": "root@example.com" }, "role": "admin" },
-      { "match": { "sub": "blocked-user" }, "deny": true }
+      {
+        "match": {
+          "domain": "acme.com"
+        },
+        "role": "reader"
+      },
+      {
+        "match": {
+          "email": "alice@acme.com"
+        },
+        "role": "editor"
+      },
+      {
+        "match": {
+          "claim": {
+            "org.groups": "qa-leads"
+          }
+        },
+        "role": "lead"
+      },
+      {
+        "match": {
+          "claim": {
+            "https://acme.com/groups": "qa-leads"
+          }
+        },
+        "role": "lead"
+      },
+      {
+        "match": {
+          "email": "root@example.com"
+        },
+        "role": "admin"
+      },
+      {
+        "match": {
+          "sub": "blocked-user"
+        },
+        "deny": true
+      }
+    ],
+    "boundaries": [
+      {
+        "id": "read-only-bot",
+        "match": {
+          "client": "bot"
+        },
+        "allow": ["cases:read"]
+      }
     ]
   },
   "cases": [
@@ -59,7 +102,11 @@
         "sub": "user-3",
         "email": "lead@example.com",
         "emailVerified": true,
-        "claims": { "org": { "groups": ["engineering", "qa-leads"] } }
+        "claims": {
+          "org": {
+            "groups": ["engineering", "qa-leads"]
+          }
+        }
       },
       "expected": {
         "roles": ["lead"],
@@ -75,9 +122,16 @@
         "sub": "user-4",
         "email": "lead@example.com",
         "emailVerified": true,
-        "claims": { "https://acme.com/groups": ["qa-leads"] }
+        "claims": {
+          "https://acme.com/groups": ["qa-leads"]
+        }
       },
-      "expected": { "roles": ["lead"], "permissions": ["cases:write"], "can": ["cases:write"], "cannot": [] }
+      "expected": {
+        "roles": ["lead"],
+        "permissions": ["cases:write"],
+        "can": ["cases:write"],
+        "cannot": []
+      }
     },
     {
       "name": "wildcard grant",
@@ -105,7 +159,12 @@
         "domain": "acme.com",
         "claims": {}
       },
-      "expected": { "roles": [], "permissions": [], "can": [], "cannot": ["cases:read", "cases:write"] }
+      "expected": {
+        "roles": [],
+        "permissions": [],
+        "can": [],
+        "cannot": ["cases:read", "cases:write"]
+      }
     },
     {
       "name": "unmatched identity gets nothing",
@@ -116,7 +175,12 @@
         "emailVerified": true,
         "claims": {}
       },
-      "expected": { "roles": [], "permissions": [], "can": [], "cannot": ["cases:read"] }
+      "expected": {
+        "roles": [],
+        "permissions": [],
+        "can": [],
+        "cannot": ["cases:read"]
+      }
     },
     {
       "name": "unverified email cannot grant a domain role",
@@ -128,7 +192,47 @@
         "domain": "acme.com",
         "claims": {}
       },
-      "expected": { "roles": [], "permissions": [], "can": [], "cannot": ["cases:read"] }
+      "expected": {
+        "roles": [],
+        "permissions": [],
+        "can": [],
+        "cannot": ["cases:read"]
+      }
+    },
+    {
+      "name": "a boundary caps what an agent can do for anyone",
+      "identity": {
+        "issuer": "https://auth.example.com",
+        "sub": "user-2",
+        "email": "alice@acme.com",
+        "emailVerified": true,
+        "domain": "acme.com",
+        "client": "bot",
+        "claims": {}
+      },
+      "expected": {
+        "roles": ["reader", "editor"],
+        "permissions": ["cases:read"],
+        "can": ["cases:read"],
+        "cannot": ["cases:write"]
+      }
+    },
+    {
+      "name": "a boundary turns '*' into what it allows",
+      "identity": {
+        "issuer": "https://auth.example.com",
+        "sub": "root-1",
+        "email": "root@example.com",
+        "emailVerified": true,
+        "client": "bot",
+        "claims": {}
+      },
+      "expected": {
+        "roles": ["admin"],
+        "permissions": ["cases:read"],
+        "can": ["cases:read"],
+        "cannot": ["cases:write", "cases:admin"]
+      }
     }
   ]
 }

@@ -197,5 +197,5 @@ distinct; collapsing them sends people to the wrong place.
 
 Source: packages/mcp-authz/src/ladder.ts
 
-See also: mcp-authz-gate/SKILL.md — for servers you did not write
-See also: mcp-authz-permission-map/SKILL.md — generating and checking the map
+See also: mcp-authz-gate/SKILL.md: for servers you did not write
+See also: mcp-authz-permission-map/SKILL.md: generating and checking the map

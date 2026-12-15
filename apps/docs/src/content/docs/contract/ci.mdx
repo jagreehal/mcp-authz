@@ -244,10 +244,74 @@ header names given to the step:
     CASES_TOKEN: ${{ secrets.CASES_LIST_TOKEN }}
 ```
 
-The server runs elsewhere, so nothing of it runs on the runner. For a server
-you front with [`createMcpProxy`](/mcp-authz/typescript/proxy/), mcp-authz
-checks the recorded permission map the same way:
+The server runs elsewhere, so nothing of it runs on the runner. A server you
+front with [`createMcpProxy`](/mcp-authz/typescript/proxy/) is checked the same
+way: the proxy compiles its policy against this record, so the record it holds
+the upstream to is the one `check` compares. Check the policy against it too:
 
 ```bash
-npx -y mcp-authz record --upstream https://vendor.example.com/mcp --check permissions.ts
+npx -y mcp-authz@<version> check policy.json --contracts mcp-contract
+```
+
+`--contracts` names the directory holding `<server>.schema.json` for each
+server the policy prices, so this works when each config is named after the
+server the policy gives it: `mcp-contract/cases.jsonc` for `cases`.
+
+## Gate policy changes
+
+`mcp-authz diff` says who gains access in a pull request that changes the
+policy, and `--no-new-access` fails the job when anyone does. `test` holds
+the policy to `mcp-authz.tests.json`. See the
+[CLI](/mcp-authz/typescript/cli/#diff).
+
+```yaml title=".github/workflows/policy.yml"
+name: policy
+
+on:
+  pull_request:
+    paths: ['policy.json', 'mcp-authz.tests.json', 'mcp-contract/**']
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5 # pin to a commit SHA
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: npx -y mcp-authz@<version> test policy.json --contracts mcp-contract
+      - run: >-
+          npx -y mcp-authz@<version> diff policy.json --contracts mcp-contract
+          --base "origin/$BASE" --no-new-access --format markdown >> "$GITHUB_STEP_SUMMARY"
+        env:
+          BASE: ${{ github.base_ref }}
+```
+
+`fetch-depth: 0` fetches the base branch, so `--base` can read the policy and
+its contracts as they were there. A pull request that gives someone new access
+then fails, with the gains in the job summary, and merging it is a decision a
+person makes on purpose.
+
+<Aside type="caution" title="Run the analyser pinned and unprivileged">
+  The analyser decides what passes, so pin it to a released version, `mcp-authz@<version>`, rather than
+  whatever the registry serves today. Run it on `pull_request`, not `pull_request_target`, with no secrets
+  and a read-only token: it reads files the pull request controls, and a `.ts` or `.js` policy or
+  deployment config is imported, so its code runs. Keep the policy and config as JSON where a pull request
+  can change them.
+</Aside>
+
+`--no-new-access` sees policy decisions only. An upstream that changes what a
+tool does, an identity provider that issues different claims, or a credential
+that gains rights all pass it.
+
+To catch a deployment change too, compare the two configs, read from files,
+and fail on a trust-boundary change:
+
+```bash
+git show "origin/$BASE:mcp-authz.config.json" > base.config.json
+npx -y mcp-authz@<version> diff policy.json --contracts mcp-contract --base "origin/$BASE" --no-new-access \
+  --base-config base.config.json --config mcp-authz.config.json --no-trust-boundary-changes
 ```

@@ -59,6 +59,8 @@ route classification or its scope step-up.
 ### The map comes from the document
 
 ```ts
+import { recordOperations, toPermissionsModule } from 'mcp-authz/openapi';
+
 writeFileSync('permissions.ts', toPermissionsModule(recordOperations(spec)));
 ```
 
@@ -126,4 +128,4 @@ first-run mistake worth reading rather than debugging.
 Source: packages/mcp-authz/src/openapi.ts
 
 See also: mcp-authz-audit/SKILL.md — the events both surfaces emit
-See also: mcp-authz-permission-map/SKILL.md — pricing and drift-checking a map
+See also: mcp-authz-permission-map/SKILL.md: pricing and drift-checking a map

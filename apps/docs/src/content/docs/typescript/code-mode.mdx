@@ -1,0 +1,133 @@
+---
+title: Code mode
+description: An execute tool whose scripts call the caller's own tools, each call priced, approved and audited, in a sandbox with nothing else.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Code mode adds one tool, `execute`, beside a portal's tools. The model writes
+a script that calls those tools, and gets one answer back instead of a round
+trip per call.
+
+The risk is that permission to run a script becomes permission to call
+whatever the script can name. Here it cannot. The `execute` request is authenticated
+once, before any script starts: a caller with no valid token gets the 401, and
+nothing runs. Each call the script makes then goes back through the
+[portal](/mcp-authz/typescript/portal/) as its own request, made for that
+caller, so it is priced, approved and audited exactly as if the caller had made
+it. With DPoP required, the caller's one proof covers the `execute` request,
+and is never presented again.
+
+Turn it on in the [deployment config](/mcp-authz/typescript/config/):
+
+```ts
+export default defineConfig({
+  // …
+  codeMode: { timeoutMs: 10_000, maxCalls: 50 },
+});
+```
+
+Or wrap a portal yourself:
+
+```ts
+import { createPortal, withCodeMode } from 'mcp-authz';
+import { authenticatorFor } from 'mcp-authz/proxy';
+
+const authenticate = authenticatorFor(shared);
+const portal = createPortal({ servers, compiled, authenticate });
+
+export default withCodeMode(portal, authenticate, { timeoutMs: 10_000, maxCalls: 50 });
+```
+
+| Option      | Default | Means                                           |
+| ----------- | ------- | ----------------------------------------------- |
+| `timeoutMs` | 10000   | Wall-clock limit for one script, calls included |
+| `maxCalls`  | 50      | The most tool calls one script may make         |
+
+## What the model sees
+
+`tools/list` returns the caller's tools as the portal lists them, plus
+`execute`. Its description lists the tools this caller can reach, and only
+those, as calls the script can make:
+
+```text
+Run JavaScript that calls these tools and returns a value. Each call is checked and recorded as if made directly.
+No network, files or timers; log(...) is collected and returned.
+
+- await cases.get_case(args): Get one case
+- await cases.search_cases(args): Search cases
+```
+
+`execute` takes `{ code }`: the body of an async function. Each server is in
+scope by its name when that can be a variable. Otherwise it gets an alias: `-`
+becomes `_`, a name that cannot start a variable gets a leading `_`, and `_`
+is added to a reserved word, to `servers` or `log`, or to an alias already
+taken (`case-tracker` is `case_tracker`, `3d` is `_3d`, `class` is `class_`). The description
+always shows the name to use. Every server is also on `servers`
+(`servers['case-tracker']`). `log(...)` collects lines.
+
+```js
+const found = await cases.search_cases({ status: 'open' });
+log('open cases', found.length);
+return Promise.all(found.slice(0, 3).map((c) => cases.get_case({ id: c.id })));
+```
+
+A call resolves to the tool's `structuredContent`, or its text when it has
+none, and rejects with the tool's error text when the result is `isError`.
+The script's return value comes back as JSON text, with the log after it. A
+script that throws comes back as an `isError` result with the message.
+
+## What each call still gets
+
+- **Only the caller's tools.** The script is given functions for the tools the
+  caller's listing showed, and nothing else. A reader's script has no
+  `cases.update_case`, and the host refuses any call outside that list with
+  `cases.update_case is not a tool this caller can reach.` before a request
+  is made.
+- **The full check.** Each call is a `tools/call` to the portal, carrying the
+  caller's own headers and token. The proxy verifies the token again, checks
+  the permission, any per-capability scope and the recorded definition, and
+  emits its decision event.
+- **Approval.** A tool priced with approval asks `onApproval` in the middle
+  of the script. A refusal rejects that one call.
+- **Audit.** Each call gets its own audit events, under the caller's identity.
+
+## The limits
+
+A script that runs past `timeoutMs` is stopped: `The script ran past 10000
+ms.` Call number `maxCalls + 1` and every one after it is refused:
+`A script may make at most 50 calls.`
+
+## The sandbox
+
+Each script runs in a fresh Node process, started with `--permission`, so it
+has no file system access, cannot start child processes and cannot start
+workers. The process is killed when the script finishes or its deadline
+passes.
+
+Inside that process the script runs in a `vm` context with no `fetch`,
+`process`, `require` or timers, and with code generation from strings and
+WebAssembly switched off: `eval` and `new Function` fail. The script and the
+host exchange only strings, through one function. No host object enters the
+context, so the usual way out of a `vm`, reaching the host's `Function`
+through one of its objects, has nothing to start from.
+
+<Aside type="caution" title="Not an OS boundary">
+  This is isolation at the level of V8 and the Node permission model. The script has no network because
+  nothing in its context can make a request, not because the kernel stops it, and a V8 or Node bug could undo
+  all of it. For a kernel boundary, run the deployment itself in a container without network access beyond
+  what the proxies need.
+</Aside>
+
+Code mode starts a Node process per script, so it needs a deployment that runs
+on Node.
+
+Turning code mode on or off is a trust-boundary change in
+[`diffDeployment`](/mcp-authz/typescript/config/#what-a-change-moves), because
+it gives every caller a tool that runs code.
+
+## Code mode over your own server
+
+When you wrote the server and embed mcp-authz in it, you can put a code-mode
+library of your own over the server built for one caller instead. See
+[Code mode](/mcp-authz/concepts/code-mode/) under How it works.

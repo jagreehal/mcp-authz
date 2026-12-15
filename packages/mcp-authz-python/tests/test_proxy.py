@@ -14,8 +14,11 @@ import httpx2
 import pytest
 from mcp.server.auth.provider import AccessToken
 
-from mcp_authz import AuditEvent, AuthorizationDecisionEvent, define_policy
+from mcp_authz import ApprovalDecision, ApprovalRequest, AuditEvent, AuthorizationDecisionEvent, define_policy
+from mcp_authz import _proxy_record as record_module
 from mcp_authz import proxy as proxy_module
+from mcp_authz.canonical_json import Json
+from mcp_authz.compile import CompiledPolicy, Contract, compile_policy
 from mcp_authz.policy import Principal
 from mcp_authz.proxy import McpProxy
 
@@ -23,25 +26,11 @@ RESOURCE = "https://mcp.acme.com/mcp"
 UPSTREAM = "https://vendor.example.com/mcp"
 ISSUER = "https://auth.acme.com"
 
-PERMISSIONS = {
-    "get_case": "cases:read",
-    "update_case": "cases:write",
-    "prompt:triage": "cases:read",
-    "prompt:escalate": "cases:write",
-    "resource:cases": "cases:read",
-    "resource:case": "cases:write",
+PRICES: dict[str, dict[str, Json]] = {
+    "tools": {"get_case": "cases:read", "update_case": "cases:write"},
+    "prompts": {"triage": "cases:read", "escalate": "cases:write"},
+    "resources": {"cases": "cases:read", "case": "cases:write"},
 }
-RESOURCE_URIS = {"resource:cases": "cases://all", "resource:case": "cases://case/{id}"}
-
-POLICY = define_policy(
-    {
-        "roles": {"reader": ["cases:read"], "lead": ["cases:read", "cases:write"]},
-        "rules": [
-            {"match": {"email": "dana@acme.com"}, "role": "reader"},
-            {"match": {"email": "alice@acme.com"}, "role": "lead"},
-        ],
-    }
-)
 
 DEFINITIONS: dict[str, dict[str, Any]] = {
     "get_case": {
@@ -57,6 +46,25 @@ DEFINITIONS: dict[str, dict[str, Any]] = {
     "resource:case": {"name": "case", "uriTemplate": "cases://case/{id}"},
     "server:instructions": {"instructions": "Cases for Acme."},
 }
+
+
+def _compiled(contract: Contract = DEFINITIONS, **prices: Mapping[str, Json]) -> CompiledPolicy:
+    """The policy compiled against one server, ``cases``, with any price replaced per kind."""
+
+    policy = define_policy(
+        {
+            "roles": {"reader": ["cases:read"], "lead": ["cases:read", "cases:write"]},
+            "rules": [
+                {"match": {"email": "dana@acme.com"}, "role": "reader"},
+                {"match": {"email": "alice@acme.com"}, "role": "lead"},
+            ],
+            "servers": {"cases": {kind: {**PRICES[kind], **prices.get(kind, {})} for kind in PRICES}},
+        }
+    )
+    compiled = compile_policy(policy, {"cases": contract}).value
+    assert compiled is not None
+    return compiled
+
 
 #: What the upstream lists, by method, as the proxy's own catalogue read sees it.
 LISTINGS: dict[str, dict[str, Any]] = {
@@ -147,16 +155,14 @@ def _sse(chunks: Iterable[bytes], status: int = 200) -> httpx2.Response:
     return httpx2.Response(status, headers={"content-type": "text/event-stream"}, content=stream())
 
 
-def _proxy(upstream: _Upstream | None = None, **overrides: Any) -> McpProxy:
+def _proxy(upstream: _Upstream | None = None, contract: Contract = DEFINITIONS, **overrides: Any) -> McpProxy:
     options: dict[str, Any] = {
         "resource_server_url": RESOURCE,
         "upstream_url": UPSTREAM,
         "upstream_bearer": "service-credential",
-        "policy": POLICY,
+        "compiled": _compiled(contract),
+        "server": "cases",
         "token_verifier": _Verifier(),
-        "permissions": PERMISSIONS,
-        "definitions": DEFINITIONS,
-        "resource_uris": RESOURCE_URIS,
         "authorization_servers": [ISSUER],
         "http_client": (upstream or _Upstream()).client(),
     }
@@ -491,26 +497,24 @@ class TestFilteringAnEventStream:
 
 class TestTheBootChecks:
     def test_refuses_a_priced_resource_with_no_uri_to_match_reads_against(self) -> None:
-        with pytest.raises(ValueError, match=r"resources/read by URI"):
-            _proxy(resource_uris={"resource:cases": "cases://all"})
+        contract = {**DEFINITIONS, "resource:case": {"name": "case"}}
+        with pytest.raises(ValueError, match=r"resources/read by URI") as error:
+            _proxy(contract=contract)
+        assert "  resource:case\n" in str(error.value)
 
-    def test_refuses_a_uri_naming_no_priced_capability(self) -> None:
-        with pytest.raises(ValueError, match=r"names no priced capability"):
-            _proxy(resource_uris={**RESOURCE_URIS, "resource:ghost": "cases://ghost"})
+    def test_refuses_a_server_the_compiled_policy_does_not_price(self) -> None:
+        with pytest.raises(ValueError, match=r"no server 'billing'\. It has: cases\."):
+            _proxy(server="billing")
 
-    def test_refuses_an_empty_permission(self) -> None:
-        with pytest.raises(ValueError, match=r"non-empty"):
-            _proxy(permissions={"get_case": ""}, resource_uris={})
+    def test_refuses_anything_but_a_compiled_policy(self) -> None:
+        result = compile_policy(define_policy({"roles": {}, "rules": []}), {})
+        with pytest.raises(TypeError, match=r"pass the value of a successful compile"):
+            _proxy(compiled=result)
 
-    def test_refuses_a_permission_no_role_grants(self) -> None:
-        with pytest.raises(ValueError, match=r"Unreachable capability"):
-            _proxy(permissions={"get_case": "cases:purge"}, resource_uris={})
-
-    def test_refuses_a_priced_capability_with_no_recorded_definition(self) -> None:
-        unrecorded = {label: d for label, d in DEFINITIONS.items() if label not in ("get_case", "prompt:triage")}
-        with pytest.raises(ValueError, match=r"no recorded definition") as error:
-            _proxy(definitions=unrecorded)
-        assert "  get_case\n  prompt:triage" in str(error.value)
+    def test_refuses_to_start_when_a_price_asks_for_a_person_and_nobody_is_asked(self) -> None:
+        compiled = _compiled(tools={"update_case": {"permission": "cases:write", "approval": "always"}})
+        with pytest.raises(ValueError, match=r"on 'cases', update_case require approval, and no on_approval"):
+            _proxy(compiled=compiled)
 
 
 def _changed(label: str, **fields: Any) -> dict[str, Any]:
@@ -568,7 +572,7 @@ class TestDefinitionPinning:
             (r.headers["mcp-method"], r.headers["authorization"], r.headers["mcp-protocol-version"])
             for r in upstream.own
         ]
-        assert own == [(method, "Bearer service-credential", MODERN) for method in proxy_module.LISTING_FIELDS]
+        assert own == [(method, "Bearer service-credential", MODERN) for method in record_module.LISTING_FIELDS]
 
     async def test_refuses_a_call_whose_upstream_definition_changed(self) -> None:
         upstream = _Upstream()
@@ -626,11 +630,11 @@ class TestDefinitionPinning:
         proxy = _proxy(upstream)
         responses = await asyncio.gather(*(_rpc(proxy, "tools/call", {"name": "get_case"}) for _ in range(3)))
         assert [r.status_code for r in responses] == [200, 200, 200]
-        assert len(upstream.own) == len(proxy_module.LISTING_FIELDS)
+        assert len(upstream.own) == len(record_module.LISTING_FIELDS)
 
     async def test_re_verifies_once_a_verification_is_a_minute_old(self, monkeypatch: pytest.MonkeyPatch) -> None:
         clock = _Clock()
-        monkeypatch.setattr(proxy_module, "time", SimpleNamespace(monotonic=clock.monotonic))
+        monkeypatch.setattr(record_module, "time", SimpleNamespace(monotonic=clock.monotonic))
         upstream = _Upstream()
         proxy = _proxy(upstream)
         assert (await _rpc(proxy, "tools/call", {"name": "get_case"})).status_code == 200
@@ -680,7 +684,7 @@ class TestServerInstructions:
     async def test_strips_instructions_nobody_recorded(self) -> None:
         definitions = {label: d for label, d in DEFINITIONS.items() if label != "server:instructions"}
         upstream = _Upstream(self._discover("Anything."))
-        response = await _rpc(_proxy(upstream, definitions=definitions), "server/discover")
+        response = await _rpc(_proxy(upstream, contract=definitions), "server/discover")
         assert "instructions" not in response.json()["result"]
 
     async def test_strips_changed_instructions_over_sse(self) -> None:
@@ -825,11 +829,14 @@ class TestDuplicateKeys:
 
 class TestNumbersInADefinition:
     async def test_a_recorded_1_0_matches_a_live_1(self) -> None:
-        recorded = {"name": "get_case", "inputSchema": {"type": "object", "properties": {"n": {"minimum": 1.0}}}}
+        recorded: dict[str, Json] = {
+            "name": "get_case",
+            "inputSchema": {"type": "object", "properties": {"n": {"minimum": 1.0}}},
+        }
         live = {"name": "get_case", "inputSchema": {"type": "object", "properties": {"n": {"minimum": 1}}}}
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [live]}]
-        proxy = _proxy(upstream, definitions={**DEFINITIONS, "get_case": recorded})
+        proxy = _proxy(upstream, contract={**DEFINITIONS, "get_case": recorded})
         assert (await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"n": 2}})).status_code == 200
 
 
@@ -877,7 +884,7 @@ class TestToolArguments:
         }
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        response = await _rpc(_proxy(upstream, definitions=definitions), "tools/call", {"name": "get_case"})
+        response = await _rpc(_proxy(upstream, contract=definitions), "tools/call", {"name": "get_case"})
         assert response.json()["error"]["code"] == -32602
         assert "'id' is a required property" in response.json()["error"]["message"]
 
@@ -891,7 +898,7 @@ class TestToolArguments:
         definitions = {**DEFINITIONS, "get_case": {**DEFINITIONS["get_case"], "inputSchema": schema}}
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        proxy = _proxy(upstream, definitions=definitions)
+        proxy = _proxy(upstream, contract=definitions)
         assert (await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"n": 5}})).status_code == 400
         assert (await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"n": 4}})).status_code == 200
 
@@ -900,7 +907,7 @@ class TestToolArguments:
         definitions = {**DEFINITIONS, "get_case": {**DEFINITIONS["get_case"], "inputSchema": schema}}
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        proxy = _proxy(upstream, definitions=definitions)
+        proxy = _proxy(upstream, contract=definitions)
         response = await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"id": "x"}})
         assert "could not be checked" in response.json()["error"]["message"]
         assert upstream.requests == []
@@ -1019,7 +1026,7 @@ class TestToolOutput:
         definitions = {**DEFINITIONS, "get_case": {**DEFINITIONS["get_case"], "outputSchema": schema}}
         upstream = _Upstream(_tool_result({"content": [], "structuredContent": {"count": 2}}))
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        response = await _rpc(_proxy(upstream, definitions=definitions), "tools/call", {"name": "get_case"})
+        response = await _rpc(_proxy(upstream, contract=definitions), "tools/call", {"name": "get_case"})
         assert _result(response)["isError"] is True
 
 
@@ -1051,7 +1058,7 @@ class TestSchemasNeverReachOut:
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
         response = await _rpc(
-            _proxy(upstream, definitions=definitions), "tools/call", {"name": "get_case", "arguments": {"id": "x"}}
+            _proxy(upstream, contract=definitions), "tools/call", {"name": "get_case", "arguments": {"id": "x"}}
         )
         assert response.status_code == 400
         message = response.json()["error"]["message"]
@@ -1071,7 +1078,7 @@ class TestSchemasNeverReachOut:
         definitions = {**DEFINITIONS, "get_case": {**DEFINITIONS["get_case"], "inputSchema": schema}}
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        proxy = _proxy(upstream, definitions=definitions)
+        proxy = _proxy(upstream, contract=definitions)
         assert (await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"id": "C-1"}})).status_code == 200
         too_long = await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"id": "C-1234"}})
         assert "is too long" in too_long.json()["error"]["message"]
@@ -1082,7 +1089,7 @@ class TestSchemasNeverReachOut:
         upstream = _Upstream()
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
         response = await _rpc(
-            _proxy(upstream, definitions=definitions), "tools/call", {"name": "get_case", "arguments": {"id": "x"}}
+            _proxy(upstream, contract=definitions), "tools/call", {"name": "get_case", "arguments": {"id": "x"}}
         )
         assert response.status_code == 400
         assert "the recorded schema could not be checked (invalid schema:" in response.json()["error"]["message"]
@@ -1110,7 +1117,7 @@ class TestErrorResultsAndExactNumbers:
         result = {"content": [], "structuredContent": {"count": 9007199254740993}}
         upstream = _Upstream(_tool_result(result))
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        proxy = _proxy(upstream, definitions=definitions)
+        proxy = _proxy(upstream, contract=definitions)
 
         # One past 2**53: a float would read it as 2**53 and let it through.
         over = await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"n": 9007199254740993}})
@@ -1144,7 +1151,7 @@ class TestExactNumbers:
     def _proxy_with(self, upstream: _Upstream, **schemas: Any) -> McpProxy:
         definitions = {**DEFINITIONS, "get_case": {**DEFINITIONS["get_case"], **schemas}}
         upstream.listings["tools/list"] = [{"tools": [definitions["get_case"]]}]
-        return _proxy(upstream, definitions=definitions)
+        return _proxy(upstream, contract=definitions)
 
     @pytest.mark.parametrize(
         ("schema", "arguments", "refused"),
@@ -1370,3 +1377,92 @@ class TestUpstreamCredentialPerPerson:
 
         assert (await _rpc(proxy, "tools/call", {"name": "get_case"})).status_code == 200
         assert upstream.requests[0].headers["authorization"] == "Bearer service-credential"
+
+
+UPDATE_ALWAYS: dict[str, Json] = {"update_case": {"permission": "cases:write", "approval": "always"}}
+
+
+class TestApproval:
+    async def test_asks_a_person_before_a_call_its_price_says_needs_one(self) -> None:
+        asked: list[ApprovalRequest] = []
+        events: list[AuditEvent] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalDecision:
+            asked.append(request)
+            return ApprovalDecision(True, by="lead@acme.com")
+
+        upstream = _Upstream()
+        compiled = _compiled(tools=UPDATE_ALWAYS)
+        proxy = _proxy(upstream, compiled=compiled, on_approval=approve, on_audit=events.append)
+        call = {"name": "update_case", "arguments": {"id": "C1"}}
+        response = await _rpc(proxy, "tools/call", call, token="alice@acme.com")
+
+        assert response.status_code == 200
+        assert [(r.kind, r.name, r.permission, dict(r.arguments)) for r in asked] == [
+            ("tool", "update_case", "cases:write", {"id": "C1"})
+        ]
+        assert len(upstream.requests) == 1
+        assert [(event.phase, event.approved_by) for event in events] == [
+            ("attempt", None),
+            ("success", "lead@acme.com"),
+        ]
+        assert events[1].to_dict()["bundle"] == compiled.provenance.bundle_digest
+
+    async def test_a_no_ends_the_call_before_the_upstream_sees_it(self) -> None:
+        events: list[AuditEvent] = []
+
+        async def refuse(request: ApprovalRequest) -> ApprovalDecision:
+            return ApprovalDecision(False, by="lead@acme.com", reason="not today")
+
+        upstream = _Upstream()
+        proxy = _proxy(upstream, compiled=_compiled(tools=UPDATE_ALWAYS), on_approval=refuse, on_audit=events.append)
+        response = await _rpc(proxy, "tools/call", {"name": "update_case"}, token="alice@acme.com")
+
+        assert response.status_code == 403
+        assert response.json()["error"] == {"code": -32003, "message": "update_case was not approved: not today"}
+        assert upstream.requests == []
+        assert [(event.phase, event.decision, event.approved_by, event.error) for event in events] == [
+            ("attempt", "allow", None, None),
+            ("refused", "deny", "lead@acme.com", "update_case was not approved: not today"),
+        ]
+
+    async def test_asks_only_about_calls_whose_arguments_meet_a_condition(self) -> None:
+        asked: list[ApprovalRequest] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalDecision:
+            asked.append(request)
+            return ApprovalDecision(True, by="lead@acme.com")
+
+        when: Json = {"when": [{"argument": "amount", "above": 100}]}
+        compiled = _compiled(tools={"update_case": {"permission": "cases:write", "approval": when}})
+        proxy = _proxy(compiled=compiled, on_approval=approve)
+        for amount in (5, 500.5):
+            call = {"name": "update_case", "arguments": {"amount": amount}}
+            assert (await _rpc(proxy, "tools/call", call, token="alice@acme.com")).status_code == 200
+
+        assert [str(request.arguments["amount"]) for request in asked] == ["500.5"]
+
+    async def test_asks_about_a_resource_read_by_the_resource_it_reads(self) -> None:
+        asked: list[ApprovalRequest] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalDecision:
+            asked.append(request)
+            return ApprovalDecision(True, by="lead@acme.com")
+
+        compiled = _compiled(resources={"cases": {"permission": "cases:read", "approval": "always"}})
+        proxy = _proxy(compiled=compiled, on_approval=approve)
+
+        assert (await _rpc(proxy, "resources/read", {"uri": "cases://all"})).status_code == 200
+        assert [(request.kind, request.name) for request in asked] == [("resource", "cases")]
+
+
+class TestClosedResources:
+    async def test_a_turned_off_resource_closes_every_uri_it_covers(self) -> None:
+        contract = {**DEFINITIONS, "resource:secret_case": {"name": "secret_case", "uri": "cases://case/secret"}}
+        proxy = _proxy(compiled=_compiled(contract, resources={"secret_case": False}))
+
+        refused = await _rpc(proxy, "resources/read", {"uri": "cases://case/secret"}, token="alice@acme.com")
+        assert refused.status_code == 403
+        assert "'resource:secret_case', which also covers this URI and is turned off" in refused.text
+        allowed = await _rpc(proxy, "resources/read", {"uri": "cases://case/C1"}, token="alice@acme.com")
+        assert allowed.status_code == 200, allowed.text

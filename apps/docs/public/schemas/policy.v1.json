@@ -1,0 +1,649 @@
+{
+  "$id": "https://jagreehal.github.io/mcp-authz/schemas/policy.v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "version": {
+      "type": "number",
+      "const": 1
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A permission, such as cases:read."
+      },
+      "description": "The permission catalogue, when you keep one."
+    },
+    "roles": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "description": "Each role's permissions. '*' grants every permission, including ones priced later."
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Names the rule in explain, audit and diffs. Defaults to rules[i]."
+          },
+          "match": {
+            "type": "object",
+            "properties": {
+              "issuer": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The token's issuer, exactly."
+              },
+              "sub": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The subject, exactly. Only unique within its issuer: name one."
+              },
+              "client": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The agent's client_id or azp, exactly. Set only for an issuer trusted to vouch for it."
+              },
+              "email": {
+                "type": "string",
+                "pattern": "@",
+                "description": "A verified email. The part before the @ is exact; the domain is matched in any case."
+              },
+              "domain": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The verified email's domain, in any case. Use claim { hd } for a Workspace."
+              },
+              "claim": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Token claims by dotted path. A list claim matches when it contains the value."
+              }
+            },
+            "additionalProperties": false,
+            "description": "Every field given must hold. An empty match matches every caller."
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ],
+            "description": "The role or roles it grants."
+          },
+          "deny": {
+            "type": "boolean",
+            "const": true,
+            "description": "Grants nothing, whatever else matched."
+          }
+        },
+        "required": [
+          "match"
+        ],
+        "additionalProperties": false
+      },
+      "description": "Who holds which role. A deny that matches wins."
+    },
+    "servers": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "tools": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A permission, such as cases:read."
+                },
+                {
+                  "type": "boolean",
+                  "const": false,
+                  "description": "Switched off: nobody reaches it, whatever their roles."
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "permission": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "A permission, such as cases:read."
+                    },
+                    "approval": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "always",
+                          "description": "A person approves each call, with its arguments, before it runs."
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "when": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "above": {
+                                        "type": "number"
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "above"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "below": {
+                                        "type": "number"
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "below"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "equals": {
+                                        "type": [
+                                          "string",
+                                          "number",
+                                          "boolean"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "equals"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "in": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": [
+                                            "string",
+                                            "number"
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "in"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "when"
+                          ],
+                          "additionalProperties": false,
+                          "description": "A person approves only calls whose arguments meet a condition, e.g. { argument: 'amount', above: 20 }."
+                        }
+                      ],
+                      "description": "When a person must also say yes."
+                    }
+                  },
+                  "required": [
+                    "permission",
+                    "approval"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "What it costs to reach this capability."
+            },
+            "description": "Each tool by name. One the server offers but this leaves out is unreachable."
+          },
+          "prompts": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A permission, such as cases:read."
+                },
+                {
+                  "type": "boolean",
+                  "const": false,
+                  "description": "Switched off: nobody reaches it, whatever their roles."
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "permission": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "A permission, such as cases:read."
+                    },
+                    "approval": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "always",
+                          "description": "A person approves each call, with its arguments, before it runs."
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "when": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "above": {
+                                        "type": "number"
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "above"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "below": {
+                                        "type": "number"
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "below"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "equals": {
+                                        "type": [
+                                          "string",
+                                          "number",
+                                          "boolean"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "equals"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "in": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": [
+                                            "string",
+                                            "number"
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "in"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "when"
+                          ],
+                          "additionalProperties": false,
+                          "description": "A person approves only calls whose arguments meet a condition, e.g. { argument: 'amount', above: 20 }."
+                        }
+                      ],
+                      "description": "When a person must also say yes."
+                    }
+                  },
+                  "required": [
+                    "permission",
+                    "approval"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "What it costs to reach this capability."
+            },
+            "description": "Each prompt by name. One the server offers but this leaves out is unreachable."
+          },
+          "resources": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A permission, such as cases:read."
+                },
+                {
+                  "type": "boolean",
+                  "const": false,
+                  "description": "Switched off: nobody reaches it, whatever their roles."
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "permission": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "A permission, such as cases:read."
+                    },
+                    "approval": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "always",
+                          "description": "A person approves each call, with its arguments, before it runs."
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "when": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "above": {
+                                        "type": "number"
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "above"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "below": {
+                                        "type": "number"
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "below"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "equals": {
+                                        "type": [
+                                          "string",
+                                          "number",
+                                          "boolean"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "equals"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "argument": {
+                                        "type": "string",
+                                        "pattern": "^[A-Za-z_][\\w-]*$"
+                                      },
+                                      "in": {
+                                        "minItems": 1,
+                                        "type": "array",
+                                        "items": {
+                                          "type": [
+                                            "string",
+                                            "number"
+                                          ]
+                                        }
+                                      }
+                                    },
+                                    "required": [
+                                      "argument",
+                                      "in"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "when"
+                          ],
+                          "additionalProperties": false,
+                          "description": "A person approves only calls whose arguments meet a condition, e.g. { argument: 'amount', above: 20 }."
+                        }
+                      ],
+                      "description": "When a person must also say yes."
+                    }
+                  },
+                  "required": [
+                    "permission",
+                    "approval"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "What it costs to reach this capability."
+            },
+            "description": "Each resource by name. One the server offers but this leaves out is unreachable."
+          }
+        },
+        "additionalProperties": false
+      },
+      "description": "What each server's capabilities cost, by the server's name."
+    },
+    "boundaries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Names the boundary in explain and decisions. Defaults to boundaries[i]."
+          },
+          "match": {
+            "type": "object",
+            "properties": {
+              "issuer": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The token's issuer, exactly."
+              },
+              "sub": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The subject, exactly. Only unique within its issuer: name one."
+              },
+              "client": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The agent's client_id or azp, exactly. Set only for an issuer trusted to vouch for it."
+              },
+              "email": {
+                "type": "string",
+                "pattern": "@",
+                "description": "A verified email. The part before the @ is exact; the domain is matched in any case."
+              },
+              "domain": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The verified email's domain, in any case. Use claim { hd } for a Workspace."
+              },
+              "claim": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "Token claims by dotted path. A list claim matches when it contains the value."
+              }
+            },
+            "additionalProperties": false,
+            "description": "Every field given must hold. An empty match matches every caller."
+          },
+          "allow": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A permission, such as cases:read."
+            },
+            "description": "The most anyone it matches may hold, whatever their roles grant."
+          }
+        },
+        "required": [
+          "match",
+          "allow"
+        ],
+        "additionalProperties": false
+      },
+      "description": "Ceilings. Every boundary that matches caps the grant; none grants."
+    }
+  },
+  "required": [
+    "roles",
+    "rules"
+  ],
+  "additionalProperties": false,
+  "description": "An mcp-authz policy document."
+}

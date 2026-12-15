@@ -13,7 +13,7 @@ it('reports each distinct changed definition while deduplicating repeated listin
 
   const record = holdToRecord(
     new Map([['search', { name: 'search', description: 'approved' }]]),
-    { url: 'https://upstream.example/mcp', bearer: 'service-token' },
+    { url: 'https://upstream.example/mcp' },
     {
       report(finding) {
         findings.push(Promise.resolve(finding));
@@ -21,8 +21,10 @@ it('reports each distinct changed definition while deduplicating repeated listin
     },
   );
 
+  const credential = { bearer: 'service-token', key: 'service' };
+
   for (const description of ['changed once', 'changed once', 'changed again']) {
-    expect(record.matches('search', { name: 'search', description })).toBe(false);
+    expect(record.matches('search', { name: 'search', description }, credential)).toBe(false);
   }
 
   const events = await Promise.all(findings);

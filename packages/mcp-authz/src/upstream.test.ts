@@ -24,13 +24,13 @@ describe('forwardToUpstream', () => {
       }),
       {
         url: 'https://upstream.example/mcp',
-        bearer: 'svc',
         fetch: async (input: string | URL | Request) => {
           seen = new Request(input).headers;
 
           return new Response('{}');
         },
       },
+      { bearer: 'svc' },
     );
 
     expect(seen?.get('x-hop-token')).toBeNull();

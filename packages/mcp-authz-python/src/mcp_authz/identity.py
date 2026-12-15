@@ -15,3 +15,5 @@ class Identity:
     email_verified: bool = False
     domain: str | None = None
     claims: Mapping[str, Any] = field(default_factory=dict)
+    client: str | None = None
+    """The agent acting for the caller (`client_id`/`azp`), only from an issuer trusted to vouch for it."""

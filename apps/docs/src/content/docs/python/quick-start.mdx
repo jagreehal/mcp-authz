@@ -97,8 +97,7 @@ token, and then never sends it.
 
 4. **Check the claims your rules need.** `iss`, `sub`, `aud` and `exp` are
    always required. Any `email` or `domain` rule also needs `email` and
-   `email_verified: true`. A Workspace `domain` rule reads `hd`, so the AS has to
-   pass it through from Google.
+   `email_verified: true`. A rule on a Workspace `hd` claim needs the AS to pass it through from Google.
 
 </Steps>
 

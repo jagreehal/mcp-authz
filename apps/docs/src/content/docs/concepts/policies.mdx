@@ -55,15 +55,18 @@ policy = define_policy({
 
 ## How a rule matches
 
-Match on `issuer`, `sub`, `email`, `domain`, or any verified `claim`. Claim
-paths are dotted. A scalar must equal, and an array must contain.
+Match on `issuer`, `sub`, `email`, `domain`, `client`, or any verified
+`claim`. Claim paths are dotted. A scalar must equal, and an array must contain.
 
 Every matching rule applies and the permissions union. One `deny` match beats
 all of them.
 
 Email and domain rules match only when the identity mapper marked the email as
-verified. In Python, `domain` falls back to the part after `@` when the issuer
-passes no `hd` claim.
+verified. `email` compares the part before the `@` exactly and the domain
+without case. `domain` is the verified email's domain and nothing else, in both
+languages; to match a Google Workspace, match its `hd` claim:
+`{ claim: { hd: 'acme.com' } }`. Give a rule an `id` and `explain` and the
+audit log name it; otherwise it is `rules[i]`.
 
 Stable identities are the pair `(issuer, sub)`, not `sub` alone. Name `issuer`
 in a rule when one policy accepts identities from more than one issuer.
@@ -71,6 +74,64 @@ in a rule when one policy accepts identities from more than one issuer.
 <Aside type="caution" title="Matching no rule means no permissions">
   No setting changes that. A default that can be widened eventually is, and the failure is silent.
 </Aside>
+
+## Boundaries
+
+A rule grants. A boundary only takes away: whoever it matches keeps only the
+permissions in its `allow`, whatever their roles grant.
+
+```json
+{
+  "roles": { "lead": ["cases:read", "cases:write"] },
+  "rules": [{ "id": "leads", "match": { "domain": "acme.com" }, "role": "lead" }],
+  "boundaries": [{ "id": "triage-bot", "match": { "client": "triage-bot" }, "allow": ["cases:read"] }]
+}
+```
+
+A lead calling directly can update a case. The same lead acting through the
+`triage-bot` agent can only read: the boundary caps what that agent can do on
+anyone's behalf.
+
+- A boundary never grants. A caller no rule matches still holds nothing.
+- Every boundary that matches applies, so the caller keeps only what all of
+  them allow.
+- A role granting `'*'` is capped too: within a boundary, `*` becomes what
+  the boundary allows.
+- `allow` must name permissions the policy can grant. A boundary allowing one
+  nobody can hold fails when the policy is defined:
+  `Policy boundary 0 allows 'cases:delete', but it is absent from the permission catalogue.`
+- A boundary's `match` takes the same fields as a rule's. Its `id` defaults to
+  `boundaries[i]` and shares one namespace with rule ids.
+
+A decision a boundary took away says so, naming it:
+
+```ts
+compiled.decide(leadViaTriageBot, 'cases', 'update_case');
+// { effect: 'deny', reason: 'outside-boundary', permission: 'cases:write', boundary: 'triage-bot' }
+```
+
+`explain` lists the boundaries that capped the grant in `boundedBy`, each
+with its `id`, `index` and `allow`. `mcp-authz diff` reports removing a
+boundary as new access, for an identity acting through that client.
+
+### Where `client` comes from
+
+`client` is the OAuth client acting for the caller. The verifier sets it from
+the token's `client_id`, or `azp`, only when told to trust the issuer for it:
+
+```ts
+createMcpProxy({
+  // …
+  verifier: { jwksUri, trustClientId: true },
+});
+```
+
+In a [deployment config](/mcp-authz/typescript/config/#login) it is
+`login: { provider: 'oidc', issuer, trustClientId: true }`. Trust it only for
+an authorization server that authenticates its clients, such as with CIMD or a
+registered confidential client. A name a client registered for itself proves
+nothing. Without `trustClientId`, no identity carries a client, and a boundary
+keyed on `client` never matches.
 
 ## Names the compiler checks
 
@@ -131,7 +192,8 @@ const { principal, matched, deniedBy } = policy.explain(identity);
 
 `matched` carries every rule that fired, each with its index in your `rules`
 array, so the answer points at the line an administrator edits. `deniedBy` is
-set when a deny emptied the grant. Nothing on the request path calls this, so it
+set when a deny emptied the grant, and `boundedBy` when a
+[boundary](#boundaries) capped it. Nothing on the request path calls this, so it
 costs a served request nothing.
 
 The [CLI](/mcp-authz/typescript/cli/) answers the same question from a terminal,
@@ -163,6 +225,34 @@ npx mcp-authz explain policy.json --identity alice.json
 
 </TabItem>
 </Tabs>
+
+## One policy from several owners
+
+`composePolicies` builds one policy from modules each team owns: an identity
+module with the roles and rules, and a module per server with its prices.
+
+```ts
+import { composePolicies, definePolicy } from 'mcp-authz';
+import identity from './policy/identity.json' with { type: 'json' };
+import payments from './policy/payments.json' with { type: 'json' };
+import cases from './policy/cases.json' with { type: 'json' };
+
+const policy = definePolicy(composePolicies([identity, payments, cases]));
+```
+
+Nothing is merged deeply and order does not matter. `roles`, `rules` and
+`permissions` each have one owner, and so does each `servers.<name>`. A
+second definition is an error naming both modules, because a silent override
+is a grant nobody reviewed:
+
+```text
+'servers.payments' is defined in policy modules 1 and 2: each part has one owner.
+```
+
+Every module must be `version` 1, or leave it out.
+
+Boundaries are the one part more than one module may hold. Every module's boundaries apply, because a
+boundary only ever takes away, and they are sorted so the composed document does not depend on module order.
 
 ## Entitlements a config file cannot hold
 

@@ -70,18 +70,20 @@ it after the minute without listing, and `wrap` checks it first and refuses.
 ```bash
 PORT=8400 TOKEN=svc pnpm --filter mcp-authz-test-server http
 
-npx tsx packages/mcp-authz/src/cli.ts record \
-  --upstream http://127.0.0.1:8400/mcp --token svc --out /tmp/permissions.ts
+TOKEN=svc npx tsx packages/mcp-contract/src/cli.ts record /tmp/cases.jsonc \
+  --url http://127.0.0.1:8400/mcp --header 'Authorization: Bearer ${TOKEN}'
 ```
+
+That writes `/tmp/cases.schema.json` beside it, the contract a policy compiles
+against.
 
 Point [proxy-example](../proxy-example) at it with `UPSTREAM_URL` and
 `UPSTREAM_TOKEN=svc`. Restart the server with `RUG_PULL=1`, or start it with
 `RUG_PULL_AFTER`, and `search_cases` drops out of the proxy's listings, and a
-call to it is refused. Run `record --check` to see what changed:
+call to it is refused. Run `check` to see what changed:
 
 ```bash
-npx tsx packages/mcp-authz/src/cli.ts record \
-  --upstream http://127.0.0.1:8400/mcp --token svc --check /tmp/permissions.ts
+TOKEN=svc npx tsx packages/mcp-contract/src/cli.ts check /tmp/cases.jsonc
 ```
 
 The proxy speaks MCP 2026-07-28 only, so the client you point at it must too.
@@ -122,7 +124,7 @@ pnpm --filter mcp-authz-test-server test
 | Rewritten instructions     | `wrap` and the proxy remove them; `check` shows `~ server instructions`                                                                                                                                          |
 | Shared caches              | A proxy listing carries `cacheScope: "private"` and `Cache-Control: private, no-store`                                                                                                                           |
 | Repeated JSON keys         | The proxy refuses a `tools/call` body that names two tools under one key                                                                                                                                         |
-| `record --check` gaps      | It fails on a rewritten description and on a `DEFINITIONS` with a gap                                                                                                                                            |
+| Gaps in the record         | `mcp-contract check` fails on a rewritten description, and a policy pricing a capability the record lacks does not compile                                                                                       |
 | Arguments refused          | `wrap` (-32602) and the proxy (400) refuse a `search_cases` query over 200 characters before the server runs                                                                                                     |
 | Output withheld            | With `BAD_OUTPUT` or `NO_STRUCTURED`, `count_cases`'s answer is replaced by an `isError` result saying it broke the approved `outputSchema`                                                                      |
 | Output flagged             | With `INJECTED_OUTPUT` or `INJECTED_RESOURCE`, `get_case`'s answer arrives whole, after a `⚠ mcp-contract` notice to treat it as data                                                                            |

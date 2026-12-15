@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { describe, expect, it } from 'vitest';
+import { compile, compileOrThrow } from './compile';
+import { diffPolicy } from './diff';
+import type { AccessChange } from './diff';
 import { definePolicy } from './policy';
 import type { Policy, PolicySpec } from './policy';
 import { emitDecision } from './decision';
@@ -18,6 +21,7 @@ const identitySchema = z.object({
   sub: z.string(),
   email: z.string().optional(),
   emailVerified: z.boolean(),
+  client: z.string().optional(),
   domain: z.string().optional(),
   claims: z.record(z.string(), z.json()),
 });
@@ -25,21 +29,27 @@ const identitySchema = z.object({
 const matchSchema = z.object({
   issuer: z.string().optional(),
   sub: z.string().optional(),
+  client: z.string().optional(),
   email: z.string().optional(),
   domain: z.string().optional(),
   claim: z.record(z.string(), z.string()).optional(),
 });
 
 const policySchema = z.object({
+  version: z.literal(1).optional(),
   permissions: z.array(z.string()).optional(),
   roles: z.record(z.string(), z.array(z.string())),
   rules: z.array(
     z.object({
+      id: z.string().optional(),
       match: matchSchema.optional(),
       role: z.union([z.string(), z.array(z.string())]).optional(),
       deny: z.boolean().optional(),
     }),
   ),
+  boundaries: z
+    .array(z.object({ id: z.string().optional(), match: matchSchema, allow: z.array(z.string()) }))
+    .optional(),
 });
 
 const decisionFixtures = z.object({
@@ -71,6 +81,60 @@ const explanationFixtures = z.object({
         deniedBy: z.number().nullable(),
         roles: z.array(z.string()),
         permissions: z.array(z.string()),
+      }),
+    }),
+  ),
+});
+
+const matchingFixtures = z.object({
+  policy: policySchema,
+  cases: z.array(
+    z.object({
+      name: z.string(),
+      identity: identitySchema,
+      expected: z.object({ matched: z.array(z.string()), roles: z.array(z.string()) }),
+    }),
+  ),
+});
+
+const compileFixtures = z.object({
+  cases: z.array(
+    z.object({
+      name: z.string(),
+      // Shapes definePolicy and compile check themselves, typed so they reach those checks as config would.
+      policy: z.custom<PolicySpec>(),
+      contracts: z.record(z.string(), z.record(z.string(), z.record(z.string(), z.json()))),
+      expected: z.object({
+        ok: z.boolean(),
+        diagnostics: z.array(z.string()),
+        decisions: z
+          .array(
+            z.object({
+              identity: identitySchema,
+              server: z.string(),
+              label: z.string(),
+              decision: z.record(z.string(), z.unknown()),
+            }),
+          )
+          .optional(),
+        provenance: z.json().optional(),
+      }),
+    }),
+  ),
+});
+
+const diffFixtures = z.object({
+  contracts: z.record(z.string(), z.record(z.string(), z.record(z.string(), z.json()))),
+  before: z.custom<PolicySpec>(),
+  cases: z.array(
+    z.object({
+      name: z.string(),
+      after: z.custom<PolicySpec>(),
+      expected: z.object({
+        status: z.string(),
+        classes: z.number(),
+        added: z.array(z.string()),
+        removed: z.array(z.string()),
       }),
     }),
   ),
@@ -139,7 +203,7 @@ const definitionFixtures = z.object({
 });
 
 const fixture = <S extends z.ZodType>(path: string, schema: S): z.infer<S> =>
-  schema.parse(JSON.parse(readFileSync(new URL(`../../../conformance/v1/${path}`, import.meta.url), 'utf8')));
+  schema.parse(JSON.parse(readFileSync(new URL(`../../../conformance/v2/${path}`, import.meta.url), 'utf8')));
 
 describe('the cross-language policy contract', () => {
   const decisions = fixture('policy/decisions.json', decisionFixtures);
@@ -185,6 +249,61 @@ describe('the cross-language policy contract', () => {
 
   it.each(validation.cases)('rejects $name', ({ policy, errorIncludes }) => {
     expect(() => definePolicy(policy)).toThrow(errorIncludes);
+  });
+
+  const matching = fixture('policy/matching.json', matchingFixtures);
+
+  it.each(matching.cases)('matches: $name', ({ identity, expected }) => {
+    const { matched, principal } = definePolicy(matching.policy).explain(identity);
+
+    expect(matched.map((rule) => rule.id)).toEqual(expected.matched);
+    expect(principal.roles).toEqual(expected.roles);
+  });
+});
+
+describe('the cross-language compile contract', () => {
+  const compiled = fixture('compile/compile.json', compileFixtures);
+
+  it.each(compiled.cases)('$name', async ({ policy, contracts, expected }) => {
+    const result = await compile({ policy: definePolicy(policy), contracts });
+
+    expect(result.ok).toBe(expected.ok);
+    expect([...new Set(result.diagnostics.map((diagnostic) => diagnostic.code))].toSorted()).toEqual(
+      expected.diagnostics,
+    );
+
+    if (!result.ok) {
+      return;
+    }
+
+    expect(result.value.provenance).toEqual(expected.provenance);
+
+    for (const { identity, server, label, decision } of expected.decisions ?? []) {
+      expect(result.value.decide(identity, server, label)).toEqual(decision);
+    }
+  });
+});
+
+/** Each change as the fixture writes it. */
+function moves(changes: ReadonlyArray<AccessChange>): Array<string> {
+  return changes.map((c) => `${c.server}/${c.label} ${c.before.effect} -> ${c.after.effect}`).toSorted();
+}
+
+describe('the cross-language diff contract', () => {
+  const { contracts, before, cases } = fixture('diff/diff.json', diffFixtures);
+
+  it.each(cases)('$name', async ({ after, expected }) => {
+    const result = diffPolicy(
+      await compileOrThrow({ policy: definePolicy(before), contracts }),
+      await compileOrThrow({ policy: definePolicy(after), contracts }),
+    );
+
+    expect({
+      status: result.status,
+      classes: result.classes,
+      added: result.status === 'expanded' ? moves(result.added) : [],
+      removed: result.status === 'expanded' || result.status === 'restricted' ? moves(result.removed) : [],
+    }).toEqual(expected);
   });
 });
 

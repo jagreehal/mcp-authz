@@ -99,8 +99,21 @@ client and checks what that person gets:
 | `alice@foo.com` | `email: 'alice@foo.com'` → editor | the reader's tools plus `transfer_credit` and `update_case`, and the write runs |
 | `sam@other.com` | none                              | a 403                                                                           |
 
-All five providers share the policy and the recorded `src/permissions.ts`.
-Provider details live in `src/providers.ts`.
+All five providers share `src/policy.ts`, whose `servers.cases` prices each
+capability, and the contract recorded in `src/contracts/cases.schema.json`.
+`proxyFor` compiles the two at boot. The providers come from `mcp-authz/login`.
+
+## Check it with MCP Inspector
+
+`pnpm smoke:inspector` starts a local OpenID issuer, the test-server and the real
+`mcp-authz serve`, then uses the pinned MCP Inspector CLI as three people. It checks that
+Dana lists and calls only the read tools, Alice also gets the write tools, Sam is refused,
+and a forged token is refused. Run `pnpm build` first. Inspector needs Node ^22.23.4,
+^24.22.1 or >=26.12.1.
+
+Inspector's ad-hoc runs speak the legacy protocol by default. This proxy serves MCP
+2026-07-28 only, so pass `--protocol-era modern` (or `auto`) when you point Inspector at it
+yourself.
 
 ## Two questions per token
 
@@ -138,9 +151,11 @@ so it advertises a URL the proxy can reach.
 
 1. Register an OAuth app with the provider for this server alone. Add your MCP
    client's callback as a redirect URI.
-2. Record your upstream and give every tool a permission:
-   `npx mcp-authz record --upstream "$UPSTREAM_URL" --token "$UPSTREAM_TOKEN" --out src/permissions.ts`
-3. Edit `src/policy.ts`.
+2. Record your upstream:
+   `npx -y mcp-contract record src/contracts/cases.jsonc --url "$UPSTREAM_URL" --header 'Authorization: Bearer ${UPSTREAM_TOKEN}'`
+3. Edit `src/policy.ts`: the roles and rules, and a price for each capability
+   under `servers.cases`. `npx mcp-authz check src/policy.ts` compiles it
+   against the record.
 4. Start the proxy:
 
 ```bash

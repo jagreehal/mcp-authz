@@ -12,7 +12,7 @@ metadata:
     - 'jagreehal/mcp-authz:packages/mcp-authz/src/tools.ts'
     - 'jagreehal/mcp-authz:packages/mcp-authz/src/decision.ts'
     - 'jagreehal/mcp-authz:packages/mcp-authz-python/src/mcp_authz/audit.py'
-    - 'jagreehal/mcp-authz:conformance/v1/audit/events.json'
+    - 'jagreehal/mcp-authz:conformance/v2/audit/events.json'
 ---
 
 # mcp-authz — the record tying a person to an action
@@ -115,12 +115,12 @@ Source: packages/mcp-authz/src/tools.ts
 
 ### MEDIUM Renaming a key in a sink
 
-`conformance/v1/audit/events.json` pins the type strings and the key sets, and
+`conformance/v2/audit/events.json` pins the type strings and the key sets, and
 both packages read it. Adding an optional key is fine and does not move the
 `v1`; renaming or re-meaning one breaks a query somebody has stored, and fails
 the conformance test.
 
-Source: conformance/v1/audit/events.json
+Source: conformance/v2/audit/events.json
 
 See also: mcp-authz-authz/SKILL.md — declaring the capability an event describes
 See also: mcp-authz-openapi/SKILL.md — the same events over an HTTP API

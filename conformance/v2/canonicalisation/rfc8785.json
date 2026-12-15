@@ -1,0 +1,55 @@
+{
+  "description": "RFC 8785 examples. Each input is JSON text; parse it, canonicalise it, and expect output exactly.",
+  "cases": [
+    {
+      "name": "section 3.2.2: numbers, strings and literals",
+      "input": "{\"numbers\":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001],\"string\":\"\\u20ac$\\u000F\\u000aA'\\u0042\\u0022\\u005c\\\\\\\"\\/\",\"literals\":[null,true,false]}",
+      "output": "{\"literals\":[null,true,false],\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27],\"string\":\"€$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}"
+    },
+    {
+      "name": "section 3.2.3: keys sorted by UTF-16 code unit",
+      "input": "{\"\\u20ac\":\"Euro Sign\",\"\\r\":\"Carriage Return\",\"\\ufb33\":\"Hebrew Letter Dalet With Dagesh\",\"1\":\"One\",\"\\ud83d\\ude00\":\"Emoji: Grinning Face\",\"\\u0080\":\"Control\",\"\\u00f6\":\"Latin Small Letter O With Diaeresis\"}",
+      "output": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}"
+    },
+    {
+      "name": "integer-like keys sort as strings, not numbers",
+      "input": "{\"2\":\"two\",\"10\":\"ten\",\"b\":[{\"z\":1,\"a\":2}]}",
+      "output": "{\"10\":\"ten\",\"2\":\"two\",\"b\":[{\"a\":2,\"z\":1}]}"
+    },
+    {
+      "name": "appendix B: negative zero",
+      "input": "-0",
+      "output": "0"
+    },
+    {
+      "name": "appendix B: smallest subnormal",
+      "input": "5e-324",
+      "output": "5e-324"
+    },
+    {
+      "name": "appendix B: largest double",
+      "input": "1.7976931348623157e308",
+      "output": "1.7976931348623157e+308"
+    },
+    {
+      "name": "appendix B: 1e20 stays plain",
+      "input": "100000000000000000000",
+      "output": "100000000000000000000"
+    },
+    {
+      "name": "appendix B: 1e21 switches to exponent",
+      "input": "1e21",
+      "output": "1e+21"
+    },
+    {
+      "name": "appendix B: 1e-6 stays plain",
+      "input": "0.000001",
+      "output": "0.000001"
+    },
+    {
+      "name": "appendix B: below 1e-6 uses exponent",
+      "input": "9.999999999999997e-7",
+      "output": "9.999999999999997e-7"
+    }
+  ]
+}

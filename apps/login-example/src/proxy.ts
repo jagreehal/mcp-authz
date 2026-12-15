@@ -1,9 +1,10 @@
+import { compileOrThrow } from 'mcp-authz';
+import { recordFrom } from 'mcp-contract';
 import { createMcpProxy } from 'mcp-authz/proxy';
-import { providerLogin } from './login';
-import { DEFINITIONS, PERMISSIONS, RESOURCE_URIS } from './permissions';
+import cases from './contracts/cases.schema.json' with { type: 'json' };
 import { policy as defaultPolicy } from './policy';
-import { clerk, github, google, microsoft, okta } from './providers';
-import type { Provider } from './providers';
+import { clerk, github, google, microsoft, okta, providerLogin } from 'mcp-authz/login';
+import type { Provider } from 'mcp-authz/login';
 
 export type ProxyOptions = {
   resourceServerUrl: URL;
@@ -14,18 +15,16 @@ export type ProxyOptions = {
 };
 
 /** The upstream's tools, filtered per person, behind whichever provider signs them in. */
-export function proxyFor(
+export async function proxyFor(
   provider: Provider,
   { resourceServerUrl, upstream, allowUnboundTokens, policy = defaultPolicy }: ProxyOptions,
-): (request: Request) => Promise<Response> {
+): Promise<(request: Request) => Promise<Response>> {
   return createMcpProxy({
     resourceServerUrl,
     ...providerLogin(provider, { resourceServerUrl, allowUnboundTokens }),
     requiredScopes: provider.scopes,
-    policy,
-    permissions: PERMISSIONS,
-    definitions: DEFINITIONS,
-    resourceUris: RESOURCE_URIS,
+    compiled: await compileOrThrow({ policy, contracts: { cases: recordFrom(cases) } }),
+    server: 'cases',
     upstream,
   });
 }
@@ -76,7 +75,7 @@ export function providerFromEnv(env: Record<string, string | undefined>, resourc
 
 export function proxyFromEnv(
   env: Record<string, string | undefined> = process.env,
-): (request: Request) => Promise<Response> {
+): Promise<(request: Request) => Promise<Response>> {
   const resourceServerUrl = new URL(required(env, 'MCP_PUBLIC_URL'));
 
   return proxyFor(providerFromEnv(env, resourceServerUrl), {

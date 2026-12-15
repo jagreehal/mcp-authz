@@ -14,7 +14,7 @@ import { z } from 'zod';
  */
 
 /** Where an AS publishes metadata, most specific first (RFC 8414, then OIDC). */
-function candidates(issuer: string): Array<string> {
+export function metadataUrls(issuer: string): Array<string> {
   const url = new URL(issuer);
   const path = url.pathname === '/' ? '' : url.pathname.replace(/\/$/, '');
 
@@ -48,7 +48,7 @@ export async function discoverOAuth(issuer: string, options: DiscoverOptions = {
   const get = options.fetch ?? globalThis.fetch;
   const tried: Array<string> = [];
 
-  for (const url of candidates(issuer)) {
+  for (const url of metadataUrls(issuer)) {
     tried.push(url);
     const response = await get(url).catch(() => undefined);
 

@@ -1,0 +1,432 @@
+{
+  "description": "A policy compiled against recorded contracts. Each implementation must report the same diagnostic codes, reach the same decision for each identity and capability, and name the bundle with the same digests: RFC 8785 canonical JSON, then sha256. The policy digest covers the policy as it was understood (ids filled in, roles de-duplicated, every rule's deny written out), not the bytes of the file.",
+  "cases": [
+    {
+      "name": "a policy that compiles, with warnings",
+      "policy": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "auditor": ["audit:read"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": ["editor", "editor"]
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "gone"
+            },
+            "deny": true
+          },
+          {
+            "match": {
+              "email": "dana@acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              },
+              "close_case": false
+            },
+            "prompts": {
+              "triage": "cases:read"
+            },
+            "resources": {
+              "case": "cases:read",
+              "all": "cases:read"
+            }
+          }
+        }
+      },
+      "contracts": {
+        "cases": {
+          "get_case": {
+            "name": "get_case",
+            "description": "Read one case",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "update_case": {
+            "name": "update_case",
+            "description": "Change one case",
+            "inputSchema": {
+              "type": "object"
+            }
+          },
+          "close_case": {
+            "name": "close_case",
+            "description": "Close a case"
+          },
+          "search_cases": {
+            "name": "search_cases",
+            "description": "Find cases"
+          },
+          "prompt:triage": {
+            "name": "triage",
+            "description": "Walk a failure"
+          },
+          "resource:case": {
+            "name": "case",
+            "uriTemplate": "cases://case/{id}"
+          },
+          "resource:all": {
+            "name": "all",
+            "uri": "cases://all"
+          },
+          "server:instructions": {
+            "instructions": "Search before you read a case. Café ☕"
+          }
+        },
+        "billing": {
+          "invoice": {
+            "name": "invoice"
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "diagnostics": ["email-without-issuer", "server-not-in-policy", "unassigned", "unused-permission"],
+        "decisions": [
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "dana",
+              "email": "dana@acme.com"
+            },
+            "server": "cases",
+            "label": "get_case",
+            "decision": {
+              "effect": "allow",
+              "permission": "cases:read"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "dana",
+              "email": "dana@acme.com"
+            },
+            "server": "cases",
+            "label": "update_case",
+            "decision": {
+              "effect": "deny",
+              "reason": "no-permission",
+              "permission": "cases:write"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "alice",
+              "email": "alice@acme.com"
+            },
+            "server": "cases",
+            "label": "update_case",
+            "decision": {
+              "effect": "require-approval",
+              "permission": "cases:write"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "alice",
+              "email": "alice@acme.com"
+            },
+            "server": "cases",
+            "label": "close_case",
+            "decision": {
+              "effect": "deny",
+              "reason": "disabled"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "alice",
+              "email": "alice@acme.com"
+            },
+            "server": "cases",
+            "label": "search_cases",
+            "decision": {
+              "effect": "deny",
+              "reason": "unassigned"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "alice",
+              "email": "alice@acme.com"
+            },
+            "server": "cases",
+            "label": "resource:case",
+            "decision": {
+              "effect": "allow",
+              "permission": "cases:read"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "alice",
+              "email": "alice@acme.com"
+            },
+            "server": "cases",
+            "label": "nothing",
+            "decision": {
+              "effect": "deny",
+              "reason": "unknown-capability"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "alice",
+              "email": "alice@acme.com"
+            },
+            "server": "billing",
+            "label": "invoice",
+            "decision": {
+              "effect": "deny",
+              "reason": "unknown-capability"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "gone",
+              "email": "gone@acme.com"
+            },
+            "server": "cases",
+            "label": "get_case",
+            "decision": {
+              "effect": "deny",
+              "reason": "denied-by-rule",
+              "permission": "cases:read",
+              "rule": "gone"
+            }
+          },
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "emailVerified": true,
+              "claims": {},
+              "sub": "eve",
+              "email": "eve@elsewhere.com"
+            },
+            "server": "cases",
+            "label": "prompt:triage",
+            "decision": {
+              "effect": "deny",
+              "reason": "no-permission",
+              "permission": "cases:read"
+            }
+          }
+        ],
+        "provenance": {
+          "schemaVersion": 1,
+          "evaluator": "mcp-authz-evaluator/2",
+          "policyDigest": "sha256:2001ae0e36bf6c95d6695e6d8fbb8d14e0400e037216680013fac372bd78ac62",
+          "contractDigests": {
+            "cases": "sha256:a84d134901d58d8321491f0f0ee1803617c6e5f2835da2b7050d66f1c8270cd8"
+          },
+          "bundleDigest": "sha256:cafe2e70e5abc1f729076444f0e289cdba5478f6a57555cae9956df4970794a3"
+        }
+      }
+    },
+    {
+      "name": "a policy that does not compile",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "delete_case": "cases:read"
+            }
+          },
+          "payroll": {
+            "tools": {
+              "run": "cases:read"
+            }
+          }
+        }
+      },
+      "contracts": {
+        "cases": {
+          "get_case": {
+            "name": "get_case"
+          },
+          "resource:fixed": {
+            "name": "fixed",
+            "uriTemplate": "cases://fixed"
+          }
+        }
+      },
+      "expected": {
+        "ok": false,
+        "diagnostics": ["bad-template", "no-contract", "not-recorded", "unassigned"]
+      }
+    },
+    {
+      "name": "approval conditions on arguments",
+      "policy": {
+        "version": 1,
+        "roles": {
+          "payer": ["payments:send"]
+        },
+        "rules": [
+          {
+            "id": "finance",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "payer"
+          }
+        ],
+        "servers": {
+          "payments": {
+            "tools": {
+              "send_payment": {
+                "permission": "payments:send",
+                "approval": {
+                  "when": [
+                    {
+                      "argument": "amount",
+                      "above": 999.5
+                    },
+                    {
+                      "argument": "currency",
+                      "in": ["BTC", "ETH"]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "contracts": {
+        "payments": {
+          "send_payment": {
+            "name": "send_payment",
+            "description": "Send a payment",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "type": "number"
+                },
+                "currency": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "ok": true,
+        "diagnostics": [],
+        "provenance": {
+          "schemaVersion": 1,
+          "evaluator": "mcp-authz-evaluator/2",
+          "policyDigest": "sha256:ccf0b698b4d5deaa1e0a72e3316304e6e0580dcef2372db89462be8e71614633",
+          "contractDigests": {
+            "payments": "sha256:a3668809818987b60ba13d6a9aa2f8d905d38998590549d0fe0ad80e022f7780"
+          },
+          "bundleDigest": "sha256:b6e5ec0b6c79e876c2c1680fa4340f4e91624887bea86fa43d4a8ab2e82370de"
+        },
+        "decisions": [
+          {
+            "identity": {
+              "issuer": "https://auth.acme.com",
+              "sub": "erin",
+              "email": "erin@acme.com",
+              "emailVerified": true,
+              "claims": {}
+            },
+            "server": "payments",
+            "label": "send_payment",
+            "decision": {
+              "effect": "require-approval",
+              "permission": "payments:send",
+              "when": [
+                {
+                  "argument": "amount",
+                  "above": 999.5
+                },
+                {
+                  "argument": "currency",
+                  "in": ["BTC", "ETH"]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

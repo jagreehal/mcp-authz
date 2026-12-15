@@ -48,6 +48,14 @@ export type VerifierOptions = {
    * `match` does. A token that does carry an email is checked as before.
    */
   requireEmail?: boolean;
+  /**
+   * Trust this issuer to vouch for the client acting for the caller, and set
+   * `Identity.client` from the token's `client_id` or `azp`, so boundaries can
+   * key on it. Only for an AS that authenticates its clients (CIMD, a
+   * registered confidential client): a self-registered name proves nothing.
+   * Defaults to false, when no identity carries a client.
+   */
+  trustClientId?: boolean;
 };
 
 const invalidToken = (message: string) => new OAuthError(OAuthErrorCode.InvalidToken, message);
@@ -165,7 +173,15 @@ export function jwksVerifier(options: VerifierOptions): OAuthTokenVerifier & {
         resource: options.resource,
         // The whole payload rides along so policy can match on IdP group claims
         // without this file having to know which claim an IdP puts them in.
-        extra: { issuer: options.issuer, sub, email, emailVerified, domain, claims: payload },
+        extra: {
+          issuer: options.issuer,
+          sub,
+          email,
+          emailVerified,
+          domain,
+          client: clientOf(payload, options),
+          claims: payload,
+        },
       };
     },
 
@@ -237,6 +253,13 @@ function builtInVerifier(options: {
 
 const subjectSchema = z.object({ issuer: nonEmpty, sub: nonEmpty });
 
+/** The vouched-for client, or nothing when this issuer is not trusted to vouch for one. */
+function clientOf(payload: JWTPayload, options: VerifierOptions): string | undefined {
+  return options.trustClientId === true
+    ? (nonEmpty.safeParse(payload.client_id).data ?? nonEmpty.safeParse(payload.azp).data)
+    : undefined;
+}
+
 /** Default identity mapper for custom verifiers using `AuthInfo.extra`. */
 export function identityFromAuth(auth: AuthInfo): Identity {
   const extra = auth.extra ?? {};
@@ -252,7 +275,7 @@ export function identityFromAuth(auth: AuthInfo): Identity {
     throw invalidToken('Verified token carried an invalid email.');
   }
 
-  return {
+  const identity: Identity = {
     issuer: subject.data.issuer,
     sub: subject.data.sub,
     email: email.data,
@@ -260,4 +283,12 @@ export function identityFromAuth(auth: AuthInfo): Identity {
     domain: text.safeParse(extra.domain).data,
     claims: VERIFIED_CLAIMS.parse(extra.claims),
   };
+
+  const client = nonEmpty.safeParse(extra.client).data;
+
+  if (client !== undefined) {
+    identity.client = client;
+  }
+
+  return identity;
 }

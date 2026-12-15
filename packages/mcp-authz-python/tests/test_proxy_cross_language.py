@@ -6,7 +6,7 @@ canonicalisation difference shows up, as a false positive that hides an honest
 tool. So this records with the real CLI and enforces with the real proxy.
 
 Needs Node 24, the workspace's node_modules and a built CLI
-(``pnpm install && pnpm --filter mcp-authz build``); skips without them.
+(``pnpm install && pnpm --filter mcp-contract build``); skips without them.
 """
 
 from __future__ import annotations
@@ -25,11 +25,11 @@ import httpx
 import pytest
 from mcp.server.auth.provider import AccessToken
 
-from mcp_authz import define_policy
+from mcp_authz import compile_policy, define_policy
 from mcp_authz.proxy import McpProxy
 
 ROOT = Path(__file__).parents[3]
-CLI = ROOT / "packages" / "mcp-authz" / "dist" / "cli.js"
+CLI = ROOT / "packages" / "mcp-contract" / "dist" / "cli.js"
 TEST_SERVER = ROOT / "apps" / "test-server"
 NODE = shutil.which("node")
 MODERN = "2026-07-28"
@@ -40,24 +40,22 @@ REQUIRED = os.environ.get("MCP_AUTHZ_CROSS_LANGUAGE") == "1"
 pytestmark = pytest.mark.skipif(
     not REQUIRED and (NODE is None or not CLI.exists() or not (TEST_SERVER / "node_modules" / "tsx").exists()),
     reason="needs node, apps/test-server/node_modules and a built TypeScript CLI "
-    "(pnpm install && pnpm --filter mcp-authz build)",
+    "(pnpm install && pnpm --filter mcp-contract build)",
 )
 
 PRICES = {
-    "search_cases": "cases:read",
-    "get_case": "cases:read",
-    "count_cases": "cases:read",
-    "get_account": "cases:read",
-    "transfer_credit": "cases:write",
-    "prompt:triage": "cases:read",
-    "resource:cases": "cases:read",
-    "resource:case": "cases:read",
-    "resource:secrets": "cases:read",
-    "update_case": "cases:write",
-    "delete_case": "cases:write",
-    "run_query": "cases:write",
-    "prompt:payroll_report": "payroll:read",
-    "resource:payroll": "payroll:read",
+    "tools": {
+        "search_cases": "cases:read",
+        "get_case": "cases:read",
+        "count_cases": "cases:read",
+        "get_account": "cases:read",
+        "transfer_credit": "cases:write",
+        "update_case": "cases:write",
+        "delete_case": "cases:write",
+        "run_query": "cases:write",
+    },
+    "prompts": {"triage": "cases:read", "payroll_report": "payroll:read"},
+    "resources": {"cases": "cases:read", "case": "cases:read", "secrets": "cases:read", "payroll": "payroll:read"},
 }
 
 POLICY = define_policy(
@@ -67,6 +65,7 @@ POLICY = define_policy(
             {"match": {"email": "dana@acme.com"}, "role": "reader"},
             {"match": {"email": "root@acme.com"}, "role": "admin"},
         ],
+        "servers": {"cases": PRICES},
     }
 )
 
@@ -110,37 +109,49 @@ def _upstream(**env: str) -> Iterator[str]:
         process.wait(timeout=10)
 
 
-def _node(*args: str) -> str:
-    return subprocess.run([cast(str, NODE), *args], check=True, capture_output=True, text=True, cwd=ROOT).stdout
+def _node(*args: str, env: Mapping[str, str] | None = None) -> str:
+    return subprocess.run(
+        [cast(str, NODE), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        env={**os.environ, **(env or {})},
+    ).stdout
 
 
 @pytest.fixture(scope="module")
 def recorded(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
-    """PERMISSIONS, DEFINITIONS and RESOURCE_URIS as the TypeScript CLI writes them, from a clean server."""
+    """Each capability's definition, as mcp-contract records them from a clean server."""
 
-    module = tmp_path_factory.mktemp("record") / "permissions.ts"
+    config = tmp_path_factory.mktemp("record") / "cases.jsonc"
     with _upstream() as url:
-        _node(str(CLI), "record", "--upstream", url, "--token", "svc", "--out", str(module))
-    # Node 24 strips the module's types natively, so it is read as written.
-    script = (
-        "const m = await import(process.argv[1]);"
-        "console.log(JSON.stringify({permissions: m.PERMISSIONS, definitions: m.DEFINITIONS, uris: m.RESOURCE_URIS}))"
-    )
-    return cast(dict[str, Any], json.loads(_node("--input-type=module", "-e", script, module.as_uri())))
+        # The header names the variable, so the token never lands in the file.
+        _node(
+            str(CLI),
+            "record",
+            str(config),
+            "--url",
+            url,
+            "--header",
+            "Authorization: Bearer ${TOKEN}",
+            env={"TOKEN": "svc"},
+        )
+    return cast(dict[str, Any], json.loads(config.with_name("cases.schema.json").read_text())["x-mcp-contract-tools"])
 
 
 def _proxy(recorded: Mapping[str, Any], url: str) -> McpProxy:
-    assert all(value.startswith("TODO") for value in recorded["permissions"].values())
-    assert set(recorded["permissions"]) == set(PRICES)
+    result = compile_policy(POLICY, {"cases": recorded})
+    assert result.value is not None, result.diagnostics
+    # Every recorded capability is priced, so nothing reaches the proxy unassigned.
+    assert not [d for d in result.diagnostics if d.code == "unassigned"], result.diagnostics
     return McpProxy(
         resource_server_url="https://mcp.acme.com/mcp",
         upstream_url=url,
         upstream_bearer="svc",
-        policy=POLICY,
+        compiled=result.value,
+        server="cases",
         token_verifier=_Verifier(),
-        permissions=PRICES,
-        definitions=recorded["definitions"],
-        resource_uris=recorded["uris"],
     )
 
 
@@ -219,7 +230,7 @@ async def test_a_clean_upstream_matches_its_typescript_record(recorded: dict[str
         assert listed.headers["cache-control"] == "private, no-store"
 
         discovered = _message(await _rpc(proxy, "server/discover"))["result"]
-        assert discovered["instructions"] == recorded["definitions"]["server:instructions"]["instructions"]
+        assert discovered["instructions"] == recorded["server:instructions"]["instructions"]
 
 
 async def test_a_rug_pulled_tool_is_refused_before_any_listing(recorded: dict[str, Any]) -> None:

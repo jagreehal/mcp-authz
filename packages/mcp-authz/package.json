@@ -39,6 +39,14 @@
       "types": "./dist/openapi.d.ts",
       "import": "./dist/openapi.js"
     },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/config.js"
+    },
+    "./login": {
+      "types": "./dist/login.d.ts",
+      "import": "./dist/login.js"
+    },
     "./otel": {
       "types": "./dist/otel.d.ts",
       "import": "./dist/otel.js"
@@ -57,6 +65,7 @@
     "dev": "tsdown --watch",
     "test": "vitest run --coverage && prettier --write docs/stories.md",
     "test:watch": "vitest",
+    "test:controls": "tsx src/__tests__/prove-controls.ts",
     "type-check": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
@@ -94,7 +103,9 @@
     "@typescript/native": "npm:typescript@^7.0.2",
     "ajv": "^8.20.0",
     "executable-stories-vitest": "9.2.0",
+    "fast-check": "4.11.0",
     "tsdown": "^0.23.8",
+    "tsx": "^4.23.15",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^5.1.2"
   },

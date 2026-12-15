@@ -9,28 +9,37 @@ import { Aside } from '@astrojs/starlight/components';
 When all you have is an address, `mcp_authz.proxy` is the enforce-only edge.
 
 ```python
-from mcp_authz import JwtVerifier
+from mcp_authz import JwtVerifier, compile_policy, define_policy
 from mcp_authz.proxy import McpProxy
+
+contract = json.loads(Path("contracts/cases.schema.json").read_text())["x-mcp-contract-tools"]
+result = compile_policy(define_policy(document), {"cases": contract})
+assert result.value is not None, result.diagnostics
 
 app = McpProxy(
     resource_server_url="https://mcp.acme.com/mcp",
     upstream_url="https://vendor.example.com/mcp",
     upstream_bearer=lambda: os.environ["VENDOR_TOKEN"],   # or a str
-    policy=policy,
+    compiled=result.value,
+    server="cases",               # the policy's name for this upstream
     token_verifier=JwtVerifier(
         issuer="https://auth.acme.com",
         jwks_uri="https://auth.acme.com/.well-known/jwks.json",
         resource="https://mcp.acme.com/mcp",
     ),
-    permissions=PERMISSIONS,      # {"get_case": "cases:read", "resource:cases": "cases:read", ...}
-    resource_uris=RESOURCE_URIS,  # {"resource:cases": "cases://all", ...}
     authorization_servers=["https://auth.acme.com"],
     emitter="cases-proxy",
     on_decision=lambda event: log.warning("access", extra=event.to_dict()),
     on_audit=lambda event: audit_log.write(event.to_dict()),
+    on_approval=ask_a_lead,       # required when the policy prices an approval
     upstream_timeout=30.0,        # seconds; unset waits as long as the client
 )
 ```
+
+The compiled policy carries everything the proxy enforces on `server`: each
+capability's permission, whether a person must approve it, the definition
+`mcp-contract record` captured for it, and each resource's URI or template. A
+server name the compiled policy does not know fails at construction.
 
 An ASGI app: run it under uvicorn, or mount it beside whatever already serves
 your other routes.
@@ -54,7 +63,19 @@ never retries, so treat a `504` on a write as an unknown outcome.
 forwarded tool call, prompt get or resource read, then `success` or `failure`
 under the same `call_id`. When the `attempt` write raises, the call does not run
 and the caller gets a `503`. A terminal write that raises goes to
-`on_audit_error`. These are the TypeScript proxy's events, key for key.
+`on_audit_error`. Each event carries `bundle`, the compiled policy's bundle
+digest. These are the TypeScript proxy's events, key for key.
+
+## Approval
+
+A price with `approval: "always"` asks `on_approval` about each call before the
+upstream sees it, with the call's own arguments. A price with
+`approval: {"when": [...]}` asks only when the arguments meet a condition, and
+asks when a condition cannot read its argument. A no, a timeout
+(`approval_timeout`, 45 seconds by default) or an approver that raises answers
+`403` with `-32003`, and the audit log records the call as `refused`. A yes
+puts the approver in the outcome event's `approved_by`. A policy that prices an
+approval fails at construction when no `on_approval` is given.
 
 ## It is stricter than the in-process seams
 
@@ -66,8 +87,8 @@ embedded modes do not have to:
   One of the two is lying about what it does, and neither answer can be trusted
   over the other. A request with no routing headers is authorized from the
   JSON-RPC body, which is what the upstream will act on.
-- **An invocation the map does not price** is refused, so a tool the upstream
-  added after the map was written inherits nothing.
+- **An invocation the policy does not price**, or prices `false`, is refused,
+  so a tool the upstream added after the contract was recorded inherits nothing.
 - **A catalogue it cannot read** — wrong content type, over the byte cap,
   unparseable — is withheld with a 502. A listing served unfiltered hands every
   caller the map.
@@ -86,13 +107,14 @@ bounds a single message in either direction.
 ## Resources are priced by URI
 
 A `resources/list` names a resource; a `resources/read` carries a URI. The
-permission map is keyed by label, so `resource_uris` maps each priced
-`resource:` label to the URI or template it answers on, and construction fails
-if one has none rather than advertising a resource it would then refuse to read.
+proxy reads each resource's `uri` or `uriTemplate` from its recorded
+definition, and construction fails when a priced resource has none rather than
+advertising a resource it would then refuse to read.
 
-Where several templates cover one URI, every one of their permissions must be
-satisfied. Which registration the upstream routes a URI to is its business, not
-something to guess from the order of a map.
+Where several resources cover one URI, every one of their permissions must hold.
+Which registration the upstream routes a URI to is its business, not something
+to guess from the order of a map. A resource the policy prices `false`, or
+leaves unassigned, closes every URI it covers, whatever else covers it too.
 
 <Aside type="note">
 

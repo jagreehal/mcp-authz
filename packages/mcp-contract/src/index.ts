@@ -30,9 +30,22 @@ export {
 
 export { addedSignals, lookalikes } from './signals';
 
+export { PACKAGE } from './package-pin';
+
+export { parseJsonc, recordAt, recordFrom } from './wrap-config';
+
+export { estimateTokens } from './wrap';
+
 export { checkArguments, screenResult, withNotice, type Screened, type ToolResult } from './screen';
 
-export { hasDuplicateKey, parseChecked, PARSED_JSON, PARSED_OBJECT, type ParsedJson } from './strict-json';
+export {
+  hasDuplicateKey,
+  parseChecked,
+  parseVerbatim,
+  PARSED_JSON,
+  PARSED_OBJECT,
+  type ParsedJson,
+} from './strict-json';
 
 export {
   definitionChanged,

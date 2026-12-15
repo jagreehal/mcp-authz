@@ -1,0 +1,42 @@
+{
+  "$schema": "https://jagreehal.github.io/mcp-authz/schemas/policy.v1.json",
+  "version": 1,
+  "roles": {
+    "reader": ["cases:read"],
+    "editor": ["cases:read", "cases:write"]
+  },
+  "rules": [
+    {
+      "id": "staff-read",
+      "match": {
+        "issuer": "https://auth.acme.com",
+        "domain": "acme.com"
+      },
+      "role": "reader"
+    },
+    {
+      "id": "alice-edits",
+      "match": {
+        "issuer": "https://auth.acme.com",
+        "email": "alice@acme.com"
+      },
+      "role": "editor"
+    }
+  ],
+  "servers": {
+    "cases": {
+      "tools": {
+        "search_cases": "cases:read",
+        "get_case": "cases:read",
+        "update_case": "cases:write"
+      },
+      "prompts": {
+        "triage": "cases:read"
+      },
+      "resources": {
+        "cases": "cases:read",
+        "case": "cases:read"
+      }
+    }
+  }
+}

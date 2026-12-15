@@ -12,6 +12,8 @@ export default defineConfig({
     proxy: 'src/proxy.ts',
     openapi: 'src/openapi.ts',
     otel: 'src/otel.ts',
+    login: 'src/login.ts',
+    config: 'src/config.ts',
   },
   format: ['esm'],
   dts: true,

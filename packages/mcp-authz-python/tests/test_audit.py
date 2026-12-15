@@ -27,7 +27,7 @@ from mcp_authz import (
     gate,
 )
 
-FIXTURES = Path(__file__).resolve().parents[3] / "conformance" / "v1" / "audit" / "events.json"
+FIXTURES = Path(__file__).resolve().parents[3] / "conformance" / "v2" / "audit" / "events.json"
 
 POLICY = define_policy(
     {

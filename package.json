@@ -18,6 +18,7 @@
     "lint": "oxlint",
     "test": "turbo test",
     "test:conformance": "pnpm --filter mcp-authz exec vitest run src/conformance.test.ts",
+    "test:controls": "pnpm --filter mcp-authz test:controls",
     "ratchet:python": "autoratchet check --base main packages/mcp-authz-python apps/python-example",
     "verify:python": "pnpm ratchet:python && uv --directory packages/mcp-authz-python run ruff check src tests && uv --directory packages/mcp-authz-python run mypy src tests && uv --directory packages/mcp-authz-python run pytest && uv --directory packages/mcp-authz-python build && pnpm smoke:python-package",
     "type-check": "turbo type-check",

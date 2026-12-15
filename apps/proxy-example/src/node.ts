@@ -10,7 +10,7 @@ init({
 });
 
 const port = Number(process.env.PORT ?? 8300);
-const fetch = proxyFromEnv(process.env);
+const fetch = await proxyFromEnv(process.env);
 
 await listenMcp(fetch, {
   port,
