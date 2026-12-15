@@ -106,7 +106,7 @@ describe('wrap', () => {
     story.and('a visible tool still runs, and only it reached the upstream');
     const result = await client.callTool({ name: 'search_cases', arguments: {} });
     expect(result.content).toEqual([{ type: 'text', text: 'search_cases done' }]);
-    expect(log()).toContain('upstream ran search_cases');
+    await expect.poll(log).toContain('upstream ran search_cases');
     expect(log()).not.toContain('upstream ran delete_case');
   });
 
