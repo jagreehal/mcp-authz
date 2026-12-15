@@ -697,7 +697,7 @@ class TestServerInstructions:
 class TestTheMethodAllowList:
     async def test_refuses_an_unknown_method_without_forwarding_it(self) -> None:
         upstream = _Upstream()
-        for method in ("logging/setLevel", "tasks/get", "sampling/createMessage"):
+        for method in ("logging/setLevel", "tasks/list", "sampling/createMessage"):
             response = await _rpc(_proxy(upstream), method, token="alice@acme.com")
             assert response.status_code == 400
             assert response.json()["error"]["code"] == -32601

@@ -429,6 +429,33 @@
         }
       },
       "errorIncludes": "tools 'refund' must be a permission, false, or"
+    },
+    {
+      "name": "a skill priced with an approval",
+      "policy": {
+        "roles": {
+          "reader": ["payments:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "payments": {
+            "skills": {
+              "refunds": {
+                "permission": "payments:read",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'payments' skills 'refunds' asks for approval, but a skill is read file by file"
     }
   ]
 }

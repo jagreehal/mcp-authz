@@ -18,11 +18,11 @@ A [deployment config](/mcp-authz/typescript/config/) with more than one server
 is a portal already. To build one yourself:
 
 ```ts
-import { compileOrThrow, createPortal, definePolicy } from 'mcp-authz';
+import { compileOrThrow, createPortal, parsePolicy } from 'mcp-authz';
 import { authenticatorFor, createMcpProxy } from 'mcp-authz/proxy';
 
 const compiled = await compileOrThrow({
-  policy: definePolicy(document),
+  policy: parsePolicy(document),
   contracts: { cases: casesContract, billing: billingContract },
 });
 
@@ -77,9 +77,9 @@ refused with JSON-RPC `-32602`:
 ## Listings
 
 `tools/list` and `prompts/list` ask every server, follow each one's pages, and
-merge the answers, each name prefixed. `resources/list` and
-`resources/templates/list` merge the same way without a prefix, because a
-resource is addressed by its URI. Each proxy has already filtered its own
+merge the answers, each name prefixed. `resources/list`,
+`resources/templates/list` and `skills/list` merge the same way without a prefix, because a
+resource or a skill is addressed by its URI. Each proxy has already filtered its own
 listing for the caller.
 
 The merged listing is the caller's alone: `cacheScope: "private"`,
@@ -100,8 +100,15 @@ it is, so a caller with no token still gets the `401` and its challenge.
 
 `resources/read` names a URI, not a server. The portal sends it to the one
 server whose recorded contract has a resource or template covering that URI.
-`subscriptions/listen` and a `completion/complete` for a resource route the
-same way.
+`skills/get`, `resources/directory/read`, `subscriptions/listen` and a
+`completion/complete` for a resource route the same way.
+
+## Tasks
+
+A task request names a task id, not a server. The portal asks each server's proxy for the task with
+`tasks/get`; only the proxy whose caller started it answers, and the others refuse without asking their
+upstream. The request then goes to that server alone. A `subscriptions/listen` naming task ids routes
+the same way, and its resources must belong to the same server.
 
 A URI no server records is refused. So is a URI two servers record:
 

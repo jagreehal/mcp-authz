@@ -30,7 +30,9 @@ OFF: Literal["off"] = "off"
 
 Entry = Price | Literal["off"]
 
-KINDS = (("tools", "tool"), ("prompts", "prompt"), ("resources", "resource"))
+KINDS = (("tools", "tool"), ("prompts", "prompt"), ("resources", "resource"), ("skills", "skill"))
+#: The kinds every server's normalised document carries; ``skills`` only when it prices one, so digests hold.
+DOCUMENT_KINDS = KINDS[:3]
 
 # A server name prefixes every tool a portal lists, joined with "__", so it may not hold one itself.
 SERVER_NAME = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$")
@@ -311,7 +313,19 @@ def _servers(raw: Json, grantable: set[str], reason: str) -> dict[str, dict[str,
             for field, kind in KINDS
         }
         _reject_resource_conditions(server, servers[server]["resource"])
+        _reject_skill_approvals(server, servers[server]["skill"])
     return servers
+
+
+def _reject_skill_approvals(server: str, skills: Mapping[str, Entry]) -> None:
+    """A skill is read, file by file, so there is no one call a person could be asked about."""
+
+    approved = next((name for name, p in skills.items() if isinstance(p, Price) and p.approval), None)
+    if approved is not None:
+        raise ValueError(
+            f"Policy server '{server}' skills '{approved}' asks for approval, but a skill is read file by file: "
+            "price it with a permission or false."
+        )
 
 
 def _reject_resource_conditions(server: str, resources: Mapping[str, Entry]) -> None:
@@ -409,10 +423,7 @@ def _document(
         "rules": [
             {"id": rule.id, "match": dict(rule.match), "role": list(rule.roles), "deny": rule.deny} for rule in rules
         ],
-        "servers": {
-            server: {field: {name: _entry_json(entry) for name, entry in kinds[kind].items()} for field, kind in KINDS}
-            for server, kinds in servers.items()
-        },
+        "servers": {server: _server_document(kinds) for server, kinds in servers.items()},
     }
     if catalogue is not None:
         document["permissions"] = list(catalogue)
@@ -421,6 +432,16 @@ def _document(
         document["boundaries"] = [
             {"id": boundary.id, "match": dict(boundary.match), "allow": list(boundary.allow)} for boundary in boundaries
         ]
+    return document
+
+
+def _server_document(kinds: Mapping[str, Mapping[str, Entry]]) -> Json:
+    document: dict[str, Json] = {
+        field: {name: _entry_json(entry) for name, entry in kinds[kind].items()} for field, kind in DOCUMENT_KINDS
+    }
+    # Only when it prices one, so a policy without skills keeps its digest.
+    if kinds.get("skill"):
+        document["skills"] = {name: _entry_json(entry) for name, entry in kinds["skill"].items()}
     return document
 
 

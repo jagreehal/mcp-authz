@@ -19,7 +19,15 @@ from .policy import EVALUATOR, OFF, Entry, Explanation, Policy, Price
 
 INSTRUCTIONS = "server:instructions"
 PACKAGE = "server:package"
-PREFIXES = (("prompt:", "prompt"), ("resource:", "resource"))
+PREFIXES: tuple[tuple[str, Literal["prompt", "resource", "skill"]], ...] = (
+    ("prompt:", "prompt"),
+    ("resource:", "resource"),
+    ("skill:", "skill"),
+)
+#: The resource template the skills extension registers for every skill's files.
+SKILLS_TEMPLATE = "io.modelcontextprotocol/skills"
+# A `..` segment, written out or percent-encoded, would climb out of a skill's folder.
+PARENT = re.compile(r"(?:^|/)(?:\.|%2e){2}(?:/|$)", re.IGNORECASE)
 PORTAL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TEMPLATE_VARIABLE = re.compile(r"\{[^{}]+\}")
 
@@ -39,11 +47,12 @@ class Diagnostic:
 @dataclass(frozen=True, slots=True)
 class Capability:
     server: str
-    kind: Literal["tool", "prompt", "resource", "resource-template"]
+    kind: Literal["tool", "prompt", "resource", "resource-template", "skill"]
     name: str
     label: str
     price: Entry | Literal["unassigned"]
     uri: str | None = None
+    """A resource's URI, a template's URI template, or a skill's `SKILL.md` URI, from the contract."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +203,14 @@ def _not_recorded(
 
 
 def _unassigned(server: str, capabilities: Mapping[str, Capability]) -> list[Diagnostic]:
-    unassigned = [capability.label for capability in capabilities.values() if capability.price == "unassigned"]
+    # A skills server also lists its skills' files, and a template for them, as
+    # resources. The skill's price covers those, so they need none of their own.
+    skills = [c.uri for c in capabilities.values() if c.kind == "skill" and c.uri is not None]
+    unassigned = [
+        capability.label
+        for capability in capabilities.values()
+        if capability.price == "unassigned" and not _of_skill(capability, skills)
+    ]
     if not unassigned:
         return []
     return [
@@ -206,6 +222,23 @@ def _unassigned(server: str, capabilities: Mapping[str, Capability]) -> list[Dia
             server=server,
         )
     ]
+
+
+def _of_skill(capability: Capability, skills: list[str]) -> bool:
+    if capability.kind not in ("resource", "resource-template"):
+        return False
+    uri = capability.uri
+    return capability.name == SKILLS_TEMPLATE or (uri is not None and any(skill_covers(s, uri) for s in skills))
+
+
+def skill_covers(skill_uri: str, target: str) -> bool:
+    """Whether a skill recorded at its `SKILL.md` URI covers a URI: its folder, and every file beside or below it."""
+
+    # A skill URI with no folder covers only itself.
+    if "/" not in skill_uri:
+        return target == skill_uri
+    folder = skill_uri[: skill_uri.rfind("/") + 1]
+    return target == folder[:-1] or (target.startswith(folder) and not PARENT.search(target))
 
 
 def _capability(
@@ -224,10 +257,10 @@ def _capability(
     )
 
 
-def _kind_of(label: str) -> tuple[Literal["tool", "prompt", "resource"], str]:
+def _kind_of(label: str) -> tuple[Literal["tool", "prompt", "resource", "skill"], str]:
     for prefix, kind in PREFIXES:
         if label.startswith(prefix):
-            return ("prompt" if kind == "prompt" else "resource"), label[len(prefix) :]
+            return kind, label[len(prefix) :]
     return "tool", label
 
 

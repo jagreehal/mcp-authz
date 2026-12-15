@@ -14,6 +14,7 @@ import { createOtelSecuritySink } from './otel';
 import { checkArguments, screenResult, withNotice } from './screen';
 import { definitionChanged, instructionsChanged, outputScreened, securityReporter } from './security-event';
 import { serverEnv } from './server-env';
+import { holdSkills } from './skill-hold';
 import { hasDuplicateKey, holdsInexactNumber, parseChecked, PARSED_JSON, PARSED_OBJECT } from './strict-json';
 import { windowsJobCommand } from './windows-job';
 
@@ -85,6 +86,7 @@ const ClientRequest = z.object({
   params: orAbsent(
     z.object({
       name: orAbsent(z.string()),
+      uri: orAbsent(z.string()),
       arguments: PARSED_JSON.optional(),
       _meta: orAbsent(Meta),
     }),
@@ -524,6 +526,15 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
     }
   };
 
+  // Skills are held to the record whenever there is one: they are not in allow or deny.
+  const skills =
+    options.pinned === undefined
+      ? undefined
+      : holdSkills(options.pinned, {
+          log: io.log,
+          changed: (label, recorded, live) => security(definitionChanged(label, { recorded, live })),
+        });
+
   const { windows, upstream, child } = spawnUpstream(options);
 
   // The server can exit with a message in flight; the write then fails with
@@ -673,6 +684,13 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
 
   const route = (line: string, request: ClientRequest) => {
     track(request);
+    const skillRefusal = skills?.refusal(request);
+
+    if (skillRefusal !== undefined) {
+      refuseCall(request, skillRefusal);
+
+      return;
+    }
 
     if (request.method !== 'tools/call') {
       child.stdin.write(`${line}\n`);
@@ -921,6 +939,12 @@ export function wrap(options: WrapOptions, io: WrapIo): Promise<number> {
   };
 
   const answered = (line: string, message: ServerMessage): string => {
+    const skillAnswer = skills?.answer(message);
+
+    if (skillAnswer !== undefined) {
+      return JSON.stringify(skillAnswer);
+    }
+
     let current = message;
     let out = line;
 

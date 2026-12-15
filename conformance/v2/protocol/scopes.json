@@ -6,7 +6,8 @@
     "mutate": "write",
     "tool:archive": ["write", "archive"],
     "prompt:triage": "write",
-    "resource:cases://all": "cases:read"
+    "resource:cases://all": "cases:read",
+    "skill:refunds": "payments:read"
   },
   "cases": [
     { "name": "known tool", "method": "tools/call", "capabilityName": "mutate", "expected": ["write"] },
@@ -35,6 +36,12 @@
       "method": "tools/call",
       "headerName": "=?base64?bXV0YXRl?=",
       "expected": ["write"]
+    },
+    {
+      "name": "known skill",
+      "method": "skills/get",
+      "capabilityName": "refunds",
+      "expected": ["payments:read"]
     }
   ]
 }

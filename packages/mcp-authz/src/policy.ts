@@ -1,3 +1,4 @@
+import type { Json } from 'mcp-contract';
 import { z } from 'zod';
 import { MATCH_FIELDS, projectIdentity } from './atoms';
 import type { Match } from './atoms';
@@ -242,6 +243,48 @@ export function definePolicy<const T extends PolicySpec>(
     document: deepFreeze(documentOf({ catalogue, roles, rules: parsedRules, servers, boundaries })),
     analysis,
   });
+}
+
+/** Any object: `definePolicy` then checks every field of it. */
+const POLICY_INPUT = z.custom<PolicySpec>((value) => anObject.safeParse(value).success);
+
+/**
+ * A policy from a value TypeScript cannot see into: parsed JSON, a database row, an
+ * environment variable. It runs every check `definePolicy` runs. Given `permissions`,
+ * those are the catalogue: a role or price naming anything else fails here, and the
+ * result is typed by them.
+ */
+export function parsePolicy(input: Json): Policy;
+export function parsePolicy<const P extends string>(input: Json, permissions: ReadonlyArray<P>): Policy<P>;
+export function parsePolicy(input: Json, permissions?: ReadonlyArray<string>): Policy {
+  const parsed = POLICY_INPUT.safeParse(input);
+
+  if (!parsed.success) {
+    throw new Error('Policy must be an object.');
+  }
+
+  if (permissions === undefined || parsed.data.permissions === undefined) {
+    return definePolicy(permissions === undefined ? parsed.data : { ...parsed.data, permissions });
+  }
+
+  // The document's own list, checked by definePolicy before it is compared.
+  const policy = definePolicy(parsed.data);
+  const declared = policy.document.permissions ?? [];
+
+  if (!sameMembers(declared, permissions)) {
+    throw new Error(
+      `Policy 'permissions' lists ${declared.join(', ')}, but the code expects ${permissions.join(', ')}.`,
+    );
+  }
+
+  return policy;
+}
+
+function sameMembers(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  const left = new Set(a);
+  const right = new Set(b);
+
+  return left.size === right.size && [...left].every((item) => right.has(item));
 }
 
 const VERSION = z.literal(1).optional();

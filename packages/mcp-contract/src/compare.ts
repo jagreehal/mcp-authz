@@ -134,8 +134,19 @@ function packageChange(before: PackagePin | undefined, after: PackagePin | undef
   ];
 }
 
-// With a deny list, a new tool is shown to the model unread.
+// With a deny list, a new tool is shown to the model unread. A new skill is
+// hidden by wrap until it is recorded, whichever list the config keeps.
 function added(name: string, { allow, deny }: Exposure, signals: Array<string>): Finding {
+  if (isSkill(name) && (allow !== undefined || deny !== undefined)) {
+    return finding({
+      severity: 'additive',
+      change: 'added',
+      subject: name,
+      meaning: 'new since last saved; hidden by wrap until you approve it',
+      signals,
+    });
+  }
+
   if (allow !== undefined) {
     return finding({
       severity: 'additive',
@@ -166,7 +177,11 @@ function stateOf(name: string, { allow, deny }: Exposure): string | undefined {
 
   const shown = allow === undefined ? deny?.includes(name) !== true : allow.includes(name);
 
-  return shown ? 'hidden by wrap' : 'not in use';
+  return shown || isSkill(name) ? 'hidden by wrap' : 'not in use';
+}
+
+function isSkill(label: string): boolean {
+  return label.startsWith('skill:');
 }
 
 /**

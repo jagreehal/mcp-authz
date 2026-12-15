@@ -32,17 +32,18 @@ variable.
 
 ## Fields
 
-| Field       | Holds                                                                                         |
-| ----------- | --------------------------------------------------------------------------------------------- |
-| `url`       | This deployment's public MCP URL: the resource tokens are minted for                          |
-| `port`      | Defaults to `8000`                                                                            |
-| `policy`    | The policy document, relative to this file. Defaults to `mcp-authz.policy.json`               |
-| `contracts` | The contracts directory, relative to this file. Defaults to `contracts`                       |
-| `login`     | Who signs in. See [Login](#login)                                                             |
-| `servers`   | Each upstream the policy prices, by the name the policy gives it. See [Servers](#servers)     |
-| `audit`     | `'console'` (the default) writes one JSON line per audit event to stdout; `'off'` writes none |
-| `emitter`   | Names this deployment in every audit event                                                    |
-| `codeMode`  | Adds an `execute` tool. See [Code mode](/mcp-authz/typescript/code-mode/)                     |
+| Field             | Holds                                                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `url`             | This deployment's public MCP URL: the resource tokens are minted for                                                                 |
+| `port`            | Defaults to `8000`                                                                                                                   |
+| `policy`          | The policy document, relative to this file. Defaults to `mcp-authz.policy.ts`, else `.json`                                          |
+| `contracts`       | The contracts directory, relative to this file. Defaults to `contracts`                                                              |
+| `login`           | Who signs in. See [Login](#login)                                                                                                    |
+| `servers`         | Each upstream the policy prices, by the name the policy gives it. See [Servers](#servers)                                            |
+| `audit`           | `'console'` (the default) writes one JSON line per audit event to stdout; `'off'` writes none                                        |
+| `emitter`         | Names this deployment in every audit event                                                                                           |
+| `codeMode`        | Adds an `execute` tool. See [Code mode](/mcp-authz/typescript/code-mode/)                                                            |
+| `requestStateKey` | `env('NAME')`: signs the state a client holds while a call waits for input. Set it when more than one instance serves the deployment |
 
 URLs, issuers and client ids can be literals or `env()` references. A
 credential must be a reference.
@@ -125,17 +126,16 @@ capability with approval does not start under it. Call `fromConfig` from your
 own entry point instead:
 
 ```ts
-import { compileOrThrow, definePolicy } from 'mcp-authz';
+import { compileOrThrow, parsePolicy } from 'mcp-authz';
 import { fromConfig } from 'mcp-authz/config';
 import { listenMcp } from 'mcp-authz/node';
 import cases from './contracts/cases.schema.json' with { type: 'json' };
-import { recordFrom } from 'mcp-contract';
 import document from './mcp-authz.policy.json' with { type: 'json' };
 import config from './mcp-authz.config';
 
 const compiled = await compileOrThrow({
-  policy: definePolicy(document),
-  contracts: { cases: recordFrom(cases) },
+  policy: parsePolicy(document),
+  contracts: { cases },
 });
 
 const handler = await fromConfig({

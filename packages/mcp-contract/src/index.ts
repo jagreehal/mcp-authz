@@ -8,6 +8,7 @@ export {
   listCatalogue,
   missingDefinitions,
   reveal,
+  skillLabel,
   suspicious,
   type Definition,
   type Hint,
@@ -32,7 +33,7 @@ export { addedSignals, lookalikes } from './signals';
 
 export { PACKAGE } from './package-pin';
 
-export { parseJsonc, recordAt, recordFrom } from './wrap-config';
+export { definitionsFrom, parseJsonc, recordAt, recordFrom } from './wrap-config';
 
 export { estimateTokens } from './wrap';
 

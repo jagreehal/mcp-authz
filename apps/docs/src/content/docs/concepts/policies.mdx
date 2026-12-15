@@ -151,9 +151,14 @@ tool(
 );
 ```
 
-Hand `definePolicy` a parsed `JSON.parse(process.env.MCP_POLICY!)` instead and
-the call still validates the shape and still reconciles at boot. It cannot check
-names TypeScript never saw.
+A policy TypeScript cannot see into, such as `JSON.parse(process.env.MCP_POLICY!)`, goes
+to `parsePolicy`, which runs the same checks. Pass the permission names your code
+uses and the result is typed by them; a role or price naming anything else fails
+at boot:
+
+```ts
+const policy = parsePolicy(JSON.parse(process.env.MCP_POLICY!), ['cases:read', 'cases:write']);
+```
 
 For a wildcard-only policy, declare the concrete vocabulary so the names stay
 compile-time checked:

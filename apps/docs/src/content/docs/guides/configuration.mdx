@@ -33,9 +33,9 @@ MCP_POLICY='{"roles":{"reader":["cases:read"]},
 ```
 
 ```ts
-const policy = definePolicy(JSON.parse(process.env.MCP_POLICY!));
+const policy = parsePolicy(JSON.parse(process.env.MCP_POLICY!), ['cases:read']);
 ```
 
-The shape is still validated and the catalogue is still reconciled at boot.
-Permission names lose their compile-time check, because TypeScript never saw
-them. YAML you parsed yourself works the same way.
+`parsePolicy` runs every check `definePolicy` runs, and types the policy by the
+permission names you pass. A role or price naming anything else fails at boot.
+YAML you parsed yourself works the same way.

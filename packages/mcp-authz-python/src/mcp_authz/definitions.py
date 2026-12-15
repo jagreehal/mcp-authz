@@ -20,6 +20,8 @@ from jsonschema import Draft202012Validator, validators
 from jsonschema.exceptions import SchemaError, best_match
 from referencing import Registry
 
+from .canonical_json import Json
+
 #: Left out of a definition: servers stamp these per build, the model does not
 #: read them, and a record that churns teaches people to ignore its diff. Every
 #: other field is kept, so the next field the spec adds is covered by default.
@@ -30,6 +32,21 @@ def definition_of(item: Mapping[str, Any]) -> dict[str, Any]:
     """The parts of a listed tool, prompt or resource that are held to the record."""
 
     return {field: value for field, value in item.items() if field not in UNRECORDED}
+
+
+def skill_label(entry: Mapping[str, Json]) -> str | None:
+    """The label a `skills/list` entry is recorded under: `skill:` and its frontmatter `name`, or, without one,
+    the last directory of its URI (`skill://a/b/SKILL.md` is `skill:b`). `None` for an entry with no URI."""
+
+    uri = entry.get("uri")
+    if not isinstance(uri, str):
+        return None
+    frontmatter = entry.get("frontmatter")
+    name = frontmatter.get("name") if isinstance(frontmatter, Mapping) else None
+    if not isinstance(name, str) or not name:
+        segments = uri.split("/")
+        name = segments[-2] if len(segments) > 1 else uri
+    return f"skill:{name}"
 
 
 def changed_fields(recorded: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:

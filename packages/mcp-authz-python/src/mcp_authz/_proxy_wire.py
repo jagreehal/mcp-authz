@@ -7,10 +7,12 @@ decides who may do what: that is ``mcp_authz.proxy``'s job.
 from __future__ import annotations
 
 import codecs
+import functools
 import inspect
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import TypeAlias
 
 import httpx2
@@ -25,8 +27,20 @@ PROTOCOL_VERSION = "2026-07-28"
 #: A JSON-RPC message's object, or a result inside one.
 Result: TypeAlias = Mapping[str, Json]
 RequestId: TypeAlias = str | int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Refused:
+    """A result withheld whole: the client gets this JSON-RPC error in its place."""
+
+    code: int
+    message: str
+
+
+#: A result rewritten, now or once awaited: the result itself when nothing changed.
+Rewrite: TypeAlias = Callable[[Result], "Result | Refused | Awaitable[Result | Refused]"]
 #: A message rewritten for one caller, itself when nothing changed, or ``None`` when it cannot be read.
-Filter: TypeAlias = Callable[[Json], Result | None]
+Filter: TypeAlias = Callable[[Json], Awaitable[Result | None]]
 
 #: Headers that must not survive a hop.
 #:
@@ -97,7 +111,7 @@ def unique_keys(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
     return dict(pairs)
 
 
-def filter_message(payload: Json, rewrite: Callable[[Result], Result]) -> Result | None:
+async def filter_message(payload: Json, rewrite: Rewrite) -> Result | None:
     """One JSON-RPC message with its result rewritten, or ``payload`` itself when nothing changed.
 
     ``None`` means this cannot tell what the message carries. An error reply and
@@ -114,6 +128,11 @@ def filter_message(payload: Json, rewrite: Callable[[Result], Result]) -> Result
     if not isinstance(result, Mapping):
         return None
     rewritten = rewrite(result)
+    if inspect.isawaitable(rewritten):
+        rewritten = await rewritten
+    if isinstance(rewritten, Refused):
+        error: Json = {"code": rewritten.code, "message": rewritten.message}
+        return {"jsonrpc": "2.0", "id": payload.get("id"), "error": error}
     return payload if rewritten is result else {**payload, "result": rewritten}
 
 
@@ -161,11 +180,11 @@ async def stream_events(
 
 async def _filtered_events(chunks: AsyncIterator[bytes], events: _EventFilter) -> AsyncIterator[bytes]:
     async for chunk in chunks:
-        for piece in events.feed(chunk):
+        for piece in await events.feed(chunk):
             yield piece
         if events.refused:
             return
-    for piece in events.finish():
+    for piece in await events.finish():
         yield piece
 
 
@@ -191,7 +210,7 @@ class _EventFilter:
         #: Set once an event broke the cap: nothing follows the refusal.
         self.refused = False
 
-    def feed(self, chunk: bytes) -> list[bytes]:
+    async def feed(self, chunk: bytes) -> list[bytes]:
         text = self._decoder.decode(chunk)
         if not self._started:
             self._started = True
@@ -201,7 +220,7 @@ class _EventFilter:
             text = text.removeprefix("\ufeff")
         self._buffered += text
         self._buffered_bytes += len(text.encode())
-        pieces = list(self._complete_events())
+        pieces = await self._complete_events()
         if not self.refused and self._buffered_bytes > self._max_event_bytes:
             # An event with no end is an event this would have to hold entirely
             # to read. Refusing bounds what a broken or hostile upstream can
@@ -209,15 +228,16 @@ class _EventFilter:
             pieces.append(self._too_big())
         return pieces
 
-    def finish(self) -> list[bytes]:
+    async def finish(self) -> list[bytes]:
         self._buffered += self._decoder.decode(b"", True)
         if not self._buffered.strip():
             return []
         if self._buffered_bytes > self._max_event_bytes:
             return [self._too_big()]
-        return [self._filter_event(self._buffered).encode()]
+        return [(await self._filter_event(self._buffered)).encode()]
 
-    def _complete_events(self) -> Iterator[bytes]:
+    async def _complete_events(self) -> list[bytes]:
+        pieces: list[bytes] = []
         while (found := self._next_end()) is not None:
             block = self._buffered[: found.start()]
             # Measured before the event is filtered, not after it is emitted.
@@ -225,12 +245,12 @@ class _EventFilter:
             # the transport happened to split the stream, which is the upstream's
             # choice to make.
             if len(block.encode()) > self._max_event_bytes:
-                yield self._too_big()
-                return
+                return [*pieces, self._too_big()]
             self._buffered_bytes -= len(self._buffered[: found.end()].encode())
             self._buffered = self._buffered[found.end() :]
             self._scanned = 0
-            yield (self._filter_event(block) + found.group(0)).encode()
+            pieces.append((await self._filter_event(block) + found.group(0)).encode())
+        return pieces
 
     def _next_end(self) -> re.Match[str] | None:
         found = EVENT_END.search(self._buffered, max(0, self._scanned - _OVERLAP))
@@ -246,7 +266,7 @@ class _EventFilter:
         body = _unfilterable_body(f"{self._method} sent an event over {self._max_event_bytes} bytes", self._request_id)
         return f"event: message\ndata: {json.dumps(body)}\n\n".encode()
 
-    def _filter_event(self, block: str) -> str:
+    async def _filter_event(self, block: str) -> str:
         data, rest = _fields(block)
         if not data:
             return block
@@ -255,7 +275,7 @@ class _EventFilter:
         except json.JSONDecodeError:
             body = _unfilterable_body(f"{self._method} carried an unreadable event", self._request_id)
             return f"event: message\ndata: {json.dumps(body)}"
-        filtered = self._filter_payload(payload)
+        filtered = await self._filter_payload(payload)
         if filtered is payload:
             return block  # untouched: sent as it arrived
         replaced = (
@@ -287,7 +307,7 @@ def _fields(block: str) -> tuple[list[str], list[str]]:
 async def send_rewritten(
     send: Send,
     response: httpx2.Response,
-    rewrite: Callable[[Result], Result],
+    rewrite: Rewrite,
     limit: int,
     method: str | None,
     request_id: RequestId,
@@ -298,7 +318,7 @@ async def send_rewritten(
     content_type = response.headers.get("content-type", "")
     if "text/event-stream" in content_type:
         await stream_events(
-            send, response, lambda payload: filter_message(payload, rewrite), limit, method, request_id, headers
+            send, response, functools.partial(filter_message, rewrite=rewrite), limit, method, request_id, headers
         )
         return
     if "application/json" not in content_type and "+json" not in content_type:
@@ -308,7 +328,7 @@ async def send_rewritten(
         await unfilterable(send, f"{method} came back as '{content_type or 'no content type'}'", request_id)
         return
     raw = await read_capped(response, limit)
-    payload, filtered = _read_filtered(raw, rewrite)
+    payload, filtered = await _read_filtered(raw, rewrite)
     if raw is None or filtered is None:
         await unfilterable(send, f"{method} was over {limit} bytes or not readable as JSON-RPC", request_id)
         return
@@ -327,7 +347,7 @@ async def send_rewritten(
     await send({"type": "http.response.body", "body": body})
 
 
-def _read_filtered(raw: bytes | None, rewrite: Callable[[Result], Result]) -> tuple[Json, Result | None]:
+async def _read_filtered(raw: bytes | None, rewrite: Rewrite) -> tuple[Json, Result | None]:
     """The message as read and as rewritten; the second is ``None`` when it could not be read."""
 
     if raw is None:
@@ -336,7 +356,7 @@ def _read_filtered(raw: bytes | None, rewrite: Callable[[Result], Result]) -> tu
         payload = loads_exact(raw)
     except json.JSONDecodeError:
         return None, None
-    return payload, filter_message(payload, rewrite)
+    return payload, await filter_message(payload, rewrite)
 
 
 def response_headers(response: httpx2.Response) -> list[tuple[bytes, bytes]]:

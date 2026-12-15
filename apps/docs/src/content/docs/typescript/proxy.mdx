@@ -52,9 +52,8 @@ That writes `contracts/cases.jsonc` and `contracts/cases.schema.json`. The
 definition as served, keyed by label: the bare tool name, `prompt:<name>`,
 `resource:<name>`, plus `server:instructions`. A resource's entry carries its
 URI or URI template, which is how a `resources/read`, which names a URI, finds
-the resource the policy priced by name. `recordFrom` from `mcp-contract` reads
-the record from the imported file. It touches no filesystem, so it runs on a
-Worker too.
+the resource the policy priced by name. Import the `.schema.json` and hand it
+to `compile` as it is. Nothing reads the filesystem, so it runs on a Worker too.
 
 **2. Price it.** The policy document's `servers` section names the upstream and
 gives each capability a permission:
@@ -97,15 +96,14 @@ server running, and prints who reaches what. It reads
 ## `createMcpProxy`
 
 ```ts
-import { compileOrThrow, definePolicy } from 'mcp-authz';
+import { compileOrThrow, parsePolicy } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
 import cases from './contracts/cases.schema.json' with { type: 'json' };
-import { recordFrom } from 'mcp-contract';
 import document from './policy.json' with { type: 'json' };
 
 const compiled = await compileOrThrow({
-  policy: definePolicy(document),
-  contracts: { cases: recordFrom(cases) },
+  policy: parsePolicy(document),
+  contracts: { cases },
 });
 
 export default createMcpProxy({
@@ -150,6 +148,8 @@ Worker, not per request.
 | `capabilityScopes`           | Optional per-capability OAuth step-up, same as embed mode                            |
 | `requiredScopes`             | Baseline scopes every token must carry (default `['mcp']`)                           |
 | `maxRequestBytes`            | Cap on a single message this buffers, either direction (default 1 MiB)               |
+| `tasks`                      | Who started each task. Defaults to memory; share one store across instances          |
+| `requestStateKey`            | Signs the `requestState` a client holds, at least 32 characters. See below           |
 
 `compiled` must come from `compile` or `compileOrThrow`. An object shaped like
 one is refused at boot, because only the compiler has checked the prices against
@@ -175,17 +175,20 @@ The proxy shares the same request ladder as
 Each method is on an explicit list. Anything not on it is refused, never
 forwarded on the service credential.
 
-| Request                                                                    | What the proxy does                                                             |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` | Baseline auth; the answer is filtered — hidden entries match `gate()` semantics |
-| `server/discover`                                                          | Baseline auth; instructions held to the record                                  |
-| `ping`, `notifications/cancelled`, `notifications/progress`                | Baseline auth                                                                   |
-| `tools/call`, `prompts/get`, `resources/read`                              | Full ladder before forward                                                      |
-| `completion/complete`                                                      | Priced as the prompt (`ref/prompt`) or resource (`ref/resource`) it completes   |
-| `subscriptions/listen`                                                     | Every URI in `notifications.resourceSubscriptions` priced as a `resources/read` |
-| Any other method                                                           | 400 with JSON-RPC `-32601`                                                      |
-| A POST without validated routing headers                                   | 400                                                                             |
-| GET, DELETE or any other non-POST                                          | 405 with `Allow: POST`                                                          |
+| Request                                                                    | What the proxy does                                                                                                                    |
+| -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` | Baseline auth; the answer is filtered — hidden entries match `gate()` semantics                                                        |
+| `skills/list`                                                              | Baseline auth; filtered by each skill's price, held to the record                                                                      |
+| `skills/get`, `resources/directory/read`                                   | Priced as a `resources/read` of the URI they name                                                                                      |
+| `tasks/get`, `tasks/update`, `tasks/cancel`                                | Only for the person who started the task, while they may call its tool                                                                 |
+| `server/discover`                                                          | Baseline auth; instructions held to the record                                                                                         |
+| `ping`, `notifications/cancelled`, `notifications/progress`                | Baseline auth                                                                                                                          |
+| `tools/call`, `prompts/get`, `resources/read`                              | Full ladder before forward                                                                                                             |
+| `completion/complete`                                                      | Priced as the prompt (`ref/prompt`) or resource (`ref/resource`) it completes                                                          |
+| `subscriptions/listen`                                                     | Every URI in `notifications.resourceSubscriptions` priced as a `resources/read`; every id in `notifications.taskIds` held to its owner |
+| Any other method                                                           | 400 with JSON-RPC `-32601`                                                                                                             |
+| A POST without validated routing headers                                   | 400                                                                                                                                    |
+| GET, DELETE or any other non-POST                                          | 405 with `Allow: POST`                                                                                                                 |
 
 A completion runs the prompt's or resource's own code, and a subscription
 reports updates to the resources it names, so each costs what using the
@@ -517,6 +520,66 @@ createMcpProxy({
   },
 });
 ```
+
+## Skills
+
+A server that offers [skills](https://modelcontextprotocol.io/extensions/skills/overview) lists them with
+`skills/list`, and each skill is a folder of files read with `resources/read`. The policy prices a
+skill by name, and the price covers every file in its folder:
+
+```ts
+servers: {
+  payments: {
+    tools: { refund: 'payments:write' },
+    skills: { refunds: 'payments:read', payouts: false },
+  },
+},
+```
+
+`mcp-contract record` records each skill under `skill:<name>`, with the digest of every file. The proxy
+then:
+
+- lists a skill only to a caller holding its permission, and hides one whose entry changed since it was
+  recorded;
+- prices `skills/get`, `resources/directory/read` and every `resources/read` inside the skill's folder by
+  the skill, and refuses a path with a `..` segment;
+- checks each file it reads against the recorded digest, and answers `-32010` in place of a file the
+  upstream rewrote, even when its listing still matches.
+
+Inside a skill's folder the skill alone decides. The resources a skills server also lists there, and the
+`skill://{+path}` template the extension registers, need no price of their own.
+
+## Tasks
+
+A tool call the upstream runs as a [task](https://modelcontextprotocol.io/extensions/tasks/overview) answers
+with `resultType: "task"` and a `taskId`. The upstream sees every caller as the service account, so it
+cannot tell whose task it is. The proxy records who started each one, and answers `tasks/get`,
+`tasks/update`, `tasks/cancel` and a `subscriptions/listen` naming its id only for that person, while
+they still hold the permission for the tool that started it. Anyone else gets
+`Invalid params: no task '<id>'.`, the same answer as for an id that never existed, and the upstream is
+never asked. A finished task's `result` is screened against the tool's record, as a direct answer is.
+
+The record lasts as long as the task's `ttlMs`, an hour when the upstream gives none, and never more than
+a day. It lives in memory by default. Give every instance the same `tasks` store, any object with
+`get(taskId)` and `set(taskId, owner, ttlMs)`, so a poll can land on any of them.
+
+## Calls that need more input
+
+A tool call can answer `resultType: "input_required"` to ask the person something (an
+[elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)), or
+`"upload_required"` to ask for a file, and the client sends the same call again with `requestState`.
+The client can write anything there, so the proxy hands it a sealed copy instead: the upstream's own state,
+bound to the caller, the method, the call's arguments and the approval already given, signed and valid for
+30 minutes. On the retry the proxy opens the seal, refuses one from another caller or for other arguments
+with `-32602`, and forwards the upstream's own state. A call priced with approval asks once, not once per
+round.
+
+The key is made at start-up unless you pass `requestStateKey`. Pass one when more than one instance serves
+the proxy, so a retry can land on any of them.
+
+A file's bytes go from the client straight to the upload address the upstream gives, never through the
+proxy. The proxy prices the call that asks for the file and the call that finishes it, and checks the file
+argument against the recorded `inputSchema` like any other argument.
 
 ## What the proxy forwards
 

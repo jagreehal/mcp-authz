@@ -141,7 +141,7 @@ Authorization decides which capabilities a caller may use. Pair it with operatin
 
 ## Skills for coding agents
 
-[`skills/`](skills/) holds reference cards a coding agent can load when working with either package: permissions, gating, the proxy, permission maps, OpenAPI, audit, OpenTelemetry and contract pinning.
+Each package ships its skills in `node_modules/<package>/skills`, so a coding agent reads the ones that match the installed version: [mcp-authz](packages/mcp-authz/skills) covers permissions, gating, the proxy, permission maps, OpenAPI, audit and OpenTelemetry, and [mcp-contract](packages/mcp-contract/skills) covers contract pinning. `npx mcp-contract init --skills` links mcp-contract's into `.claude/skills`.
 
 ## License
 

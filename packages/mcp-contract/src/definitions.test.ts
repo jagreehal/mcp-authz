@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { changedFields, definitionOf, reveal, suspicious } from './definitions';
+import { changedFields, definitionOf, reveal, skillLabel, suspicious } from './definitions';
 
 describe('definitions', () => {
   it('ignores key order and per-build stamps, and names every field that moved', () => {
@@ -52,6 +52,12 @@ describe('definitions', () => {
     };
 
     expect(suspicious(poisoned)).toEqual(['contains text addressed to the model']);
+  });
+
+  it("labels a skill by its frontmatter name, or its URI's last directory without one", () => {
+    expect(skillLabel({ uri: 'skill://a/b/SKILL.md', frontmatter: { name: 'review' } })).toBe('skill:review');
+    expect(skillLabel({ uri: 'skill://a/b/SKILL.md', frontmatter: { name: '' } })).toBe('skill:b');
+    expect(skillLabel({ uri: 'skill://a/b/SKILL.md' })).toBe('skill:b');
   });
 
   it('spells out invisible characters, so a listing shows what the model reads', () => {

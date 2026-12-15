@@ -26,6 +26,8 @@ export type ServerSpec<P extends string = string> = {
   readonly prompts?: Readonly<Record<string, CapabilityEntry<P>>>;
   /** Keyed by the resource's name; its URI or URI template comes from the recorded contract. */
   readonly resources?: Readonly<Record<string, CapabilityEntry<P>>>;
+  /** Keyed by the skill's name. The price covers `skills/get` and every file under the skill's URI. */
+  readonly skills?: Readonly<Record<string, P | false>>;
 };
 
 /** A capability's normalised price. */
@@ -38,7 +40,7 @@ export type Price<P extends string = string> =
     }
   | 'off';
 
-export type CapabilityKind = 'tool' | 'prompt' | 'resource';
+export type CapabilityKind = 'tool' | 'prompt' | 'resource' | 'skill';
 
 /** One server's capabilities and their prices, by kind. */
 export type ServerPrices<P extends string = string> = ReadonlyMap<
@@ -50,6 +52,7 @@ const KINDS = [
   ['tools', 'tool'],
   ['prompts', 'prompt'],
   ['resources', 'resource'],
+  ['skills', 'skill'],
 ] as const;
 
 /** Whether a price names a permission the policy can grant, and if not, why not. */
@@ -81,14 +84,18 @@ export function parseServers<P extends string>(
       throw new Error(`Policy server '${server}' must be an object.`);
     }
 
-    rejectUnknownFields(Object.keys(kinds), ['tools', 'prompts', 'resources'], `Policy server '${server}'`);
+    rejectUnknownFields(
+      Object.keys(kinds),
+      ['tools', 'prompts', 'resources', 'skills'],
+      `Policy server '${server}'`,
+    );
 
     const prices = new Map<CapabilityKind, ReadonlyMap<string, Price<P>>>();
 
     for (const [field, kind] of KINDS) {
       const entries = parseEntries(kinds[field], `Policy server '${server}' ${field}`, grantable);
 
-      rejectResourceConditions(entries, kind, server);
+      rejectReadApprovals(entries, kind, server);
       prices.set(kind, entries);
     }
 
@@ -98,12 +105,20 @@ export function parseServers<P extends string>(
   return servers;
 }
 
-/** A resource read has no arguments, so a condition on one could never be judged. */
-function rejectResourceConditions(
+/** A read has no arguments, so a condition on one could never be judged, and a skill is read, file by file. */
+function rejectReadApprovals(
   entries: ReadonlyMap<string, Price<string>>,
   kind: CapabilityKind,
   server: string,
 ): void {
+  const approved = [...entries].find(([, price]) => price !== 'off' && price.approval);
+
+  if (kind === 'skill' && approved !== undefined) {
+    throw new Error(
+      `Policy server '${server}' skills '${approved[0]}' asks for approval, but a skill is read file by file: price it with a permission or false.`,
+    );
+  }
+
   const conditional = [...entries].find(([, price]) => price !== 'off' && price.when !== undefined);
 
   if (kind === 'resource' && conditional !== undefined) {

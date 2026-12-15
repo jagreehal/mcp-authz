@@ -307,11 +307,16 @@ tool(
 );
 ```
 
-Handed
-`definePolicy(JSON.parse(process.env.MCP_POLICY!))` the same call still validates
-the shape and still reconciles at boot. It cannot check names TypeScript
-never saw. The library reads neither the environment nor the filesystem: how an
-application loads configuration is the application's business.
+A policy TypeScript cannot see into goes to `parsePolicy`, which runs the same
+checks and types the result by the permission names you pass:
+
+```ts
+const policy = parsePolicy(JSON.parse(process.env.MCP_POLICY!), ['cases:read', 'cases:write']);
+```
+
+A role or price naming anything else fails at boot. The library reads neither
+the environment nor the filesystem: how an application loads configuration is
+the application's business.
 
 The full runtime shape is validated at startup: catalogues, roles, permission
 strings, rules, match fields and claim values. Malformed JSON cannot survive
@@ -695,7 +700,7 @@ npx -y mcp-contract record contracts/cases.jsonc --url https://vendor.example.co
 ```
 
 That writes `contracts/cases.jsonc` and `contracts/cases.schema.json`, whose
-`"x-mcp-contract-tools"` map holds every tool, prompt and resource as served.
+`"x-mcp-contract-tools"` map holds every tool, prompt, resource and skill as served.
 Price them in the policy:
 
 ```json
@@ -712,15 +717,14 @@ Price them in the policy:
 ```
 
 ```ts
-import { compileOrThrow, definePolicy } from 'mcp-authz';
+import { compileOrThrow, parsePolicy } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
 import cases from './contracts/cases.schema.json' with { type: 'json' };
-import { recordFrom } from 'mcp-contract';
 import document from './policy.json' with { type: 'json' };
 
 const compiled = await compileOrThrow({
-  policy: definePolicy(document),
-  contracts: { cases: recordFrom(cases) },
+  policy: parsePolicy(document),
+  contracts: { cases },
 });
 
 export default createMcpProxy({
@@ -799,6 +803,15 @@ request too. The proxy never retries. `onAudit` receives the
 `mcp_authz.audit.v1` events embed mode emits, for each forwarded `tools/call`,
 `prompts/get` and `resources/read`. When the `attempt` write throws, the call
 does not run and the caller gets a `503`.
+
+Skills, tasks and calls that ask for input pass through too. A policy prices a
+skill by name under `skills`, and that price covers every file in its folder;
+each file read is held to the digest `mcp-contract record` wrote. A task
+answers only to the person who started it. When a tool call answers
+`input_required` or `upload_required`, the client holds the upstream's
+`requestState` sealed to the caller and the call, and approval is asked once
+across the rounds. Pass `requestStateKey` and a shared `tasks` store when more
+than one instance serves the proxy.
 
 See [proxy mode](https://jagreehal.github.io/mcp-authz/typescript/proxy/) and the
 [`proxy-example`](../../apps/proxy-example) app.
@@ -1005,7 +1018,7 @@ See [Pin a server's tools](https://jagreehal.github.io/mcp-authz/wrap/).
 
 ### `mcp-authz/policy`
 
-The policy half on its own (`definePolicy`, `definePermissions`,
+The policy half on its own (`definePolicy`, `parsePolicy`, `definePermissions`,
 `createPrincipal`, `Principal`, `Identity`, `reconcile`) with no MCP code in
 the module graph:
 

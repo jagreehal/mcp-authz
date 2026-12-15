@@ -1,6 +1,8 @@
 import { story } from 'executable-stories-vitest';
-import { describe, expect, it } from 'vitest';
-import { definePolicy, reconcile } from './policy';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import { definePolicy, parsePolicy, reconcile } from './policy';
+import type { Policy } from './policy';
+import type { Json } from 'mcp-contract';
 import type { Identity } from './identity';
 import { identityFromAuth } from './verifier';
 
@@ -267,5 +269,51 @@ describe('Reconciling the policy against the tools at startup', () => {
     expect(reconcile(new Map([['reader', ['cases:read']]]), new Map([['get_case', 'cases:read']]))).toEqual(
       {},
     );
+  });
+});
+
+describe('A policy read from JSON', () => {
+  const DOCUMENT = {
+    version: 1,
+    roles: { reader: ['cases:read'], editor: ['cases:read', 'cases:write'] },
+    rules: [{ id: 'alice', match: { email: 'alice@acme.com' }, role: 'editor' }],
+  };
+
+  // As JSON.parse or a JSON import hands it over: TypeScript sees only strings.
+  const document: Json = structuredClone(DOCUMENT);
+
+  it('is typed by the permissions the code names', () => {
+    const policy = parsePolicy(document, ['cases:read', 'cases:write']);
+
+    expectTypeOf(policy).toEqualTypeOf<Policy<'cases:read' | 'cases:write'>>();
+    expect(policy(caller('alice@acme.com')).permissions).toEqual(['cases:read', 'cases:write']);
+  });
+
+  it('accepts a price no role grants yet, when the code names it', () => {
+    const staged = { ...DOCUMENT, servers: { cases: { tools: { close_case: 'cases:admin' } } } };
+
+    expect(
+      parsePolicy(staged, ['cases:read', 'cases:write', 'cases:admin']).servers.get('cases'),
+    ).toBeDefined();
+  });
+
+  it('refuses a role that grants a permission the code does not name', () => {
+    expect(() => parsePolicy(document, ['cases:read'])).toThrow('cases:write');
+  });
+
+  it('refuses a document whose own permission list differs from the code', () => {
+    const declared = { ...DOCUMENT, permissions: ['cases:read', 'cases:write', 'cases:admin'] };
+
+    expect(() => parsePolicy(declared, ['cases:read', 'cases:write'])).toThrow(
+      "Policy 'permissions' lists cases:read, cases:write, cases:admin, but the code expects cases:read, cases:write.",
+    );
+    expect(() => parsePolicy({ ...DOCUMENT, permissions: 'cases:read' }, ['cases:read'])).toThrow(
+      "Policy 'permissions'",
+    );
+  });
+
+  it('reads any document without a list, typed as plain strings', () => {
+    expectTypeOf(parsePolicy(document)).toEqualTypeOf<Policy>();
+    expect(() => parsePolicy('roles: {}')).toThrow('Policy must be an object.');
   });
 });

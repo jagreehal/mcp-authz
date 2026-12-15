@@ -4,13 +4,18 @@ import type { ParsedBoundary, ParsedRule } from './evaluate';
 import { entriesOf } from './prices';
 import type { CapabilityEntry, ServerPrices } from './prices';
 
+/** One server's prices. `skills` is present only when it prices one, so a policy without them keeps its digest. */
+type ServerDocument = Record<'tools' | 'prompts' | 'resources', Record<string, CapabilityEntry>> & {
+  skills?: Record<string, string | false>;
+};
+
 /** The document as validated and normalised: what a digest names and a diff compares. */
 export type PolicyDocument = {
   version: 1;
   permissions?: Array<string>;
   roles: Record<string, Array<string>>;
   rules: Array<{ id: string; match: Match; role: Array<string>; deny: boolean }>;
-  servers: Record<string, Record<'tools' | 'prompts' | 'resources', Record<string, CapabilityEntry>>>;
+  servers: Record<string, ServerDocument>;
   /** Present only when the policy has boundaries, so a policy without them keeps its digest. */
   boundaries?: Array<{ id: string; match: Match; allow: Array<string> }>;
 };
@@ -37,16 +42,7 @@ export function documentOf({
       role: [...rule.roles],
       deny: rule.deny,
     })),
-    servers: Object.fromEntries(
-      [...servers].map(([server, kinds]) => [
-        server,
-        {
-          tools: entriesOf(kinds.get('tool')),
-          prompts: entriesOf(kinds.get('prompt')),
-          resources: entriesOf(kinds.get('resource')),
-        },
-      ]),
-    ),
+    servers: Object.fromEntries([...servers].map(([server, kinds]) => [server, serverDocument(kinds)])),
   };
 
   if (catalogue !== undefined) {
@@ -59,6 +55,24 @@ export function documentOf({
       match: copyMatch(boundary.match),
       allow: [...boundary.allow],
     }));
+  }
+
+  return document;
+}
+
+function serverDocument(kinds: ServerPrices<string>): ServerDocument {
+  const document: ServerDocument = {
+    tools: entriesOf(kinds.get('tool')),
+    prompts: entriesOf(kinds.get('prompt')),
+    resources: entriesOf(kinds.get('resource')),
+  };
+
+  const skills = [...(kinds.get('skill') ?? [])];
+
+  if (skills.length > 0) {
+    document.skills = Object.fromEntries(
+      skills.map(([name, price]) => [name, price === 'off' ? false : price.permission]),
+    );
   }
 
   return document;

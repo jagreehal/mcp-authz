@@ -119,6 +119,9 @@ def test_compile() -> None:
             continue
         # The digests are the cross-language claim: the same bundle id names the same policy everywhere.
         assert result.value.provenance.as_json() == expected["provenance"], case["name"]
+        if "document" in expected:
+            # Spelled out where it helps a reader; the policy digest already pins it in every language.
+            assert result.value.policy.document == expected["document"], case["name"]
         for decision in expected["decisions"]:
             actual = result.value.decide(identity_from(decision["identity"]), decision["server"], decision["label"])
             assert actual.as_json() == decision["decision"], (case["name"], decision["label"])

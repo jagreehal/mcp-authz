@@ -67,6 +67,13 @@ until you pass `--trust-launch`. See the
 - `<name>.schema.json`: each tool's definition and the server's instructions,
   under `x-mcp-contract-tools`. `wrap` and `check` refuse to start without it.
 
+A server that declares the skills extension (`io.modelcontextprotocol/skills`)
+has each skill recorded too, under `skill:<name>`: its `skills/list` entry
+with the URI, frontmatter and the digest of every file. A changed file is
+drift, graded dangerous. `wrap` hides a skill that differs from the record
+or was never recorded, refuses `skills/get` and `resources/read` for it, and
+checks each recorded skill file it forwards against the recorded digest.
+
 Keep credentials in your client config's `env`, not in either file.
 
 ## CI
@@ -115,7 +122,8 @@ import { createOtelSecuritySink } from 'mcp-contract/otel';
 From `mcp-contract`:
 
 - Definitions: `definitionOf`, `canonical`, `changedFields`, `suspicious`,
-  `listCatalogue`, `missingDefinitions`, `INSTRUCTIONS`.
+  `listCatalogue`, `missingDefinitions`, `INSTRUCTIONS`, and `skillLabel`,
+  the `skill:<name>` label a `skills/list` entry is recorded under.
 - Drift: `changes`, `classify`, `report`, `worst`, `failOnFrom`, and the
   `Finding`, `Change`, `Reason` and `Severity` types.
 - Signals: `addedSignals` (what a changed definition adds) and `lookalikes`.

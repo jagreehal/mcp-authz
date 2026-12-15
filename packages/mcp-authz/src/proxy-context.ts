@@ -18,6 +18,8 @@ import { verifierFor } from './verifier';
 import type { VerifierOptions } from './verifier';
 import type { ApprovalSink, AuditErrorSink, AuditEvent, AuditSink } from './tools';
 import type { UriEntry } from './resource-uris';
+import type { TaskStore } from './proxy-tasks';
+import type { Resumed, StateSeal } from './proxy-state';
 
 const OAUTH_SCOPE_TOKEN = /^[\u0021\u0023-\u005B\u005D-\u007E]+$/;
 
@@ -89,6 +91,18 @@ export type McpProxyOptions<P extends string = string> = {
   emitter?: string;
   healthPath?: string;
   maxRequestBytes?: number;
+  /**
+   * Who started each task, so a later `tasks/get`, `tasks/update`,
+   * `tasks/cancel` or subscription reaches it only for them. Defaults to this
+   * process's memory: give every instance of the proxy the same store.
+   */
+  tasks?: TaskStore;
+  /**
+   * Signs the `requestState` the proxy hands a client when a call needs more
+   * input. At least 32 characters. Defaults to a key made at start-up, which
+   * holds while one instance serves a client: give every instance the same key.
+   */
+  requestStateKey?: string;
 };
 
 /** Who may approve a call that waits for a person, how long they have, and which labels wait. */
@@ -123,6 +137,8 @@ export type ProxyContext<P extends string> = {
   resourceMetadataUrl: string;
   /** The incoming request's credentials checked, or a request vouched for inside the deployment. */
   authenticate: Authenticate;
+  tasks: TaskStore;
+  seal: StateSeal;
 };
 
 /** One request as it moves through the steps: its JSON-RPC id, its deadline, and how to end its audit record. */
@@ -130,6 +146,8 @@ export type Call = {
   request: Request;
   id: string | number | null;
   deadline: AbortSignal | undefined;
+  /** What a retry's sealed `requestState` carried over from the round before. */
+  resumed?: Resumed;
   /** Writes the terminal audit event, once: `success` with no argument, `failure` with the reason, `refused` when a person said no. */
   finish?: (failure?: string, how?: { refused: boolean }) => Promise<void>;
 };

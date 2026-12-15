@@ -1,7 +1,5 @@
-import { compileOrThrow, definePolicy } from 'mcp-authz';
-import type { PolicySpec } from 'mcp-authz';
+import { compileOrThrow, parsePolicy } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
-import { recordFrom } from 'mcp-contract';
 import { createOtelAuthzSinks, createTracedFetch } from 'mcp-authz/otel';
 import cases from './contracts/cases.schema.json' with { type: 'json' };
 import document from './policy.json' with { type: 'json' };
@@ -12,8 +10,6 @@ import document from './policy.json' with { type: 'json' };
  *
  *   npx mcp-authz check src/policy.json
  */
-const POLICY: PolicySpec = document;
-
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];
 
@@ -32,8 +28,8 @@ export async function proxyFromEnv(
   const issuer = required(env, 'OAUTH_ISSUER');
 
   const compiled = await compileOrThrow({
-    policy: definePolicy(POLICY),
-    contracts: { cases: recordFrom(cases) },
+    policy: parsePolicy(document),
+    contracts: { cases },
   });
 
   return createMcpProxy({

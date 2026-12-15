@@ -9,7 +9,14 @@ export type UriEntry = {
   matches: (uri: string) => boolean;
 };
 
-/** The entry for a capability recorded at a URI or URI template, or `undefined` for one recorded at neither. */
+// A `..` segment, written out or percent-encoded, would climb out of a skill's folder.
+const PARENT = /(?:^|\/)(?:\.|%2e){2}(?:\/|$)/iu;
+
+/**
+ * The entry for a capability recorded at a URI or URI template, or `undefined`
+ * for one recorded at neither. A skill covers its `SKILL.md` and every file
+ * beside or below it, which is how its files are read.
+ */
 export function uriEntry(
   capability: Pick<CompiledCapability, 'kind' | 'label' | 'uri'>,
 ): UriEntry | undefined {
@@ -17,6 +24,19 @@ export function uriEntry(
 
   if (uri === undefined) {
     return undefined;
+  }
+
+  // A skill URI with no folder covers only itself.
+  if (kind === 'skill' && uri.includes('/')) {
+    const folder = uri.slice(0, uri.lastIndexOf('/') + 1);
+
+    return {
+      label,
+      pattern: uri,
+      template: false,
+      matches: (target) =>
+        target === folder.slice(0, -1) || (target.startsWith(folder) && !PARENT.test(target)),
+    };
   }
 
   if (kind !== 'resource-template') {

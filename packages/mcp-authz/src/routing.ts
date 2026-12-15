@@ -41,6 +41,9 @@ const NAME_SOURCE = {
   'tools/call': 'name',
   'prompts/get': 'name',
   'resources/read': 'uri',
+  'tasks/get': 'taskId',
+  'tasks/update': 'taskId',
+  'tasks/cancel': 'taskId',
 } as const;
 
 type NameSource = (typeof NAME_SOURCE)[keyof typeof NAME_SOURCE];

@@ -102,7 +102,19 @@ export const POLICY_DOCUMENT = z
       .record(
         SERVER_NAME,
         z
-          .strictObject({ tools: priced('tool'), prompts: priced('prompt'), resources: priced('resource') })
+          .strictObject({
+            tools: priced('tool'),
+            prompts: priced('prompt'),
+            resources: priced('resource'),
+            skills: z
+              .record(
+                z.string().min(1),
+                z.union([permission, z.literal(false), z.strictObject({ permission })]),
+              )
+              .describe(
+                'Each skill by name: a permission, or false. The price covers every file the skill holds.',
+              ),
+          })
           .partial(),
       )
       .describe("What each server's capabilities cost, by the server's name."),

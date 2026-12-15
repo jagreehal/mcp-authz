@@ -13,7 +13,7 @@ import type { Severity } from './drift';
 import type { Screened } from './screen';
 import { warn } from './warn';
 
-export type Capability = 'tool' | 'prompt' | 'resource';
+export type Capability = 'tool' | 'prompt' | 'resource' | 'skill';
 
 /** A capability left out because its live definition is not the one recorded. */
 export type DefinitionChanged = {
@@ -79,12 +79,14 @@ function graded(recorded: Definition, live: Definition) {
   return { severity: worst(reasons), reasons: reasons.map((reason) => reason.message) };
 }
 
-/** `label` is the one `gate()` gives: a bare tool name, or `prompt:` or `resource:` before the name. */
+/** `label` is the one `gate()` gives: a bare tool name, or `prompt:`, `resource:` or `skill:` before the name. */
 export async function definitionChanged(
   label: string,
   { recorded, live }: { recorded: Definition; live: Definition },
 ): Promise<DefinitionChanged> {
-  const kind = (['prompt', 'resource', 'tool'] as const).find((prefix) => label.startsWith(`${prefix}:`));
+  const kind = (['prompt', 'resource', 'skill', 'tool'] as const).find((prefix) =>
+    label.startsWith(`${prefix}:`),
+  );
 
   return {
     event: 'definition_changed',

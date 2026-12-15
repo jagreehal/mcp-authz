@@ -1,5 +1,4 @@
 import { compileOrThrow } from 'mcp-authz';
-import { recordFrom } from 'mcp-contract';
 import { createMcpProxy } from 'mcp-authz/proxy';
 import cases from './contracts/cases.schema.json' with { type: 'json' };
 import { policy as defaultPolicy } from './policy';
@@ -23,7 +22,7 @@ export async function proxyFor(
     resourceServerUrl,
     ...providerLogin(provider, { resourceServerUrl, allowUnboundTokens }),
     requiredScopes: provider.scopes,
-    compiled: await compileOrThrow({ policy, contracts: { cases: recordFrom(cases) } }),
+    compiled: await compileOrThrow({ policy, contracts: { cases } }),
     server: 'cases',
     upstream,
   });

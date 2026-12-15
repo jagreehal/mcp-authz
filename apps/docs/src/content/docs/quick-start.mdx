@@ -184,7 +184,7 @@ come from the policy literal.
 ## No backend required
 
 The policy is a plain object. Written inline it is typed. Loaded from the
-environment it is not, and it is still validated and still reconciled at boot.
+environment, `parsePolicy` checks it and types it by the permission names you pass.
 
 ```bash
 MCP_POLICY='{"roles":{"reader":["cases:read"]},
@@ -192,7 +192,7 @@ MCP_POLICY='{"roles":{"reader":["cases:read"]},
 ```
 
 ```ts
-const policy = definePolicy(JSON.parse(process.env.MCP_POLICY!));
+const policy = parsePolicy(JSON.parse(process.env.MCP_POLICY!), ['cases:read']);
 ```
 
 The library reads neither the environment nor the filesystem. Your application

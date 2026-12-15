@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import type { Server, ServerResponse } from 'node:http';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -244,6 +244,13 @@ describe('a remote server', { timeout: 15_000 }, () => {
     expect(text).toContain('"env": ["CASES_TOKEN"]');
     expect(text).not.toContain('secret');
     expect(readWrapConfig(config).allow).toEqual(['export_cases', 'report_version', 'search_cases']);
+  });
+
+  it('is recorded into a folder that does not exist yet', async () => {
+    const config = await recordRemote(join('contracts', 'hosted.jsonc'));
+
+    expect(readWrapConfig(config).allow).toEqual(['export_cases', 'report_version', 'search_cases']);
+    expect(existsSync(join(dir, 'contracts', 'hosted.schema.json'))).toBe(true);
   });
 
   it('is checked like any other, and a changed description fails the check', async () => {

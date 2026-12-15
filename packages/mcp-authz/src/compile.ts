@@ -1,5 +1,5 @@
-import { estimateTokens, INSTRUCTIONS, PACKAGE } from 'mcp-contract';
-import type { Definition } from 'mcp-contract';
+import { definitionsFrom, estimateTokens, INSTRUCTIONS, PACKAGE } from 'mcp-contract';
+import type { Definition, Json } from 'mcp-contract';
 import { UriTemplate } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { digestOf } from './canonical-json';
@@ -11,6 +11,8 @@ import type { Identity } from './identity';
 import type { Policy } from './policy';
 import type { CapabilityKind, Price } from './prices';
 import { projectIdentity } from './atoms';
+import { uriEntry } from './resource-uris';
+import type { UriEntry } from './resource-uris';
 
 /**
  * Turn a policy document and the contracts recorded for its servers into the
@@ -21,18 +23,18 @@ import { projectIdentity } from './atoms';
  * result.
  */
 
-/** What `mcp-contract record` wrote for one server: label to definition. */
-export type Contract = ReadonlyMap<string, Definition> | Readonly<Record<string, Definition>>;
+/** What `mcp-contract record` wrote for one server: its `.schema.json` as imported, or its definitions by label. */
+export type Contract = Json | ReadonlyMap<string, Definition>;
 
-export type CompiledKind = 'tool' | 'prompt' | 'resource' | 'resource-template';
+export type CompiledKind = 'tool' | 'prompt' | 'resource' | 'resource-template' | 'skill';
 
 export type CompiledCapability<P extends string = string> = {
   server: string;
   kind: CompiledKind;
   name: string;
-  /** The key `gate()` and the contract use: bare for a tool, `prompt:` or `resource:` otherwise. */
+  /** The key `gate()` and the contract use: bare for a tool, `prompt:`, `resource:` or `skill:` otherwise. */
   label: string;
-  /** A resource's URI, or a template's URI template, from the contract. */
+  /** A resource's URI, a template's URI template, or a skill's `SKILL.md` URI, from the contract. */
   uri?: string;
   price: Price<P> | 'unassigned';
   definition: Definition;
@@ -120,6 +122,7 @@ export function isCompiled(value: unknown): value is CompiledPolicy {
 const PREFIXES = [
   ['prompt:', 'prompt'],
   ['resource:', 'resource'],
+  ['skill:', 'skill'],
 ] as const;
 
 /** Not capabilities: what else a contract records about its server. */
@@ -206,7 +209,7 @@ export async function compileOrThrow<P extends string>(input: {
 }
 
 function frozenContract(contract: Contract): ReadonlyMap<string, Definition> {
-  const entries = isMap(contract) ? [...contract] : Object.entries(contract);
+  const entries = isMap(contract) ? [...contract] : [...definitionsFrom(contract)];
 
   // A copy, so a caller holding the original cannot change what was compiled.
   return frozenMap(entries.map(([label, definition]) => [label, deepFreeze(structuredClone(definition))]));
@@ -263,8 +266,14 @@ function compileServer<P extends string>(
 
   const all = [...capabilities.values()];
 
+  const skills = all.flatMap((capability) =>
+    capability.kind === 'skill' ? (uriEntry(capability) ?? []) : [],
+  );
+
+  // A skills server also lists its skills' files, and a template for them, as
+  // resources. The skill's price covers those, so they need none of their own.
   const unassigned = all.flatMap((capability) =>
-    capability.price === 'unassigned' ? [capability.label] : [],
+    capability.price === 'unassigned' && !ofSkill(capability, skills) ? [capability.label] : [],
   );
 
   diagnostics.push(
@@ -284,6 +293,19 @@ function compileServer<P extends string>(
   checkTemplates(server, capabilities, diagnostics);
 
   return Object.freeze({ name: server, capabilities: frozenMap(capabilities), contract });
+}
+
+/** The resource template the skills extension registers for every skill's files. */
+const SKILLS_TEMPLATE = 'io.modelcontextprotocol/skills';
+
+function ofSkill(capability: CompiledCapability<string>, skills: ReadonlyArray<UriEntry>): boolean {
+  const { kind, name, uri } = capability;
+
+  if (kind !== 'resource' && kind !== 'resource-template') {
+    return false;
+  }
+
+  return name === SKILLS_TEMPLATE || (uri !== undefined && skills.some((skill) => skill.matches(uri)));
 }
 
 function capabilityOf<P extends string>(

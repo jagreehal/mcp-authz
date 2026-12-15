@@ -15,11 +15,14 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from ._asgi import Scope, Send
 from ._proxy_prices import INVOCATION_METHODS
 from ._proxy_record import LISTING_FIELDS
+from ._proxy_tasks import TASK_METHODS
 from ._proxy_wire import DuplicateKeyError, Result, legacy, protocol_error, request_id_of, unique_keys
 from .canonical_json import Json
 from .definitions import loads_exact
 from .routing import classify_scoped_request
 
+#: A skill, or a folder of one, is reached by its URI, and read as the files under it are.
+READ_BY_URI = frozenset({"skills/get", "resources/directory/read"})
 #: Everything this forwards. The upstream answers on a credential that outranks
 #: every caller, so a method this does not know how to price is one it cannot
 #: vouch for: it is refused rather than inheriting that credential.
@@ -29,6 +32,8 @@ ALLOWED_REQUESTS = frozenset(
         "ping",
         *LISTING_FIELDS,
         *INVOCATION_METHODS,
+        *READ_BY_URI,
+        *TASK_METHODS,
         "completion/complete",
         "subscriptions/listen",
     }
@@ -133,6 +138,8 @@ def targets(method: str, params: Result) -> list[Target]:
 
     if method in INVOCATION_METHODS:
         return [(method, _named(params.get("uri" if method == "resources/read" else "name")))]
+    if method in READ_BY_URI:
+        return [("resources/read", _named(params.get("uri")))]
     if method == "completion/complete":
         return _completion_targets(params.get("ref"))
     if method == "subscriptions/listen":

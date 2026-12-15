@@ -561,6 +561,41 @@
               "description": "What it costs to reach this capability."
             },
             "description": "Each resource by name. One the server offers but this leaves out is unreachable."
+          },
+          "skills": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "A permission, such as cases:read."
+                },
+                {
+                  "type": "boolean",
+                  "const": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "permission": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "A permission, such as cases:read."
+                    }
+                  },
+                  "required": [
+                    "permission"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "description": "Each skill by name: a permission, or false. The price covers every file the skill holds."
           }
         },
         "additionalProperties": false

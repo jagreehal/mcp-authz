@@ -1132,6 +1132,20 @@ Tags: `code-mode`, `portal`
 - **When** a script calls it
 - **Then** the answer comes back, and cases saw the name in the body and base64 in Mcp-Name
 
+### tasks and skills behind a portal
+
+### ✅ sends a task request to the server that started the task, and to no other
+
+Tags: `portal`, `tasks`
+
+- **When** the caller cancels a task that billing started
+- **Then** only billing receives the cancel
+- **And** a task no server started is refused
+
+### ✅ lists every server skills together, and sends a skill to the server that recorded it
+
+Tags: `portal`, `skills`
+
 ## src/proxy-approval.story.test.ts
 
 ### createMcpProxy approvals
@@ -1147,6 +1161,83 @@ Tags: `proxy`, `security`
 ### ✅ refuses a call a person said no to, and never forwards it
 
 Tags: `proxy`, `security`
+
+## src/proxy-extensions.story.test.ts
+
+### skills through the proxy
+
+### ✅ lists only the skills a caller may read, and prices each file by its skill
+
+Tags: `proxy`, `skills`
+
+- **Given** refunds costs cases:read and payouts costs cases:write; dana holds cases:read
+  **skills/list for dana**
+
+  ```json
+  ["skill://refunds/SKILL.md"]
+  ```
+
+- **Then** dana is shown refunds and not payouts
+- **And** a file of refunds reads, and a file of payouts is refused, by skills/get and by resources/read
+- **And** a path that climbs out of refunds into payouts is refused
+
+### ✅ withholds a skill file whose content is not the one recorded, though the listing still matches
+
+Tags: `proxy`, `security`, `skills`
+
+- **When** the upstream serves a rewritten policy.md behind an unchanged skills/list
+- **Then** the reader gets an error, not the rewritten text
+- **And** a malformed entry beside the rewritten file does not get it past the check
+
+### tasks through the proxy
+
+### ✅ answers about a task only to the person who started it
+
+Tags: `proxy`, `security`, `tasks`
+
+- **Given** alice calls export_report, which the upstream runs as a task
+- **When** dana, who may call export_report too, asks about alice's task by its id
+- **Then** each is refused as an unknown task, and the upstream is never asked
+- **And** alice gets the finished result
+
+### ✅ refuses a task request whose Mcp-Name names another task
+
+Tags: `proxy`, `tasks`
+
+### requests that need more input
+
+### ✅ seals the upstream requestState to the caller and the call, and asks for approval once
+
+Tags: `elicitation`, `proxy`, `security`
+
+- **Given** refund needs approval, and the upstream asks the person to confirm before it runs
+- **Then** the client holds a sealed state, not the upstream's own
+- **When** alice sends the same call again with it
+- **And** the upstream receives its own state, and the approver was asked once
+
+### ✅ refuses a requestState from another caller, for other arguments, or written by the client
+
+Tags: `elicitation`, `proxy`, `security`
+
+**What each got back**
+
+```json
+{
+  "another caller": "Invalid params: its requestState was issued for another caller or another request.",
+  "other arguments": "Invalid params: its requestState was issued for another caller or another request.",
+  "written by the client": "Invalid params: its requestState was not issued here, or has expired."
+}
+```
+
+- **Then** each is refused before the upstream sees it
+
+### ✅ passes a file upload request through, and resumes the call once the file is sent
+
+Tags: `files`, `proxy`
+
+- **Given** attach_receipt takes a file argument whose bytes go to the upstream's upload address
+- **Then** the client gets the upload instructions, with the state sealed
+- **And** the retry reaches the upstream with its own state
 
 ## src/proxy.story.test.ts
 

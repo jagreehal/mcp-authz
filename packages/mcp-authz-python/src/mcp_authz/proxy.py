@@ -20,6 +20,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 import httpx2
@@ -28,14 +29,17 @@ from mcp.shared.exceptions import MCPError
 
 from ._asgi import Receive, Scope, Send, denied, header, json_response, lifespan, path_of, read_body, text_response
 from ._proxy_prices import prices_of
-from ._proxy_record import LISTING_FIELDS, ContractRecord
+from ._proxy_record import LISTING_FIELDS, ContractRecord, listed_label
 from ._proxy_route import classify, targets
+from ._proxy_state import Resumed, StateSeal, asks_again, retried_state, unsealed
+from ._proxy_tasks import TASK_METHODS, MemoryTaskStore, TaskOwner, TaskStore, owns, started_task, tasks_named
 from ._proxy_wire import (
     DROPPED_ON_FORWARD,
     PROTOCOL_VERSION,
     Client,
     RequestId,
     Result,
+    Rewrite,
     disconnected,
     maybe_await,
     protocol_error,
@@ -60,6 +64,7 @@ from .audit import (
 )
 from .canonical_json import Json
 from .compile import CompiledPolicy
+from .definitions import loads_exact
 from .policy import Principal
 from .server import ApprovalRequest, ApprovalSink, ask_approval, identity_from_access_token
 
@@ -83,6 +88,23 @@ logger = logging.getLogger("mcp_authz.proxy")
 #: person the call is forwarded for, so the policy can pick a narrower key per
 #: role, and ``None`` for the proxy's own catalogue reads.
 Bearer = str | Callable[[], str | Awaitable[str]] | Callable[[Principal | None], str | Awaitable[str]]
+
+
+@dataclass(frozen=True, slots=True)
+class _Authorized:
+    """What a request was allowed to reach, and what its answer is held to."""
+
+    labels: Sequence[str]
+    #: The tool whose recorded definition screens the answer: the one called, or the one that started a task.
+    tool: str | None = None
+    #: What a retry's sealed ``requestState`` carried over from the round before.
+    resumed: Resumed | None = None
+
+    @property
+    def approved_by(self) -> str | None:
+        """Who approved this call on an earlier round, so nobody is asked again."""
+
+        return self.resumed.approved_by if self.resumed else None
 
 
 class _EventOf(Protocol):
@@ -123,6 +145,8 @@ class McpProxy:
         max_request_bytes: int = 1_048_576,
         http_client: httpx2.AsyncClient | None = None,
         upstream_timeout: float | None = None,
+        tasks: TaskStore | None = None,
+        request_state_key: str | None = None,
     ) -> None:
         self.resource_server_url = resource_server_url.rstrip("/")
         self.upstream_url = upstream_url
@@ -155,6 +179,13 @@ class McpProxy:
         self.health_path = health_path
         self.max_request_bytes = max_request_bytes
         self._http_client = http_client
+        self._server = server
+        #: Who started each task, so a later request about it reaches it only for
+        #: them. Defaults to this process's memory: give every instance the same store.
+        self._tasks: TaskStore = tasks or MemoryTaskStore()
+        #: Signs the ``requestState`` handed a client when a call needs more input.
+        #: Defaults to a key made at start-up: give every instance the same key.
+        self._seal = StateSeal(request_state_key, f"{self.resource_server_url} {server}")
 
         # Asking nobody is not approving, so a server that prices an approval and
         # has no one to ask does not start.
@@ -256,16 +287,79 @@ class McpProxy:
             return
         method, params = route
 
-        labels = await self._price(send, principal, targets(method, params))
-        if labels is None:
-            return
-        if not await self._verify(send, principal, labels):
-            return
-        tool = labels[0] if method == "tools/call" else None
-        if tool is not None and not await self._arguments_match(send, tool, params, request_id_from(body)):
+        authorized = await self._authorize(send, principal, method, params, request_id_from(body))
+        if authorized is None:
             return
         await emit_decision(self.on_decision, principal, "allow", None, self.emitter)
-        await self._forward_recorded(scope, receive, send, body, principal, method, params, labels, tool)
+        if authorized.resumed is not None:
+            body = unsealed(loads_exact(body), authorized.resumed)
+        await self._forward_recorded(scope, receive, send, body, principal, method, params, authorized)
+
+    async def _authorize(
+        self, send: Send, principal: Principal, method: str, params: Result, request_id: RequestId
+    ) -> _Authorized | None:
+        """What the request may reach, or ``None`` once a refusal was sent."""
+
+        owners = await self._owned_tasks(send, principal, method, params, request_id)
+        if owners is None:
+            return None
+        if method in TASK_METHODS:
+            # A finished task's result is screened against the tool that started it.
+            return _Authorized((), self._tool_label(owners[0].tool) if method == "tasks/get" else None)
+        labels = await self._price(send, principal, targets(method, params))
+        if labels is None or not await self._verify(send, principal, labels):
+            return None
+        tool = labels[0] if method == "tools/call" else None
+        if tool is not None and not await self._arguments_match(send, tool, params, request_id):
+            return None
+        return await self._resume(send, principal, (method, params), _Authorized(labels, tool), request_id)
+
+    async def _resume(
+        self,
+        send: Send,
+        principal: Principal,
+        call: tuple[str, Result],
+        authorized: _Authorized,
+        request_id: RequestId,
+    ) -> _Authorized | None:
+        """Open the sealed ``requestState`` a retry carries, or ``None`` once a refusal was sent."""
+
+        method, params = call
+        sealed = retried_state(method, params)
+        if sealed is None:
+            return authorized
+        opened = self._seal.open(sealed, principal, params)
+        if isinstance(opened, str):
+            await protocol_error(send, 400, -32602, f"Invalid params: {opened}.", request_id)
+            return None
+        return _Authorized(authorized.labels, authorized.tool, opened)
+
+    async def _owned_tasks(
+        self, send: Send, principal: Principal, method: str, params: Result, request_id: RequestId
+    ) -> list[TaskOwner] | None:
+        """The owner of each task a request names, or ``None`` once a refusal was sent.
+
+        Someone else's task reads as no task at all: its id says nothing about
+        whether it exists. One whose tool the caller may no longer call is refused.
+        """
+
+        task_id = params.get("taskId")
+        task_ids = tasks_named(method, task_id if isinstance(task_id, str) else None, params)
+        if task_ids is None:
+            await self._refuse(send, principal, f"a {method} that names no task, or names one other than by its id")
+            return None
+        owners: list[TaskOwner] = []
+        for named in task_ids:
+            owner = await self._tasks.get(named)
+            if owner is None or not owns(owner, principal, self._server):
+                await protocol_error(send, 400, -32602, f"Invalid params: no task '{named}'.", request_id)
+                return None
+            permission = self.permissions.get(self._tool_label(owner.tool))
+            if permission is None or not principal.can(permission):
+                await self._refuse(send, principal, f"the permission for '{owner.tool}', which started task '{named}'")
+                return None
+            owners.append(owner)
+        return owners
 
     async def _forward_recorded(
         self,
@@ -276,20 +370,21 @@ class McpProxy:
         principal: Principal,
         method: str,
         params: Mapping[str, Any],
-        labels: Sequence[str],
-        tool: str | None,
+        authorized: _Authorized,
     ) -> None:
         """Forward within the deadline, stop when the client leaves, and record the call."""
 
         request_id = request_id_from(body)
+        labels = authorized.labels
         event = self._audited_call(principal, method, params, labels)
         if not await self._attempted(send, event, request_id):
             return
         approved, approved_by = await self._approve(
-            send, principal, method, params.get("arguments"), labels, event, request_id
+            send, principal, method, params.get("arguments"), authorized, event, request_id
         )
         if not approved:
             return
+        rewrite = self._rewrite_for(method, params, principal, authorized.tool, approved_by)
 
         status: int | None = None
 
@@ -301,7 +396,8 @@ class McpProxy:
 
         started = time.monotonic()
         try:
-            outcome = await self._within_deadline(receive, self._forward(scope, watched, body, principal, method, tool))
+            forward = self._forward(scope, watched, body, principal, method, rewrite)
+            outcome = await self._within_deadline(receive, forward)
         except Exception as raised:
             if event is not None:
                 failure = event("failure", started, str(raised), approved_by=approved_by)
@@ -346,13 +442,18 @@ class McpProxy:
         principal: Principal,
         method: str,
         arguments: Json,
-        labels: Sequence[str],
+        authorized: _Authorized,
         event: _EventOf | None,
         request_id: RequestId,
     ) -> tuple[bool, str | None]:
-        """Ask a person when the call's price says one must agree, and who said yes. A no ends the call here."""
+        """Ask a person when the call's price says one must agree, and who said yes. A no ends the call here.
 
-        label = self._prices.approval_needed(method, labels, arguments)
+        Approved on an earlier round of this same call, by the same caller, it is not asked again.
+        """
+
+        if authorized.approved_by is not None:
+            return True, authorized.approved_by
+        label = self._prices.approval_needed(method, authorized.labels, arguments)
         if label is None:
             return True, None
         name = _name_of(label)
@@ -593,7 +694,7 @@ class McpProxy:
         return Client(self._http_client)
 
     async def _forward(
-        self, scope: Scope, send: Send, body: bytes, principal: Principal, method: str | None, tool: str | None
+        self, scope: Scope, send: Send, body: bytes, principal: Principal, method: str, rewrite: Rewrite | None
     ) -> None:
         """Swap the caller's credential for the service one, forward, then filter."""
 
@@ -617,7 +718,7 @@ class McpProxy:
             request = client.build_request("POST", self.upstream_url, headers=headers, content=body)
             response = await client.send(request, stream=True)
             try:
-                await self._answer(send, response, principal, method, tool, request_id_from(body))
+                await self._answer(send, response, method, rewrite, request_id_from(body))
             finally:
                 await response.aclose()
 
@@ -625,27 +726,58 @@ class McpProxy:
         self,
         send: Send,
         response: httpx2.Response,
-        principal: Principal,
-        method: str | None,
-        tool: str | None,
+        method: str,
+        rewrite: Rewrite | None,
         request_id: str | int | None,
     ) -> None:
-        field = LISTING_FIELDS.get(method or "")
-        rewrite: Callable[[Result], Result]
-        if field is not None:
-            rewrite = self._listing_rewrite(field, principal)
-        elif method == "server/discover":
-            rewrite = self._record.hold_instructions
-        elif tool is not None:
-            rewrite = self._record.checked_output(tool)
-        else:
+        if rewrite is None:
             await stream_through(send, response)
             return
-        # A listing is one caller's view; a tool result is what any caller
-        # with the same arguments would get, and keeps the upstream's caching.
-        headers = response_headers(response) if tool is not None else rewritten_headers(response)
-        limit = max(self.max_request_bytes, SCREENED_RESULT_BYTES) if tool is not None else self.max_request_bytes
+        # A listing is one caller's view; an answer is what any caller with the
+        # same request would get, and keeps the upstream's caching. An answer is
+        # held whole to be screened, and answers run larger than catalogues.
+        catalogue = method in LISTING_FIELDS or method == "server/discover"
+        headers = rewritten_headers(response) if catalogue else response_headers(response)
+        limit = self.max_request_bytes if catalogue else max(self.max_request_bytes, SCREENED_RESULT_BYTES)
         await send_rewritten(send, response, rewrite, limit, method, request_id, headers)
+
+    def _rewrite_for(
+        self, method: str, params: Result, principal: Principal, tool: str | None, approved_by: str | None
+    ) -> Rewrite | None:
+        """How the upstream's answer is rewritten for this caller, or ``None`` when it streams through unread."""
+
+        field = LISTING_FIELDS.get(method)
+        if field is not None:
+            return self._listing_rewrite(field, principal)
+        if method == "server/discover":
+            return self._record.hold_instructions
+        if method == "tools/call" and tool is not None:
+            return self._call_rewrite(tool, params, principal, approved_by)
+        if method == "tasks/get" and tool is not None:
+            return self._record.checked_task(tool)
+        uri = params.get("uri")
+        # A skill's files are text the model reads, so each is held to the digest recorded for it.
+        skill = self._prices.skill_of(uri) if method == "resources/read" and isinstance(uri, str) else None
+        return self._record.checked_skill_file(skill) if skill is not None else None
+
+    def _call_rewrite(self, tool: str, params: Result, principal: Principal, approved_by: str | None) -> Rewrite:
+        """A tool's answer screened; a task it starts noted as this caller's; a state it asks back with sealed."""
+
+        screen = self._record.checked_output(tool)
+        owner = TaskOwner(self._server, principal.issuer, principal.sub, _name_of(tool))
+
+        async def rewrite(result: Result) -> Result:
+            started = started_task(result)
+            if started is not None:
+                await self._tasks.set(started[0], owner, started[1])
+            screened = screen(result)
+            asks = asks_again(result)
+            if asks is None:
+                return screened
+            sealed = self._seal.seal(Resumed(asks.state, approved_by), principal, params)
+            return {**screened, "requestState": sealed}
+
+        return rewrite
 
     def _listing_rewrite(self, field: str, principal: Principal) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
         def rewrite(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -656,17 +788,16 @@ class McpProxy:
                 return {**result, "cacheScope": "private"}
             # A changed definition is dropped before permissions are consulted:
             # being allowed the old one is not consent to the new one.
-            visible = [
-                item
-                for item in items
-                if isinstance(item, Mapping)
-                and isinstance(item.get("name"), str)
-                and self._record.matches(self._label(field, item["name"]), item)
-                and _visible(self.permissions.get(self._label(field, item["name"])), principal)
-            ]
+            visible = [item for item in items if self._shown(field, item, principal)]
             return {**result, field: visible, "cacheScope": "private"}
 
         return rewrite
+
+    def _shown(self, field: str, item: Json, principal: Principal) -> bool:
+        label = listed_label(field, item, self._label)
+        if label is None or not isinstance(item, Mapping):
+            return False
+        return self._record.matches(label, item) and _visible(self.permissions.get(label), principal)
 
     async def _token(self, scope: Scope) -> AccessToken | None:
         authorization = header(scope.get("headers", ()), b"authorization")
