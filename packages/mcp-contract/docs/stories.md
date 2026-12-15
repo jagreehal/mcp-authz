@@ -73,7 +73,7 @@ Tags: `check`, `security`, `skills`
   **check output**
 
   ```
-  /var/folders/sp/__ydkqk53ss4hb4k3wbv1wbc0000gn/T/mcp-contract-skills-mSoz6a/skills.jsonc does not match the server (1 dangerous):
+  skills.jsonc does not match the server (1 dangerous):
 
     ~ skill:code-review  [dangerous]
         resources changed since recorded; hidden by wrap until you approve it
@@ -81,7 +81,7 @@ Tags: `check`, `security`, `skills`
         resources was: [{"digest":"sha256:d2489d6c182e8df9c178563ff9f2eac7998a0c1bb1278c52a7fd5306e4259160","size":149,"uri":"skill://code-review/SKILL.md"},{"digest":"sha256:dbab2de7bf7db9cc95cb6ce681c3690b26184db39f75b958a0287ca6d9e24e20","size":65,"uri":"skill://code-review/references/checklist.md"}]
         resources now: [{"digest":"sha256:d2489d6c182e8df9c178563ff9f2eac7998a0c1bb1278c52a7fd5306e4259160","size":149,"uri":"skill://code-review/SKILL.md"},{"digest":"sha256:fb48c845960419d63ddeaee5d0e510507058e24e22d2fcbb33d422c0e01e75fd","size":87,"uri":"skill://code-review/references/checklist.md"}]
 
-  Run approve /var/folders/sp/__ydkqk53ss4hb4k3wbv1wbc0000gn/T/mcp-contract-skills-mSoz6a/skills.jsonc to record the change. Your choices are kept; new and changed tools stay off until you switch them on.
+  Run approve skills.jsonc to record the change. Your choices are kept; new and changed tools stay off until you switch them on.
 
   ```
 

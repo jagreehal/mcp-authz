@@ -140,7 +140,7 @@ it('check reports a skill whose file changed as dangerous', async ({ task }) => 
   story.then('check fails and names the skill, its new digest and the severity');
   out = '';
   expect(await main(['check', config])).toBe(1);
-  story.code({ label: 'check output', content: out });
+  story.code({ label: 'check output', content: out.replaceAll(config, 'skills.jsonc') });
   expect(out).toContain('~ skill:code-review  [dangerous]');
   expect(out).toContain('resources changed');
   expect(out).not.toContain('skill:release-notes');
