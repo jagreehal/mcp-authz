@@ -1,15 +1,18 @@
 import { z } from 'zod';
 import type { Principal } from './policy';
 
+/** The caller a forwarded call is made for: their verified token. */
+export type Caller = { token: string };
+
 export type UpstreamConfig<P extends string = string> = {
   /** Base MCP endpoint the proxy forwards to. */
   url: string | URL;
   /**
    * The upstream credential. A function receives the person the call is
-   * forwarded for, so the policy can pick a narrower key per role, and no one
-   * for the proxy's own catalogue reads.
+   * forwarded for, so the policy can pick a narrower key per role. The proxy
+   * checks the upstream's catalogue with the same credential the call goes on.
    */
-  bearer: string | ((principal?: Principal<P>) => string | Promise<string>);
+  bearer: string | ((principal: Principal<P>, caller: Caller) => string | Promise<string>);
   fetch?: typeof fetch;
   /**
    * The most one forwarded request may take, answer included, in milliseconds.
@@ -21,17 +24,33 @@ export type UpstreamConfig<P extends string = string> = {
 
 const FIXED_BEARER = z.string();
 
-/** Whether the bearer is one key for every call, rather than a function choosing one. */
 function isFixedBearer<P extends string>(bearer: UpstreamConfig<P>['bearer']): bearer is string {
   return FIXED_BEARER.safeParse(bearer).success;
 }
 
-/** The upstream credential for a call made for `principal`, or for the proxy itself without one. */
-export async function bearerFor<P extends string>(
+/**
+ * The upstream credential one call goes on, and a digest naming it. What the
+ * upstream showed one credential says nothing about what it shows another, so
+ * the record keys its checks by `key` and never holds the secret as a key.
+ */
+export type UpstreamCredential = { bearer: string; key: string };
+
+/** SHA-256 of a secret, base64: a name for it that does not reveal it. */
+export async function secretDigest(secret: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
+
+  return btoa(String.fromCodePoint(...new Uint8Array(digest)));
+}
+
+/** The upstream credential for a call made for `principal`, resolved once per call. */
+export async function credentialFor<P extends string>(
   config: UpstreamConfig<P>,
-  principal?: Principal<P>,
-): Promise<string> {
-  return isFixedBearer(config.bearer) ? config.bearer : config.bearer(principal);
+  principal: Principal<P>,
+  caller: Caller,
+): Promise<UpstreamCredential> {
+  const bearer = isFixedBearer(config.bearer) ? config.bearer : await config.bearer(principal, caller);
+
+  return { bearer, key: await secretDigest(bearer) };
 }
 
 /** A signal that aborts `timeoutMs` from now, or `undefined` for no deadline. */
@@ -75,13 +94,12 @@ const DROPPED_ON_FORWARD = new Set([
   'upgrade',
 ]);
 
-export async function forwardToUpstream<P extends string>(
+export async function forwardToUpstream(
   request: Request,
-  config: UpstreamConfig<P>,
-  { deadline, principal }: { deadline?: AbortSignal; principal?: Principal<P> } = {},
+  config: Pick<UpstreamConfig, 'url' | 'fetch'>,
+  { deadline, bearer }: { deadline?: AbortSignal | undefined; bearer: string },
 ): Promise<Response> {
   const fetchFn = config.fetch ?? fetch;
-  const bearer = await bearerFor(config, principal);
   const target = new URL(config.url);
 
   const dropped = new Set(DROPPED_ON_FORWARD);

@@ -1,6 +1,6 @@
 # MCP Authz conformance
 
-`conformance/v1` is the language-neutral behavioral interface shared by every
+`conformance/v2` is the language-neutral behavioral interface shared by every
 MCP Authz implementation. A package may use its ecosystem's native types and
 MCP SDK, but it must produce the outcomes recorded here.
 
@@ -17,6 +17,18 @@ Current fixture groups:
   and still disagree about why, and an index that points at the wrong rule sends
   an administrator to the wrong line.
 - `policy/validation.json`: malformed policies that must fail during startup.
+- `policy/matching.json`: how `email`, `domain` and claims match, by rule id:
+  an exact local part, a case-folded domain, verified email only, and `hd`
+  only as a claim.
+- `compile/compile.json`: a policy compiled against recorded contracts. Pins
+  the diagnostic codes, each capability's decision, and the digests. The
+  digests are RFC 8785 JSON hashed with SHA-256, so a bundle id read in one
+  language names the policy another language checked.
+- `diff/diff.json`: who gains or loses access between two policies, and how many
+  identity classes the analysis tried. The count pins the enumeration, so both
+  languages cover the same identities.
+- `canonicalisation/rfc8785.json`: the canonical JSON vectors those digests
+  rest on, including UTF-16 key order and ECMAScript number output.
 - `protocol/scopes.json`: scope selection for tools, prompts and resources.
 - `protocol/routing.json`: the trusted 2026 request-routing ladder used before
   per-capability scope enforcement.

@@ -232,13 +232,9 @@ class OpenApiAuthorizationMiddleware:
                 )
         granted = {permission for permissions in policy.roles.values() for permission in permissions}
         if "*" not in granted:
-            unreachable = sorted(
-                {permission for permission in self.permissions.values() if permission not in granted}
-            )
+            unreachable = sorted({permission for permission in self.permissions.values() if permission not in granted})
             if unreachable:
-                raise ValueError(
-                    "Unreachable operation: no policy role grants " + ", ".join(unreachable)
-                )
+                raise ValueError("Unreachable operation: no policy role grants " + ", ".join(unreachable))
 
         # Concrete segments beat templated ones, so `/cases/search` is not
         # swallowed by `/cases/{id}`, whichever order the document lists them in.
@@ -413,9 +409,7 @@ class OpenApiAuthorizationMiddleware:
         try:
             await self.app(scope, receive, watched)
         except Exception as error:
-            await deliver_terminal_audit(
-                self.on_audit, self.on_audit_error, event("failure", started, str(error))
-            )
+            await deliver_terminal_audit(self.on_audit, self.on_audit_error, event("failure", started, str(error)))
             raise
         # What an auditor is asking is whether the action happened, and over HTTP
         # that is the status rather than whether a coroutine raised.
@@ -453,8 +447,5 @@ def _matcher(template: str) -> re.Pattern[str]:
     priced.
     """
 
-    parts = [
-        "[^/]+" if re.fullmatch(r"\{[^{}]+\}", segment) else re.escape(segment)
-        for segment in template.split("/")
-    ]
+    parts = ["[^/]+" if re.fullmatch(r"\{[^{}]+\}", segment) else re.escape(segment) for segment in template.split("/")]
     return re.compile("^" + "/".join(parts) + "$")

@@ -112,7 +112,7 @@ the record:
 definition as canonical JSON, so key order does not change them. Two proxies
 that see the same change log the same pair, and a hash in the log can be
 matched to a definition you hold. `severity` and `reasons` are what
-`mcp-authz record --check` reports for the same change. `instructions_changed` has no
+`mcp-contract check` reports for the same change. `instructions_changed` has no
 `kind` or `name`, and no `recordedHash` when none were recorded. The two
 answer events carry `kind: "tool"`, `name` and the `reason` the log line
 gives.
@@ -201,5 +201,5 @@ proxy's `upstream.fetch`.
 A new optional field does not move the `v1`. Changing what an existing field
 means does, because a stored query cannot tell that apart. The type strings and
 the key sets are pinned by
-[`conformance/v1/audit/events.json`](/mcp-authz/reference/conformance/), which
+[`conformance/v2/audit/events.json`](/mcp-authz/reference/conformance/), which
 both packages read, so a renamed key fails in whichever language renamed it.

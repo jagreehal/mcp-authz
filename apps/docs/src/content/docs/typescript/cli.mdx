@@ -1,123 +1,270 @@
 ---
 title: CLI
-description: Explain a decision and reconcile a policy from a terminal, with no server running.
+description: Check, explain, test and diff a policy against the recorded contracts from a terminal, and serve a deployment config.
 ---
 
-The npm package ships an `mcp-authz` binary. It reads a JSON policy file, so a
-Python project can use it on the same file.
+The npm package ships an `mcp-authz` binary. It compiles a
+[policy document](/mcp-authz/typescript/policy-document/) against the contracts
+recorded for its servers, the same compile the proxy runs at boot, so a mistake
+fails the pull request rather than the deploy.
+
+```text
+mcp-authz check <policy> [--contracts <dir>] [--json]
+mcp-authz explain <policy> --identity <file>|- [--contracts <dir>]
+mcp-authz explain <policy> --role <role> [--contracts <dir>]
+mcp-authz test <policy> [--tests <file>] [--contracts <dir>] [--json]
+mcp-authz diff <policy> --base <ref|file> [--no-new-access]
+               [--format text|json|markdown|sarif] [--contracts <dir>] [--base-contracts <dir>]
+               [--config <file> --base-config <file> [--no-trust-boundary-changes]]
+mcp-authz serve [<config>]
+```
+
+`<policy>` is a `.json` or `.jsonc` document, or a `.ts`/`.js` module whose
+default export is the document or a `definePolicy()` result. JSON is the one a
+Python project can share.
+
+`--contracts` is the directory holding `<server>.schema.json` for each server
+the policy prices, as `mcp-contract record` writes them. It defaults to
+`./contracts` beside the policy.
+
+## `check`
+
+```bash
+npx mcp-authz check policy.json
+```
+
+```text
+  ok  2 roles, 2 permissions, 1 server, 6 capabilities
+  bundle  sha256:862cf5c04d8a7f2a2fea3ab291f712c829b2b30b80eb59cd22eb3b4c9c6d958d
+
+Who reaches what
+  reader  cases  get_case        cases:read
+  reader  cases  search_cases    cases:read
+  editor  cases  get_case        cases:read
+  editor  cases  search_cases    cases:read
+  editor  cases  update_case     cases:write
+  …
+
+What each role puts in the model's context
+  reader  cases  2 tools  ~63 tokens
+  editor  cases  3 tools  ~98 tokens
+
+Warnings
+  unassigned  Nobody can reach these on 'cases' until the policy prices them (or says false): delete_case.
+```
+
+"Who reaches what" is the table a reviewer reads: each role, each capability it
+reaches, the permission that lets it, and `needs approval` where the price asks
+for a person. The token table is roughly what each role's tool definitions cost
+in the model's context. The bundle digest names exactly this policy and these
+contracts; the proxy stamps the same one on every audit event.
+
+Errors, warnings and notes follow, each with its code. See
+[Diagnostics](/mcp-authz/typescript/policy-document/#diagnostics) for the list.
+`check` exits 1 on any error and 0 otherwise. A warning such as an unused
+permission does not fail it, because granting a role ahead of the tool that
+will use it is how a staged rollout works.
+
+`--json` prints `{ ok, provenance, matrix, tokens, diagnostics }` instead, for
+a script or a review bot.
 
 ## `explain`
 
+### One person
+
 ```bash
-npx mcp-authz explain policy.json --identity alice.json --capabilities caps.json
+npx mcp-authz explain policy.json --identity alice.json
 ```
 
 ```text
 alice@acme.com
 
 Matched rules
-  rule 0  domain=acme.com -> reader
-  rule 1  email=alice@acme.com -> editor
-  rule 2  org.groups=qa-leads -> admin
+  staff-read  issuer=https://auth.acme.com and domain=acme.com -> reader
+  alice-edits  issuer=https://auth.acme.com and email=alice@acme.com -> editor
 
 Effective roles
   reader
   editor
-  admin
 
 Permissions
   cases:read
   cases:write
-  * (every permission)
 
 Capabilities
-  get_case
-  update_case
-  prompt:triage_case
+  cases  delete_case     deny (unassigned)
+  cases  get_case        allow
+  cases  search_cases    allow
+  cases  update_case     allow
 ```
+
+It lists the rules that matched, by id, then the deny rule when one emptied the
+grant, the effective roles and permissions, and each capability's decision:
+`allow`, `require-approval`, or `deny` with the reason.
 
 `--identity` takes an `Identity` or a decoded token payload (`iss`, `sub`,
 `email`, `email_verified`, `hd`), or `-` to read one from stdin. It answers a
 what-if, so it trusts the file it is handed rather than verifying a signature.
 
-## `check`
+### One role
 
 ```bash
-npx mcp-authz check policy.json --capabilities caps.json
+npx mcp-authz explain policy.json --role reader
 ```
-
-`--capabilities` is the map naming every capability the server registers. Read it
-off the server with [`recordCapabilities`](/mcp-authz/typescript/permission-map/)
-rather than maintaining it by hand.
 
 ```text
-npx mcp-authz check policy.json --capabilities caps.json
+reader
+
+Permissions
+  cases:read
+
+Capabilities
+  cases  get_case        cases:read
+  cases  search_cases    cases:read
+
+Given by
+  staff-read  issuer=https://auth.acme.com and domain=acme.com
 ```
 
-`check` runs the same reconciliation your server runs at boot, so a capability
-no role can reach fails the pull request rather than the deploy.
+The role's permissions, the capabilities they reach, and the rules that give
+the role.
 
-It exits 1 on that and on an invalid policy, and 0 on an unused permission,
-which stays a warning because granting a role ahead of the tool that will use it
-is how a staged rollout works.
+## `test`
 
-## `record`
+`test` holds the policy to what people wrote down they should reach. Write the
+expectations in `mcp-authz.tests.json` beside the policy, or name another file
+with `--tests`:
 
-Record the capabilities an MCP server exposes into a permission-map module:
+```json title="mcp-authz.tests.json"
+{
+  "tests": [
+    {
+      "name": "dana reads cases but cannot change them",
+      "identity": {
+        "iss": "https://auth.acme.com",
+        "sub": "dana",
+        "email": "dana@acme.com",
+        "email_verified": true
+      },
+      "expect": {
+        "cases/get_case": "allow",
+        "cases/update_case": "deny",
+        "cases/prompt:triage": "allow"
+      }
+    }
+  ]
+}
+```
+
+`identity` takes the same shapes as `explain --identity`. Each key of
+`expect` is `<server>/<label>`, with the labels the contract uses: the bare
+tool name, `prompt:<name>` and `resource:<name>`. Each value is `allow`,
+`require-approval` or `deny`.
 
 ```bash
-# In-process factory (connector module exporting a server builder).
-npx mcp-authz record ./connector.ts --out permissions.ts
-
-# URL-only upstream (service credential).
-npx mcp-authz record \
-  --upstream https://vendor.example.com/mcp \
-  --token "$UPSTREAM_TOKEN" \
-  --out permissions.ts
+npx mcp-authz test policy.json
 ```
 
-Each capability starts priced `TODO:unassigned`. A tool that annotates itself
-read-only or destructive gets a `// the server claims: read-only` (or
-`destructive`) comment beside its line, to help whoever prices it. The claim
-is a hint and prices nothing.
+```text
+  ✓ dana reads cases but cannot change them
+  ✗ contractors see nothing
+      cases/get_case  expected deny, got allow
 
-The module carries `PERMISSIONS`, `DEFINITIONS` (each capability's definition as
-served, and the server's instructions as `'server:instructions'` when it gives
-any) and, when the server has resources, `RESOURCE_URIS`.
+  1 passed, 1 failed
+```
 
-`--upstream` connects as an MCP 2026-07-28 client, so it works against a server
-that speaks only that. A connector module is recorded in process, in whichever
-version the server negotiates.
+A failure names the capability, what was expected and what came back, with
+the reason and the rule for a deny. `test` exits 1 when any test fails or the
+policy does not compile. `--json` prints the results instead.
 
-`--check permissions.ts` compares the live catalogue and definitions to a
-committed file and exits 1 on drift — the usual CI guard before deploy or before
-standing up a [proxy](/mcp-authz/typescript/proxy/). For each changed capability
-it prints the fields that changed, with `was:` and `now:` lines, and a `⚠` line
-when the new text looks like it is addressed to the model. Changed instructions
-show as `~ server instructions`. A priced capability that `DEFINITIONS` has no
-record of fails too (`? name … priced, but DEFINITIONS has no record of it`), so
-a map with no `DEFINITIONS` fails.
+## `diff`
 
-Each difference is marked, and the report lists the worst first:
+`diff` says who gains or loses access between two versions of a policy, by
+checking every class of identity the two policies can tell apart, not a sample.
 
-| Severity    | Means                                                                                                                              |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `dangerous` | more can reach the server or the model: an input that accepts more, reworded text, a withdrawn `readOnlyHint`, a gap in the record |
-| `breaking`  | something that worked stops: a capability removed, an input that rejects calls it took, an output shaped differently               |
-| `additive`  | a new capability, refused until it is priced                                                                                       |
+```bash
+npx mcp-authz diff policy.json --base origin/main --no-new-access
+```
 
-`--fail-on dangerous` (or `breaking`) fails only at that level or worse;
-`--fail-on any` is the default. Severity decides the exit code only: the proxy
-hides every changed capability until it is re-recorded, whatever its level.
-Schema changes are classified keyword by keyword. A keyword the classifier
-does not model counts as `dangerous` on an input, and so does any change to
-the prose inside a schema, however deep.
+`--base` is a policy file, or a git ref. Given a file, it compiles against
+`--base-contracts` (by default `contracts` beside that file). Given a ref, it
+reads this same policy, and the contract for each server it prices, as they
+were at that ref. A ref works only for a `.json` or `.jsonc` policy; for a
+module, pass a file.
 
-## Stdio servers
+```text
+  expanded  access widens (6 identity classes)
+  bundle  sha256:862cf5c0… -> sha256:1f0b9a2e…
 
-Recording a stdio server's tools, checking them for drift and running `wrap`
-belong to mcp-contract, a separate package with its own
-[CLI](/mcp-authz/contract/cli/).
+Gains
+  cases/update_case  deny -> allow  e.g. dana@acme.com, from https://auth.acme.com  [1]
+
+Policy decisions only: this cannot see an upstream behaving differently, an identity provider issuing different claims, or a credential gaining rights.
+```
+
+The first line is one of:
+
+| Status          | Means                                                                                                                                |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `unchanged`     | Nobody gains or loses access                                                                                                         |
+| `restricted`    | Access only narrows                                                                                                                  |
+| `expanded`      | Someone gains access, or a call no longer needs a person                                                                             |
+| `indeterminate` | Too many identity classes, or argument combinations for one capability's approval conditions, to check, so it is treated as widening |
+
+Each change names the capability, the decision before and after, an identity
+it applies to, and in brackets how many identity classes saw it. Where
+[approval conditions](/mcp-authz/concepts/approval/#approval-in-a-policy)
+differ, it also tries every argument value they tell apart.
+
+`--no-new-access` exits 1 unless the analysis finished and nobody gained
+access. It covers policy decisions only. The last line says what it cannot
+see, every time, so nobody reads a pass as more than it is.
+
+`--format` sets the output: `text`, `json`, `markdown` for a pull request
+comment or job summary, or `sarif` for code scanning. In SARIF, each gain is a
+`new-access` result, an `error` under `--no-new-access` and a `warning`
+otherwise.
+
+### Deployment changes
+
+Pass two [deployment configs](/mcp-authz/typescript/config/) and `diff`
+compares them too:
+
+```bash
+npx mcp-authz diff policy.json --base origin/main \
+  --base-config base/mcp-authz.config.json --config mcp-authz.config.json --no-trust-boundary-changes
+```
+
+Both are files; give both or neither. Each changed setting is listed with
+`[trust boundary]` or `[needs review]` where it applies, and in SARIF as a
+`trust-boundary` warning. `--no-trust-boundary-changes` exits 1 on any
+trust-boundary change, and when either config is missing, so the gate can't
+pass without checking. See
+[What a change moves](/mcp-authz/typescript/config/#what-a-change-moves).
+
+## `serve`
+
+```bash
+npx mcp-authz serve
+```
+
+Runs a deployment from its config, by default `mcp-authz.config.ts`, `.mts`,
+`.js`, `.mjs` or `.json` in the current directory. It compiles the policy,
+checks the deployment, and listens. See
+[Deployment config](/mcp-authz/typescript/config/#running-it).
+
+## Recording a server
+
+Recording a server and checking it for drift belong to
+[mcp-contract](/mcp-authz/contract/cli/), a separate package:
+
+```bash
+npx -y mcp-contract record contracts/cases.jsonc --url https://vendor.example.com/mcp \
+  --header 'Authorization: Bearer ${TOKEN}'
+```
+
+`mcp-authz record`, `tools`, `list`, `approve`, `wrap`, `init` and `doctor`
+print where to find each in mcp-contract and exit 1.
 
 ## In code
 

@@ -133,5 +133,5 @@ vocabulary `authz()` and `recordCapabilities()` use.
 
 Source: packages/mcp-authz/src/gate.ts
 
-See also: mcp-authz-permission-map/SKILL.md — generate the map instead of typing it
-See also: mcp-authz-proxy/SKILL.md — when all you have is a URL
+See also: mcp-authz-permission-map/SKILL.md: generate the map instead of typing it
+See also: mcp-authz-proxy/SKILL.md: when all you have is a URL

@@ -9,6 +9,7 @@
     "dev": "tsx watch src/node.ts",
     "demo": "tsx --env-file-if-exists=.env src/demo.ts",
     "demo:client": "tsx --env-file-if-exists=.env src/client.ts",
+    "smoke:inspector": "tsx src/inspector-smoke.ts",
     "start": "node dist/node.js",
     "type-check": "tsc --noEmit",
     "clean": "rm -rf dist",
@@ -18,6 +19,7 @@
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.4.0",
     "mcp-authz": "workspace:*",
+    "mcp-contract": "workspace:*",
     "zod": "^4.6.7"
   },
   "devDependencies": {

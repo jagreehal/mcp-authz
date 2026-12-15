@@ -17,6 +17,11 @@ export type Identity = {
    * is why policy should prefer it for anything durable.
    */
   sub: string;
+  /**
+   * The verified client (agent) acting for the caller, from `client_id` or
+   * `azp`. Set only for an issuer the deployment trusts to vouch for it.
+   */
+  client?: string;
   /** Email asserted by the issuer, when present. Never a client-supplied header. */
   email?: string;
   /** Whether the verifier proved the email claim. */

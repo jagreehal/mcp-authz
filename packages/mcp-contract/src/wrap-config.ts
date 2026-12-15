@@ -53,6 +53,12 @@ const RECORDED = 'x-mcp-contract-tools';
 /** What a server offers: its tools, the instructions it gives the model, and the package it runs. */
 export type Discovered = {
   tools: Array<DiscoveredTool>;
+  /**
+   * Its prompts and resources, labelled `prompt:<name>` and `resource:<name>`
+   * as mcp-authz prices them. Recorded so a policy can price them against what
+   * the server said; wrap passes them through, as it always has.
+   */
+  others?: ReadonlyMap<string, Definition>;
   instructions?: string;
   package?: PackagePin | undefined;
 };
@@ -72,8 +78,16 @@ export class StartError extends Error {
 }
 
 /** The server as a record holds it, to compare with another. */
-export function listingOf({ tools, instructions, package: pin }: Discovered): Map<string, Definition> {
-  const listing = new Map<string, Definition>(tools.map((tool) => [tool.name, tool.pin]));
+export function listingOf({
+  tools,
+  others,
+  instructions,
+  package: pin,
+}: Discovered): Map<string, Definition> {
+  const listing = new Map<string, Definition>([
+    ...tools.map((tool) => [tool.name, tool.pin] as const),
+    ...(others ?? []),
+  ]);
 
   if (instructions !== undefined) {
     listing.set(INSTRUCTIONS, { instructions });
@@ -138,18 +152,14 @@ export async function discover(
   }
 
   try {
-    const tools: Array<DiscoveredTool> = [];
-    let cursor: string | undefined;
-
-    do {
-      const page = await client.listTools(cursor === undefined ? undefined : { cursor });
-
-      tools.push(...page.tools.map((tool) => discoveredTool(tool, raw.get(tool.name))));
-      // An empty cursor ends the listing too, so a server that sends one is not asked forever.
-      cursor = page.nextCursor === '' ? undefined : page.nextCursor;
-    } while (cursor !== undefined);
-
+    const tools = await allTools(client, raw);
     const discovered: Discovered = { tools: tools.toSorted((a, b) => a.name.localeCompare(b.name)) };
+    const others = await promptsAndResources(client, raw);
+
+    if (others.size > 0) {
+      discovered.others = others;
+    }
+
     const instructions = client.getInstructions();
 
     if (instructions !== undefined) {
@@ -160,6 +170,43 @@ export async function discover(
   } finally {
     await client.close();
   }
+}
+
+async function allTools(client: McpClient, raw: ReadonlyMap<string, Definition>) {
+  const tools: Array<DiscoveredTool> = [];
+  let cursor: string | undefined;
+
+  do {
+    const page = await client.listTools(cursor === undefined ? undefined : { cursor });
+
+    tools.push(...page.tools.map((tool) => discoveredTool(tool, raw.get(tool.name))));
+    // An empty cursor ends the listing too, so a server that sends one is not asked forever.
+    cursor = page.nextCursor === '' ? undefined : page.nextCursor;
+  } while (cursor !== undefined);
+
+  return tools;
+}
+
+/**
+ * The prompts and resources the server advertises, as it wrote them. Only what
+ * it says it has is asked for: the SDK answers an unadvertised list with a
+ * warning on stdout. The SDK follows `nextCursor` itself.
+ */
+async function promptsAndResources(client: McpClient, raw: ReadonlyMap<string, Definition>) {
+  const advertised = client.getServerCapabilities() ?? {};
+
+  await Promise.all([
+    advertised.prompts && client.listPrompts(),
+    advertised.resources && client.listResources(),
+    advertised.resources && client.listResourceTemplates(),
+  ]);
+
+  return new Map(
+    [...raw]
+      .filter(([label]) => label.startsWith('prompt:') || label.startsWith('resource:'))
+      .toSorted(([a], [b]) => a.localeCompare(b))
+      .map(([label, item]) => [label, definitionOf(item)] as const),
+  );
 }
 
 type ListedTool = Awaited<ReturnType<McpClient['listTools']>>['tools'][number];
@@ -199,7 +246,13 @@ export function schemaPathFor(configPath: string): string {
 export function writeWrapConfig(
   configPath: string,
   server: ServerSpec,
-  { tools, instructions, package: pin, previous }: Discovered & { previous?: PreviousConfig | undefined },
+  {
+    tools,
+    others,
+    instructions,
+    package: pin,
+    previous,
+  }: Discovered & { previous?: PreviousConfig | undefined },
 ): WrittenConfig {
   const schemaPath = schemaPathFor(configPath);
 
@@ -253,7 +306,10 @@ export function writeWrapConfig(
   ].join('\n');
 
   writeFileSync(configPath, text);
-  writeFileSync(schemaPath, `${JSON.stringify(schemaFor(tools, instructions, pin), null, 2)}\n`);
+  writeFileSync(
+    schemaPath,
+    `${JSON.stringify(schemaFor({ tools, others, instructions, package: pin }), null, 2)}\n`,
+  );
 
   return {
     allowed: on.length,
@@ -323,11 +379,7 @@ function sum(tools: ReadonlyArray<DiscoveredTool>): number {
   return tools.reduce((total, tool) => total + tool.tokens, 0);
 }
 
-function schemaFor(
-  tools: ReadonlyArray<DiscoveredTool>,
-  instructions: string | undefined,
-  pin: PackagePin | undefined,
-) {
+function schemaFor({ tools, others, instructions, package: pin }: Discovered) {
   const names = { type: 'array', items: { $ref: '#/definitions/tool' }, uniqueItems: true };
 
   return {
@@ -377,19 +429,20 @@ function schemaFor(
     // words a server changed in a description or schema.
     [RECORDED]: Object.fromEntries([
       ...tools.map((tool) => [tool.name, tool.pin] as const),
+      ...(others ?? []),
       ...(instructions === undefined ? [] : [[INSTRUCTIONS, { instructions }] as const]),
       ...(pin === undefined ? [] : [[PACKAGE, pin] as const]),
     ]),
   };
+}
 
-  // Only the editor shows this, so it can carry what the file has no room for:
-  // the arguments, which say more about what a tool can do than its name.
-  function note(tool: DiscoveredTool) {
-    const head = `${tool.hint} · ${formatTokens(tool.tokens)} tokens`;
-    const said = tool.description ? `${head} · ${tool.description}` : head;
+// Only the editor shows this, so it can carry what the file has no room for:
+// the arguments, which say more about what a tool can do than its name.
+function note(tool: DiscoveredTool) {
+  const head = `${tool.hint} · ${formatTokens(tool.tokens)} tokens`;
+  const said = tool.description ? `${head} · ${tool.description}` : head;
 
-    return tool.params.length > 0 ? `${said}\n\nTakes: ${tool.params.join(', ')}` : said;
-  }
+  return tool.params.length > 0 ? `${said}\n\nTakes: ${tool.params.join(', ')}` : said;
 }
 
 /**
@@ -418,16 +471,30 @@ function readRecord(schemaPath: string, advice: string): Map<string, Definition>
     throw new Error(`${schemaPath}: ${problem}. ${advice}`);
   };
 
-  let schema: unknown;
+  let schema: Json;
 
   try {
-    schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+    schema = PARSED_JSON.parse(JSON.parse(readFileSync(schemaPath, 'utf8')));
   } catch (error) {
     const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
     return fail(missing ? 'missing' : 'not valid JSON');
   }
 
+  return parseRecord(schema, fail);
+}
+
+/**
+ * The record in a `.schema.json` already parsed, for a runtime that has no
+ * filesystem, such as a Worker that imports the file as JSON.
+ */
+export function recordFrom(schema: Json): Map<string, Definition> {
+  return parseRecord(schema, (problem) => {
+    throw new Error(`${problem}. Give a record mcp-contract wrote.`);
+  });
+}
+
+function parseRecord(schema: Json, fail: (problem: string) => never): Map<string, Definition> {
   const parsed = SCHEMA_RECORD.safeParse(schema);
 
   if (!parsed.success) {

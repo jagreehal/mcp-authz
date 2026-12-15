@@ -1,0 +1,820 @@
+{
+  "description": "Who gains or loses access between two policies. Every identity class the facts of either policy distinguish is tried; classes pins that enumeration (one issuer, one sub, one client, one verified email or someone else at a named domain, each claim fact independently). added and removed list server/label before -> after, deny < require-approval < allow, once per move.",
+  "contracts": {
+    "cases": {
+      "get_case": {
+        "name": "get_case",
+        "description": "Read one case",
+        "inputSchema": {
+          "type": "object"
+        }
+      },
+      "update_case": {
+        "name": "update_case",
+        "description": "Change one case",
+        "inputSchema": {
+          "type": "object"
+        }
+      },
+      "close_case": {
+        "name": "close_case",
+        "description": "Close a case",
+        "inputSchema": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  "before": {
+    "version": 1,
+    "roles": {
+      "reader": ["cases:read"],
+      "editor": ["cases:read", "cases:write"],
+      "admin": ["*"]
+    },
+    "rules": [
+      {
+        "id": "staff",
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "domain": "acme.com"
+        },
+        "role": "reader"
+      },
+      {
+        "id": "alice",
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "email": "alice@acme.com"
+        },
+        "role": "editor"
+      },
+      {
+        "id": "leads",
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "claim": {
+            "groups": "leads"
+          }
+        },
+        "role": "editor"
+      },
+      {
+        "id": "root",
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "sub": "root"
+        },
+        "role": "admin"
+      },
+      {
+        "id": "gone",
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "email": "gone@acme.com"
+        },
+        "deny": true
+      }
+    ],
+    "servers": {
+      "cases": {
+        "tools": {
+          "get_case": "cases:read",
+          "update_case": {
+            "permission": "cases:write",
+            "approval": "always"
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "the same policy",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "unchanged",
+        "classes": 32,
+        "added": [],
+        "removed": []
+      }
+    },
+    {
+      "name": "staff become editors",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "expanded",
+        "classes": 32,
+        "added": ["cases/update_case deny -> require-approval"],
+        "removed": []
+      }
+    },
+    {
+      "name": "approval dropped",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": "cases:write"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "expanded",
+        "classes": 32,
+        "added": ["cases/update_case require-approval -> allow"],
+        "removed": []
+      }
+    },
+    {
+      "name": "a capability priced for the first time",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              },
+              "close_case": "cases:write"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "expanded",
+        "classes": 32,
+        "added": ["cases/close_case deny -> allow"],
+        "removed": []
+      }
+    },
+    {
+      "name": "a capability switched off",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": false,
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "restricted",
+        "classes": 32,
+        "added": [],
+        "removed": ["cases/get_case allow -> deny"]
+      }
+    },
+    {
+      "name": "the deny rule removed",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "expanded",
+        "classes": 32,
+        "added": ["cases/get_case deny -> allow", "cases/update_case deny -> require-approval"],
+        "removed": []
+      }
+    },
+    {
+      "name": "the staff rule removed",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "restricted",
+        "classes": 32,
+        "added": [],
+        "removed": ["cases/get_case allow -> deny"]
+      }
+    },
+    {
+      "name": "a new issuer trusted for staff",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          },
+          {
+            "id": "partner",
+            "match": {
+              "issuer": "https://login.partner.com",
+              "domain": "partner.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "expanded",
+        "classes": 60,
+        "added": ["cases/get_case deny -> allow"],
+        "removed": []
+      }
+    },
+    {
+      "name": "a boundary on one agent",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        },
+        "boundaries": [
+          {
+            "id": "bot",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "client": "bot"
+            },
+            "allow": ["cases:read"]
+          }
+        ]
+      },
+      "expected": {
+        "status": "restricted",
+        "classes": 64,
+        "added": [],
+        "removed": ["cases/update_case require-approval -> deny"]
+      }
+    },
+    {
+      "name": "approval only above an amount",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:read",
+              "update_case": {
+                "permission": "cases:write",
+                "approval": {
+                  "when": [
+                    {
+                      "argument": "amount",
+                      "above": 100
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "expanded",
+        "classes": 32,
+        "added": ["cases/update_case require-approval -> allow"],
+        "removed": []
+      }
+    }
+  ]
+}

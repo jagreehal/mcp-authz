@@ -170,8 +170,8 @@ token, and then never sends it.
 
 5. **Check the claims your rules need.** `iss`, `sub`, `aud` and `exp` are
    always required. Any `email` or `domain` rule also needs `email` and
-   `email_verified: true`. A Workspace `domain` rule reads `hd`, so the AS has
-   to pass it through from Google.
+   `email_verified: true`. To match a Workspace, match the `hd` claim
+   (`claim: { hd: 'acme.com' }`), so the AS has to pass it through from Google.
 
 Then hand the library the issuer and let it read the rest:
 
@@ -606,7 +606,7 @@ produced it: you wrote it by hand and it drifted quietly. `mcp-authz/testing`
 reads it off the server instead.
 
 ```ts
-import { recordCapabilities, toPermissionsModule } from 'mcp-authz/testing';
+import { recordCapabilities } from 'mcp-authz/testing';
 
 const { names, definitions } = await recordCapabilities(() => buildServer(TEST_CONFIG));
 
@@ -619,13 +619,10 @@ tools, prompts, resources and templates, labelled the way `gate()` labels them.
 Build it **ungated**: a gated server answers per principal, so listing one hands
 you a map missing exactly the capabilities that most need a price.
 
-`toPermissionsModule(record)` renders the starting map as TypeScript source —
-`as const` with the derived permission type — every capability priced
-`TODO:unassigned`, which no role grants, so reconciliation refuses the boot until
-a person has decided what each one costs. Permissions are never guessed from
-`readOnlyHint`: the specification says annotations are hints and that tool-use
-decisions must not be made from them. A tool that claims read-only or
-destructive gets a comment saying so beside its line, for whoever prices it.
+Write the map from `names`, `as const`, so `gate()` infers the permission union
+and a typo is a compile error. A person prices each entry. Permissions are never
+guessed from `readOnlyHint`: the specification says annotations are hints and
+that tool-use decisions must not be made from them.
 
 `gate()` already refuses to start on a capability with no price, which covers a
 dependency that adds a tool. `definitions` covers the one it cannot see — a
@@ -644,8 +641,7 @@ served document is an operation the agent never calls. Same move, same policy,
 same audit events, on `operationId` instead of a tool name.
 
 ```ts
-import { createOpenApiFetch, recordOperations } from 'mcp-authz/openapi';
-import { toPermissionsModule } from 'mcp-authz/testing';
+import { createOpenApiFetch, recordOperations, toPermissionsModule } from 'mcp-authz/openapi';
 
 // The map, generated from the document rather than written by hand.
 // recordOperations(spec).names → toPermissionsModule → PERMISSIONS
@@ -688,19 +684,51 @@ chunks it shares.
 ### `createMcpProxy` — URL-only upstream
 
 When there is no builder hook, `mcp-authz/proxy` sits in front of a vendor MCP
-reached only by URL:
+reached only by URL. It serves from a compiled policy: your policy document,
+whose `servers` section prices each capability, checked against the contract
+[mcp-contract](https://www.npmjs.com/package/mcp-contract) recorded for the
+upstream.
+
+```bash
+npx -y mcp-contract record contracts/cases.jsonc --url https://vendor.example.com/mcp \
+  --header 'Authorization: Bearer ${UPSTREAM_TOKEN}'
+```
+
+That writes `contracts/cases.jsonc` and `contracts/cases.schema.json`, whose
+`"x-mcp-contract-tools"` map holds every tool, prompt and resource as served.
+Price them in the policy:
+
+```json
+{
+  "roles": { "reader": ["cases:read"], "editor": ["cases:read", "cases:write"] },
+  "rules": [{ "id": "staff-read", "match": { "domain": "acme.com" }, "role": "reader" }],
+  "servers": {
+    "cases": {
+      "tools": { "get_case": "cases:read", "update_case": "cases:write", "delete_case": false },
+      "resources": { "case": "cases:read" }
+    }
+  }
+}
+```
 
 ```ts
+import { compileOrThrow, definePolicy } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
+import cases from './contracts/cases.schema.json' with { type: 'json' };
+import { recordFrom } from 'mcp-contract';
+import document from './policy.json' with { type: 'json' };
+
+const compiled = await compileOrThrow({
+  policy: definePolicy(document),
+  contracts: { cases: recordFrom(cases) },
+});
 
 export default createMcpProxy({
   resourceServerUrl: new URL(process.env.MCP_PUBLIC_URL!),
   oauthMetadata: {/* same as createMcpFetch */},
   verifier: { jwksUri: process.env.OAUTH_JWKS_URI! },
-  policy,
-  permissions: PERMISSIONS, // from recordUpstream → toPermissionsModule
-  definitions: DEFINITIONS, // same module; what each capability said when recorded
-  resourceUris: RESOURCE_URIS, // same module; a read names a URI, not a label
+  compiled,
+  server: 'cases', // which server in the policy this proxy fronts
   upstream: {
     url: process.env.UPSTREAM_URL!,
     bearer: process.env.UPSTREAM_TOKEN!, // or (who) => a key for that person's role
@@ -710,26 +738,39 @@ export default createMcpProxy({
 });
 ```
 
-Record the upstream with `recordUpstream` or `mcp-authz record --upstream`, which
-connect as a 2026-07-28 client, price the map, deploy the proxy. `record --check`
-exits 1 when the upstream drifts, when its instructions change, and when a priced
-capability has no entry in `DEFINITIONS`. Each difference is marked `dangerous`
-(more can reach the server or the model), `breaking` or `additive`, and
+`compile` (or `compileOrThrow`, which throws listing every error) checks the
+two against each other. A priced capability the contract has no record of is an
+error; a recorded one the policy does not name is unassigned, unreachable, and a
+warning; `false` disables one on purpose. The proxy refuses anything but a
+successful compile's result. A resource is priced by name, and the URI or
+template a read names comes from the contract.
+
+A price of `{ "permission": "cases:admin", "approval": "always" }` asks
+`onApproval` (the same `ApprovalSink` as embed mode, bounded by
+`approvalTimeoutMs`, default 45000) before each call is forwarded. A refusal is
+JSON-RPC `-32003` to the client and an audit event with `decision: 'deny'`,
+`phase: 'refused'`. A policy that asks for approval with no `onApproval` refuses
+to boot. Every audit event carries `bundle`, the compiled policy's digest.
+`"approval": { "when": [{ "argument": "amount", "above": 20 }] }` asks only for
+calls whose arguments meet a condition (`above`, `below`, `equals`, `in`).
+
+In CI, `mcp-contract check contracts/cases.jsonc` exits 1 when the upstream
+drifts or its instructions change. Each difference is marked `dangerous` (more
+can reach the server or the model), `breaking` or `additive`, and
 `--fail-on dangerous` fails CI only on the first; the proxy hides every changed
-capability either way.
+capability either way. `mcp-contract approve` re-records.
 
 The proxy speaks MCP 2026-07-28 only: anything but a POST is a 405, and a
 request without validated `Mcp-Method` and `Mcp-Name` routing headers is a 400.
 Clients that still open with the 2025 `initialize` handshake cannot use it.
 
-`definitions` is required, and the proxy refuses to boot if a priced label has
-none. An upstream can keep a name you approved and rewrite the description to
+An upstream can keep a name you approved and rewrite the description to
 steer the model, or add an argument to carry data out. So a capability whose
 definition differs from the record is left out of listings, with a
 `console.warn` naming it and the changed fields. A call to a capability not
 checked in the last 60 seconds makes the proxy list the upstream itself first;
 one that changed or is no longer listed is refused with a 403. The upstream's
-instructions are held to `DEFINITIONS['server:instructions']` and removed when
+instructions are held to the recorded `server:instructions` and removed when
 they differ. Re-recording is how a change is approved. This catches a change in
 what the model is told; it does not prove a remote tool behaves as it did, or
 that its output is free of prompt injection.
@@ -742,7 +783,7 @@ notifications pass; calls, prompt gets and reads are priced; a
 `subscriptions/listen` as a read of each URI it names, scopes included; anything else is a 400
 with `-32601`. Routing headers that disagree with the body, and a body that
 repeats a JSON key, are refused rather than forwarded. A read must satisfy every
-priced resource covering its URI. A capability the map does not price is refused
+priced resource covering its URI. A capability the policy does not price is refused
 outright. Filtered listings are marked private and `no-store`.
 A `tools/call` whose arguments break the recorded `inputSchema` is a 400.
 Answers are screened: `structuredContent` that breaks the recorded
@@ -903,49 +944,57 @@ array, so the answer points at the line an administrator edits. `deniedBy` is
 set when a deny emptied the grant. Nothing on the request path calls this, so
 it costs a served request nothing.
 
-The same two questions from a terminal, with no server running:
+The same questions from a terminal, with no server running. The CLI compiles
+the policy document against `<server>.schema.json` for each server it prices,
+read from `./contracts` beside the policy unless `--contracts` says otherwise:
 
 ```bash
-npx mcp-authz explain policy.json --identity alice.json --capabilities caps.json
+npx mcp-authz check policy.json [--contracts <dir>] [--json]
+npx mcp-authz explain policy.json --identity alice.json   # or - for stdin
+npx mcp-authz explain policy.json --role reader
 ```
 
 ```text
 alice@acme.com
 
 Matched rules
-  rule 0  domain=acme.com -> reader
-  rule 1  email=alice@acme.com -> editor
-  rule 2  org.groups=qa-leads -> admin
+  staff-read  issuer=https://auth.acme.com and domain=acme.com -> reader
+  alice-edits  issuer=https://auth.acme.com and email=alice@acme.com -> editor
 
 Effective roles
   reader
   editor
-  admin
 
 Permissions
   cases:read
   cases:write
-  * (every permission)
 
 Capabilities
-  get_case
-  update_case
-  prompt:triage_case
+  cases  get_case        allow
+  cases  search_cases    allow
+  cases  update_case     allow
 ```
 
+`check` prints the role, permission, server and capability counts, the bundle
+digest, a "Who reaches what" table (role, server, label, permission, and
+`needs approval` where the price asks for one), what each role's tools cost in
+the model's context, then errors, warnings and notes. It exits 1 on any error,
+the same compile the proxy runs at boot, so a mistake fails the pull request
+rather than the deploy. An unused permission stays a warning, because granting
+a role ahead of the tool that will use it is how a staged rollout works.
+`--json` prints `{ ok, provenance, matrix, tokens, diagnostics }`.
+
+`explain --identity` lists the rules that matched, by id, the deny rule if one
+emptied the grant, the effective roles and permissions, and each capability's
+decision (`allow`, `require-approval`, or `deny` with a reason).
 `--identity` takes an `Identity` or a decoded token payload (`iss`, `sub`,
 `email`, `email_verified`, `hd`), or `-` to read one from stdin. It answers a
 what-if, so it trusts the file it is handed rather than verifying a signature.
+`explain --role` lists the role's permissions, the capabilities they reach, and
+the rules that give it.
 
-```bash
-npx mcp-authz check policy.json --capabilities caps.json
-```
-
-`check` runs the same `reconcile` your server runs at boot, so a capability no
-role can reach fails the pull request rather than the deploy. It exits 1 on that
-and on an invalid policy, and 0 on an unused permission, which stays a warning
-because granting a role ahead of the tool that will use it is how a staged
-rollout works.
+`<policy>` is `.json`/`.jsonc`, or a `.ts`/`.js` module whose default export is
+the document or a `definePolicy()` result.
 
 ### Stdio servers
 

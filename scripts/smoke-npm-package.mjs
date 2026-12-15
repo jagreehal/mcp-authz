@@ -92,7 +92,7 @@ try {
     [
       '--input-type=module',
       '--eval',
-      "import { recordCapabilities, toPermissionsModule } from 'mcp-authz/testing'; if (![recordCapabilities, toPermissionsModule].every(value => typeof value === 'function')) process.exit(1);",
+      "import { compileFlat, recordCapabilities } from 'mcp-authz/testing'; import { compile, compileOrThrow } from 'mcp-authz'; if (![compileFlat, recordCapabilities, compile, compileOrThrow].every(value => typeof value === 'function')) process.exit(1);",
     ],
     { cwd: consumer, stdio: 'inherit' },
   );
@@ -102,6 +102,15 @@ try {
       '--input-type=module',
       '--eval',
       "import { createMcpProxy } from 'mcp-authz/proxy'; if (typeof createMcpProxy !== 'function') process.exit(1);",
+    ],
+    { cwd: consumer, stdio: 'inherit' },
+  );
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      "import { defineConfig, env, fromConfig, diffDeployment } from 'mcp-authz/config'; import { google, providerLogin } from 'mcp-authz/login'; import { diffPolicy, runPolicyTests } from 'mcp-authz'; if (![defineConfig, env, fromConfig, diffDeployment, google, providerLogin, diffPolicy, runPolicyTests].every(value => typeof value === 'function')) process.exit(1);",
     ],
     { cwd: consumer, stdio: 'inherit' },
   );

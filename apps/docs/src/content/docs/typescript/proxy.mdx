@@ -31,40 +31,81 @@ still opens with the 2025 `initialize` handshake cannot use the proxy.
 
 </Aside>
 
-## Record → price → proxy
+## Record → price → compile → proxy
 
-The permission map must name every upstream capability. Record it once with a
-service credential, price the entries, then point the proxy at the same map:
+The proxy serves from one thing: a compiled policy. That is your policy
+document checked against the contract recorded for the upstream, so every
+capability the upstream offers has a price, and every price names a capability
+the upstream offers.
+
+**1. Record the upstream.** [mcp-contract](/mcp-authz/contract/cli/) lists it
+with a service credential and writes the record:
 
 ```bash
-npx mcp-authz record \
-  --upstream https://vendor.example.com/mcp \
-  --token "$UPSTREAM_TOKEN" \
-  --out permissions.ts
+npx -y mcp-contract record contracts/cases.jsonc \
+  --url https://vendor.example.com/mcp \
+  --header 'Authorization: Bearer ${UPSTREAM_TOKEN}'
 ```
 
-The generated file carries `PERMISSIONS`, `DEFINITIONS`, and — when the upstream
-serves resources — a `RESOURCE_URIS` map. Pass `DEFINITIONS` to the proxy as
-`definitions`, so it can tell when a capability changes under its name (see
-[Changed definitions](#changed-definitions)). Pass `RESOURCE_URIS` as
-`resourceUris`: a `resources/list` names a resource, but a
-`resources/read` names a URI, so pricing a read needs both. The proxy refuses to
-boot if a priced `resource:` label has no URI, rather than advertising a resource
-it would then refuse to read.
+That writes `contracts/cases.jsonc` and `contracts/cases.schema.json`. The
+`"x-mcp-contract-tools"` map in the `.schema.json` holds each capability's
+definition as served, keyed by label: the bare tool name, `prompt:<name>`,
+`resource:<name>`, plus `server:instructions`. A resource's entry carries its
+URI or URI template, which is how a `resources/read`, which names a URI, finds
+the resource the policy priced by name. `recordFrom` from `mcp-contract` reads
+the record from the imported file. It touches no filesystem, so it runs on a
+Worker too.
 
-See [Building the permission map](/mcp-authz/typescript/permission-map/) for
-`--check` drift detection in CI.
+**2. Price it.** The policy document's `servers` section names the upstream and
+gives each capability a permission:
+
+```json title="policy.json"
+{
+  "version": 1,
+  "roles": {
+    "reader": ["cases:read"],
+    "editor": ["cases:read", "cases:write"]
+  },
+  "rules": [
+    {
+      "id": "staff-read",
+      "match": { "issuer": "https://auth.acme.com", "domain": "acme.com" },
+      "role": "reader"
+    }
+  ],
+  "servers": {
+    "cases": {
+      "tools": { "search_cases": "cases:read", "get_case": "cases:read", "update_case": "cases:write" },
+      "prompts": { "triage": "cases:read" },
+      "resources": { "cases": "cases:read", "case": "cases:read" }
+    }
+  }
+}
+```
+
+A capability the contract records but the policy does not name is unreachable,
+and `check` warns about it. See
+[The policy document](/mcp-authz/typescript/policy-document/) for the format.
+
+**3. Check it.** `npx mcp-authz check policy.json` compiles the two with no
+server running, and prints who reaches what. It reads
+`contracts/<server>.schema.json` beside the policy. See the
+[CLI](/mcp-authz/typescript/cli/).
+
+**4. Compile and serve.** The proxy compiles the same inputs at boot.
 
 ## `createMcpProxy`
 
 ```ts
+import { compileOrThrow, definePolicy } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
-import { definePolicy } from 'mcp-authz';
-import { DEFINITIONS, PERMISSIONS, RESOURCE_URIS } from './permissions';
+import cases from './contracts/cases.schema.json' with { type: 'json' };
+import { recordFrom } from 'mcp-contract';
+import document from './policy.json' with { type: 'json' };
 
-const policy = definePolicy({
-  roles: { reader: ['cases:read'], editor: ['cases:read', 'cases:write'] },
-  rules: [{ match: { domain: 'acme.com' }, role: 'reader' }],
+const compiled = await compileOrThrow({
+  policy: definePolicy(document),
+  contracts: { cases: recordFrom(cases) },
 });
 
 export default createMcpProxy({
@@ -76,10 +117,8 @@ export default createMcpProxy({
     response_types_supported: ['code'],
   },
   verifier: { jwksUri: 'https://auth.acme.com/.well-known/jwks.json' },
-  policy,
-  permissions: PERMISSIONS,
-  definitions: DEFINITIONS,
-  resourceUris: RESOURCE_URIS,
+  compiled,
+  server: 'cases',
   upstream: {
     url: 'https://vendor.example.com/mcp',
     bearer: process.env.UPSTREAM_TOKEN!,
@@ -89,6 +128,8 @@ export default createMcpProxy({
 
 The handler is a `fetch` function. Bind it with
 [`listenMcp`](/mcp-authz/typescript/api/) on Node, or export it from a Worker.
+Compiling is async, so build the proxy once and reuse it: per isolate on a
+Worker, not per request.
 
 ### Options
 
@@ -97,11 +138,12 @@ The handler is a `fetch` function. Bind it with
 | `resourceServerUrl`          | Public URL of the proxy (token audience)                                             |
 | `oauthMetadata`              | RFC 8414 metadata for your authorization server                                      |
 | `verifier` / `tokenVerifier` | Same verification options as `createMcpFetch`                                        |
-| `policy`                     | Required — maps verified identity to permissions                                     |
-| `permissions`                | Required flat map — same labels as `gate()` and `recordCapabilities`                 |
-| `definitions`                | Required — the recorded `DEFINITIONS`, held to on listings and calls                 |
-| `resourceUris`               | Each `resource:` label to the URI or template it answers on                          |
+| `dpop`                       | `'required'`: accept only DPoP-bound tokens, each request with a fresh proof         |
+| `compiled`                   | Required. A `CompiledPolicy` from a successful `compile`                             |
+| `server`                     | Required. The server in the policy this proxy fronts                                 |
 | `upstream`                   | Upstream base URL, service bearer (or one per person) and `timeoutMs`                |
+| `onApproval`                 | Asked before a call whose price asks for approval runs                               |
+| `approvalTimeoutMs`          | How long to wait for that answer (default 45000)                                     |
 | `onAudit` / `onAuditError`   | `mcp_authz.audit.v1` events for each forwarded invocation                            |
 | `onDecision`                 | `mcp_authz.decision.v1` events for each allow and deny                               |
 | `onSecurityEvent`            | `mcp_contract.security.v1` events for each hidden change, withheld or flagged answer |
@@ -109,10 +151,11 @@ The handler is a `fetch` function. Bind it with
 | `requiredScopes`             | Baseline scopes every token must carry (default `['mcp']`)                           |
 | `maxRequestBytes`            | Cap on a single message this buffers, either direction (default 1 MiB)               |
 
-At boot the proxy reconciles `permissions` against `policy.roles`, validates that
-every `capabilityScopes` key names a priced capability, and refuses to start if a
-priced resource carries no URI to match reads against, or a priced label has no
-recorded definition.
+`compiled` must come from `compile` or `compileOrThrow`. An object shaped like
+one is refused at boot, because only the compiler has checked the prices against
+the contract. So is a `server` the compiled policy does not name. The proxy also
+validates that every `capabilityScopes` key names a priced capability, and
+refuses to start when a capability needs approval and no `onApproval` is given.
 
 ## What the proxy enforces
 
@@ -122,11 +165,12 @@ The proxy shares the same request ladder as
 1. Bearer verification
 2. Policy → principal
 3. Classify the MCP method
-4. Permission check (flat map)
+4. Permission check (compiled policy)
 5. Scope step-up (when configured)
 6. Definition and argument check against the record
-7. Forward to upstream
-8. Filter listings and screen tool answers on the way back
+7. A person's approval, when the price asks for one
+8. Forward to upstream
+9. Filter listings and screen tool answers on the way back
 
 Each method is on an explicit list. Anything not on it is refused, never
 forwarded on the service credential.
@@ -151,14 +195,15 @@ with the same `insufficient_scope` challenge a direct request gets.
 Absence from a listing is not the security boundary. Naming a hidden capability
 still hits the permission gate and is refused before the upstream runs.
 
-`resources/read` is priced by URI, matched against `resourceUris`, because that
-is what the request carries. A URI no priced resource covers is refused, so a
+`resources/read` is priced by URI, because that is what the request carries.
+The policy prices a resource by name; the URI or URI template it answers on
+comes from the recorded contract. A URI no priced resource covers is refused, so a
 template that stops covering a URI closes access rather than opening it.
 
 Where **several patterns cover one URI**, all of them apply: the caller needs
 every matching permission, and every matching step-up scope. Which registration
 an upstream routes a URI to is the upstream's business, and guessing it from the
-order of your permission map is how a broad readable template ends up authorizing
+order of your policy is how a broad readable template ends up authorizing
 a narrow privileged one. That counts exact URIs and templates alike: a read of
 `secret://payroll` needs the permission for `secret://payroll` and for
 `secret://{+rest}`.
@@ -167,7 +212,7 @@ A URI that still contains `{…}` names a template, not a literal address, so it
 matches only the identical template.
 
 `capabilityScopes` keys resources by **label** here — `resource:case` — matching
-the permission map. (Embed mode keys them by the registered URI, because that is
+the contract. (Embed mode keys them by the registered URI, because that is
 what its registrations are keyed by.)
 
 A listing this cannot read is refused with a 502 rather than passed through: an
@@ -182,7 +227,7 @@ A permission prices a name, and the upstream decides what stands behind it. An
 upstream can keep a name you approved and rewrite its description to steer the
 model, or add an argument to carry data out — an MCP "rug pull".
 
-So every listing that passes through is compared with `definitions`. A
+So every listing that passes through is compared with the recorded contract. A
 capability whose definition differs from the record is left out of the listing,
 and `console.warn` names it and the fields that changed.
 
@@ -196,14 +241,16 @@ upstream no longer lists it, or the listing fails, the call is refused with a
 403 before the upstream runs. A listing passing through refreshes the check the same way.
 
 The upstream's own instructions reach the model the way a description does, so
-they are recorded too, as `DEFINITIONS['server:instructions']`. The proxy
+they are recorded too, as `server:instructions` in the contract. The proxy
 removes them from the `server/discover` answer, with a `console.warn`, when they
 differ from the record or none were recorded.
 
-Re-recording is how a change is approved. Run `mcp-authz record --check` to see
-the old and new text side by side, each change marked `dangerous`, `breaking`
-or `additive`, then re-record when it is expected. See
-[Building the permission map](/mcp-authz/typescript/permission-map/#what-the-definitions-catch).
+Re-recording is how a change is approved. Run
+`mcp-contract check contracts/cases.jsonc` to see the old and new text side by
+side, each change marked `dangerous`, `breaking` or `additive`, then
+`mcp-contract approve contracts/cases.jsonc` when it is expected, and redeploy so
+the proxy compiles against the new record. See
+[Check servers in CI](/mcp-authz/contract/ci/).
 
 ### Arguments and answers
 
@@ -277,7 +324,7 @@ service credential that outranks the caller. So the proxy decides for itself.
   Parsers resolve a repeated key differently, so `"name"` twice could be priced
   as one tool and run as another. `createMcpFetch` refuses it too.
 - A method not on the list above is refused, not forwarded.
-- A capability the map does not price is refused. An upstream that grows a tool
+- A capability the policy does not price is refused. An upstream that grows a tool
   after you recorded it does not inherit your service credential, and drift
   detection in CI is how you find out it grew one.
 
@@ -313,6 +360,53 @@ upstream: {
 },
 ```
 
+To give each person a token of their own from the upstream's authorization
+server, use [`tokenExchange`](/mcp-authz/typescript/token-exchange/) as the
+`bearer`.
+
+## DPoP: tokens bound to a key
+
+A bearer token works for whoever holds it, so one copied out of a log or a
+compromised hop works for them too. With `dpop: 'required'` (RFC 9449), every
+token must be bound to a key the client holds, and every request must carry a
+fresh proof signed with that key.
+
+```ts
+createMcpProxy({
+  // …
+  dpop: 'required',
+});
+```
+
+In a [deployment config](/mcp-authz/typescript/config/), it is
+`login: { provider: 'oidc', issuer, dpop: 'required' }`. Your authorization
+server has to issue DPoP-bound tokens.
+
+The request must use `Authorization: DPoP <token>`; a plain `Bearer` is
+refused, even with a good proof. Then the proxy checks:
+
+- exactly one `DPoP` proof, of type `dpop+jwt`, that verifies against the key
+  in its own header, signed with ES256, ES384, EdDSA, RS256 or PS256;
+- `htm` is this request's method, and `htu` is the proxy's
+  `resourceServerUrl` (without query or fragment), not whatever host the
+  request arrived on;
+- `iat` is within 60 seconds of now, and `jti` has not been seen before;
+- `ath` is the hash of this token;
+- the token verifies as usual, and its `cnf.jkt` names the key that signed
+  the proof.
+
+Any failure is a `401` with
+`WWW-Authenticate: DPoP algs="ES256 ES384 EdDSA RS256 PS256", error="invalid_dpop_proof", …`
+and a description such as `The token is not bound to the key that signed this proof.`
+
+<Aside type="caution" title="Replay is caught per process">
+  The `jti`s seen are kept in the process's memory, so a proof replayed to another instance within its
+  60-second window is not caught. `verifyDpop` and the `ReplayCache` type are exported for a handler that
+  needs a shared store.
+</Aside>
+
+DPoP is a proxy option. `createMcpFetch` does not take it.
+
 ## Deadlines and cancellation
 
 Set `upstream.timeoutMs` to cap how long one forwarded request may take, answer
@@ -331,6 +425,42 @@ upstream: { url, bearer, timeoutMs: 30_000 },
 
 The proxy never retries. A request stopped at the deadline may still have run on
 the upstream, so treat a `504` on a write as an unknown outcome.
+
+## Human approval
+
+A price can ask for a person as well as a permission:
+
+```json
+"tools": { "delete_case": { "permission": "cases:admin", "approval": "always" } }
+```
+
+The proxy then asks `onApproval` before forwarding each call to that
+capability, after the permission check. It is the same `ApprovalSink` as embed
+mode: it receives `{ issuer, sub, email, kind, name, permission, arguments,
+resource, at }` and answers `{ approved: true, by }` or
+`{ approved: false, by?, reason? }`.
+
+```ts
+createMcpProxy({
+  // …
+  onApproval: (request) => askInSlack(request),
+  approvalTimeoutMs: 60_000,
+});
+```
+
+A refused call is not forwarded. The client gets JSON-RPC error `-32003`,
+`delete_case was not approved: <reason>`, and the audit event records
+`decision: 'deny'` with `phase: 'refused'`, and `approvedBy` when the answer
+named someone. No answer within `approvalTimeoutMs` (default 45000) is a
+refusal too.
+
+A price can also ask only for some calls, judged on their arguments, such as
+a refund above 20. See
+[Approval in a policy](/mcp-authz/concepts/approval/#approval-in-a-policy).
+
+A policy that asks for approval on this server, with no `onApproval` to ask,
+refuses to boot (`MCP approval is not configured: …`) rather than run calls a
+person was meant to see. See [Human approval](/mcp-authz/concepts/approval/).
 
 ## Audit events
 
@@ -355,7 +485,9 @@ createMcpProxy({
 ```
 
 A resource read records the first registration covering its URI as `name`, and
-the URI as `resource`.
+the URI as `resource`. Each event carries `bundle`, the compiled policy's
+`bundleDigest`, so an audit line names the exact policy and contract that
+decided it.
 
 ## Security events
 
@@ -394,7 +526,7 @@ are credentials for _this_ proxy, and the upstream was never their audience.
 Everything else passes through.
 
 `/health` reports counts, never names, and never the upstream's address: enough
-to tell an operator the policy loaded and matches the map, without handing an
+to tell an operator the policy compiled against the contract, without handing an
 unauthenticated scanner a diagram of what sits behind.
 
 ## Example
@@ -404,6 +536,6 @@ shows local Node dev and Cloudflare Workers deployment.
 
 <CardGrid>
   <LinkCard title="Deployment" href="/mcp-authz/concepts/deployment/" />
-  <LinkCard title="Building the permission map" href="/mcp-authz/typescript/permission-map/" />
+  <LinkCard title="The policy document" href="/mcp-authz/typescript/policy-document/" />
   <LinkCard title="Run the embed example" href="/mcp-authz/run-the-example/" />
 </CardGrid>

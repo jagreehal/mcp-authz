@@ -180,9 +180,7 @@ async def test_refuses_a_caller_no_rule_matched() -> None:
     assert error.value.data["reason"] == "policy_denied"
 
 
-def _approving_middleware(
-    on_approval: Any, timeout: float = 45.0, approval: Any = True
-) -> AuthorizationMiddleware:
+def _approving_middleware(on_approval: Any, timeout: float = 45.0, approval: Any = True) -> AuthorizationMiddleware:
     policy = define_policy(
         {
             "roles": {"editor": ["cases:delete"]},
@@ -206,9 +204,7 @@ async def test_runs_only_once_a_named_person_approves() -> None:
         return ApprovalDecision(True, by="sam@acme.com")
 
     middleware = _approving_middleware(approver)
-    context = SimpleNamespace(
-        method="tools/call", params={"name": "delete_case", "arguments": {"id": "C1234"}}
-    )
+    context = SimpleNamespace(method="tools/call", params={"name": "delete_case", "arguments": {"id": "C1234"}})
 
     async def next_handler(_: Any) -> dict[str, Any]:
         return {"content": []}

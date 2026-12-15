@@ -89,6 +89,22 @@ def without_context(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in arguments.items() if not isinstance(value, Context)}
 
 
+async def ask_approval(
+    on_approval: ApprovalSink, request: ApprovalRequest, approval_timeout: float
+) -> ApprovalDecision:
+    """A person's answer, a refusal once the deadline passes, and a refusal when the approver breaks."""
+
+    try:
+        return await asyncio.wait_for(on_approval(request), approval_timeout)
+    except asyncio.TimeoutError:
+        # Not the builtin: before 3.11 `asyncio.TimeoutError` is its own class,
+        # so catching `TimeoutError` there loses the deadline and reports the
+        # silence as an unnamed error instead.
+        return ApprovalDecision(False, reason=f"no answer within {approval_timeout}s")
+    except Exception as error:  # noqa: BLE001 - a broken approver refuses, it does not admit
+        return ApprovalDecision(False, reason=str(error))
+
+
 async def request_approval(
     *,
     on_approval: ApprovalSink | None,
@@ -123,16 +139,7 @@ async def request_approval(
         arguments=arguments,
         at=datetime.now(timezone.utc).isoformat(),
     )
-    try:
-        decision = await asyncio.wait_for(on_approval(request), approval_timeout)
-    except asyncio.TimeoutError:
-        # Not the builtin: before 3.11 `asyncio.TimeoutError` is its own class,
-        # so catching `TimeoutError` there loses the deadline and reports the
-        # silence as an unnamed error instead.
-        decision = ApprovalDecision(False, reason=f"no answer within {approval_timeout}s")
-    except Exception as error:  # noqa: BLE001 - a broken approver refuses, it does not admit
-        decision = ApprovalDecision(False, reason=str(error))
-
+    decision = await ask_approval(on_approval, request, approval_timeout)
     if not decision.approved:
         raise MCPError(
             _PERMISSION_DENIED,
@@ -145,6 +152,8 @@ async def request_approval(
                 "detail": decision.reason or "refused",
             },
         )
+
+
 ApprovalPredicate = bool | Callable[[Mapping[str, Any]], bool]
 
 
@@ -292,9 +301,7 @@ class AuthorizationMiddleware:
             )
             raise
         except Exception as error:
-            await deliver_terminal_audit(
-                self.on_audit, self.on_audit_error, event("failure", error=str(error))
-            )
+            await deliver_terminal_audit(self.on_audit, self.on_audit_error, event("failure", error=str(error)))
             raise
         await deliver_terminal_audit(self.on_audit, self.on_audit_error, event("success"))
         return result
@@ -492,9 +499,7 @@ class AuthorizedMCPServer:
         self._validate_reconciliation()
         self.mcp.run(cast(Any, transport), **options)
 
-    def _require(
-        self, method: str, name: str, permission: str, approval: ApprovalPredicate = False
-    ) -> None:
+    def _require(self, method: str, name: str, permission: str, approval: ApprovalPredicate = False) -> None:
         if not permission:
             raise ValueError("Capability permissions must not be empty.")
         if "*" not in self._granted_permissions and permission not in self._granted_permissions:

@@ -167,8 +167,7 @@ token, and then never sends it.
 
 4. **Check the claims your rules need.** `iss`, `sub`, `aud` and `exp` are
    always required. Any `email` or `domain` rule also needs `email` and
-   `email_verified: true`. A Workspace `domain` rule reads `hd`, so the AS has
-   to pass it through from Google.
+   `email_verified: true`. A rule on a Workspace `hd` claim needs the AS to pass it through from Google.
 
 Unlike the TypeScript package, nothing here discovers AS metadata for you. Give
 `JwtVerifier` the `issuer` and `jwks_uri` directly, then add
@@ -214,7 +213,9 @@ them.
 default that can be widened eventually is, and the failure is silent.
 
 Email and domain rules match only when the token carried a verified email.
-`domain` falls back to the part after `@` when the issuer passes no `hd` claim.
+`email` compares the part before the `@` exactly and the domain without case.
+`domain` is the verified email's domain and nothing else; to match a Google
+Workspace, match its `hd` claim: `{"claim": {"hd": "acme.com"}}`.
 Stable identities are the pair `(issuer, sub)`, so name `issuer` in a rule when
 one policy accepts identities from more than one issuer.
 
@@ -223,6 +224,36 @@ unlisted permission fail validation, which keeps a wildcard-only policy honest.
 The whole shape is validated when you call `define_policy`: unknown fields,
 empty role names, a rule granting nothing, and a role that no `roles` entry
 defines all raise `ValueError` before the server starts.
+
+## `compile_policy(policy, contracts)`
+
+A policy with a `servers` section prices each upstream's tools, prompts and
+resources. `compile_policy` checks those prices against the contracts
+`mcp-contract record` wrote, and freezes the result with digests:
+
+```python
+import json
+from pathlib import Path
+
+from mcp_authz import compile_policy, define_policy
+
+contract = json.loads(Path("contracts/cases.schema.json").read_text())["x-mcp-contract-tools"]
+result = compile_policy(define_policy(document), {"cases": contract})
+
+for diagnostic in result.diagnostics:
+    print(diagnostic.severity, diagnostic.code, diagnostic.message)
+if result.value is None:
+    raise SystemExit(1)
+
+result.value.provenance.bundle_digest                        # sha256:…
+result.value.decide(identity, "cases", "update_case").as_json()
+# {'effect': 'require-approval', 'permission': 'cases:write'}
+```
+
+It is the TypeScript `compile` to the byte: the same diagnostics, the same
+decisions, and the same RFC 8785 digests, so a bundle id logged by a Python
+service names the policy a TypeScript CI checked. The conformance fixtures pin
+all three. `mcp_authz.proxy` takes the compiled value and enforces it.
 
 ## Capabilities
 
@@ -359,6 +390,9 @@ AuthorizedMCPServer("cases", ..., emitter="cases-prod", on_audit=..., on_decisio
 McpProxy(..., emitter="cases-prod", on_decision=...)
 ```
 
+Events from `McpProxy` also carry `bundle`, the compiled policy's bundle digest,
+so a stored call names the policy and contracts that decided it.
+
 Set the same value in every entry point of one deployment, or a reader cannot
 tell that a refusal and a call came from the same place. Left unset the field is
 absent rather than guessed. With those three, "what does this org use, and who
@@ -368,7 +402,7 @@ used it" is a group-by rather than a schema migration.
 share half their fields and land in the same store, often for years, so each
 carries its own `type`. `event.to_dict()` is the wire form, and it emits the
 same JSON keys as the TypeScript package — one query covers a deployment running
-both. A [conformance fixture](https://github.com/jagreehal/mcp-authz/tree/main/conformance/v1/audit)
+both. A [conformance fixture](https://github.com/jagreehal/mcp-authz/tree/main/conformance/v2/audit)
 pins those keys in both languages. A new optional field does not move the `v1`;
 changing what an existing field means does.
 
@@ -426,21 +460,31 @@ When all you have is an address, there is no in-process seam left, and
 enforcement happens at the edge:
 
 ```python
+from mcp_authz import compile_policy, define_policy
 from mcp_authz.proxy import McpProxy
+
+contract = json.loads(Path("contracts/cases.schema.json").read_text())["x-mcp-contract-tools"]
+result = compile_policy(define_policy(document), {"cases": contract})
+assert result.value is not None, result.diagnostics
 
 app = McpProxy(
     resource_server_url="https://mcp.acme.com/mcp",
     upstream_url="https://vendor.example.com/mcp",
     upstream_bearer=lambda: os.environ["VENDOR_TOKEN"],   # or a str
-    policy=policy,
+    compiled=result.value,
+    server="cases",               # the policy's name for this upstream
     token_verifier=JwtVerifier(issuer=..., jwks_uri=..., resource="https://mcp.acme.com/mcp"),
-    permissions=PERMISSIONS,      # {"get_case": "cases:read", "resource:cases": "cases:read", ...}
-    definitions=DEFINITIONS,      # {"get_case": {"name": "get_case", "description": ...}, ...}
-    resource_uris=RESOURCE_URIS,  # {"resource:cases": "cases://all", ...}
     authorization_servers=["https://auth.acme.com"],
     on_decision=lambda event: log.warning("access", extra=event.to_dict()),
+    on_approval=ask_a_lead,       # required when the policy prices an approval
 )
 ```
+
+The compiled policy carries everything the proxy enforces on `server`: each
+capability's permission, whether a person must approve it, the definition
+recorded for it, and each resource's URI or template. A name the compiled policy
+does not know fails at construction, and so does a `CompileResult` passed where
+its `.value` belongs.
 
 It is an ASGI app: run it under uvicorn, or mount it in whatever already serves
 your other routes.
@@ -463,8 +507,8 @@ the in-process seams do not have to:
   `completion/complete` and `subscriptions/listen`, plus the
   `notifications/cancelled` and `notifications/progress` notifications. Anything
   else is answered `-32601` here and never reaches the upstream
-- an invocation the permission map does not price is refused, so a tool the
-  upstream added after the map was written inherits nothing
+- an invocation the policy does not price, or prices `false`, is refused, so a
+  tool the upstream added after the contract was recorded inherits nothing
 - a catalogue this cannot read — wrong content type, over the byte cap,
   unparseable — is withheld with a `502` rather than passed through, because a
   listing served unfiltered hands every caller the map
@@ -488,11 +532,11 @@ other kind of reference is refused.
 
 A permission prices a name, and the upstream decides what stands behind it. It
 can keep an approved tool's name and rewrite its description to steer the
-model, or add an argument to carry data out. So `definitions` is required: what
-each priced capability said when it was approved, keyed by the same labels as
-the permission map, with server instructions under `server:instructions` as
-`{"instructions": "..."}`. A priced capability with no recorded definition fails
-at construction.
+model, or add an argument to carry data out. So the proxy holds the upstream to
+the contract compiled into the policy: what each capability said when
+`mcp-contract record` read it, with server instructions under
+`server:instructions`. `compile_policy` refuses a price for a capability the
+contract never recorded.
 
 A definition is the listed item as the upstream sends it, less `_meta` and
 `icons`, which servers stamp per build and the model does not read. Key order
@@ -535,12 +579,26 @@ or withholds the result rather than letting it through. Screening holds a result
 whole, so a tool result may be up to 16 MiB, or `max_request_bytes` if that is
 larger, before it is withheld.
 
-`resources/read` names a URI on the wire and a label in the permission map, so
-`resource_uris` maps each priced `resource:` label to the URI or template it
-answers on. Where several templates cover one URI, every one of their permissions
-must be satisfied — which registration the upstream routes a URI to is its
-business, not something to guess from the order of a map. A priced resource with
-no URI fails at construction rather than at the first read.
+`resources/read` names a URI on the wire and a label in the policy, so the
+proxy reads each resource's `uri` or `uriTemplate` from its recorded
+definition. Where several resources cover one URI, every one of their
+permissions must hold: which registration the upstream routes a URI to is its
+business, not something to guess from the order of a map. A resource the policy
+prices `false`, or leaves unassigned, closes every URI it covers, whatever else
+covers it too. A priced resource recorded with no URI fails at construction
+rather than at the first read.
+
+### Approval
+
+A price with `approval: "always"` asks `on_approval` about each call before the
+upstream sees it, inside the request, with the call's own arguments. A price
+with `approval: {"when": [...]}` asks only when the arguments meet a condition,
+and asks when a condition cannot read its argument. A no, a timeout
+(`approval_timeout`, 45 seconds by default) or an approver that raises answers
+`403` with `-32003`, and the audit log records the call as `refused`. A yes
+puts the approver in the outcome event's `approved_by`. A policy that prices an
+approval and a proxy with no `on_approval` fail at construction: asking nobody
+is not approving.
 
 ## Boot-time reconciliation
 
@@ -564,14 +622,14 @@ what gets asked when somebody is surprised.
 explanation = policy.explain(identity)
 
 for rule in explanation.matched:
-    print(rule.index, dict(rule.match), rule.roles)   # 0 {'domain': 'acme.com'} ('reader',)
+    print(rule.id, dict(rule.match), rule.roles)      # rules[0] {'domain': 'acme.com'} ('reader',)
 
 explanation.principal.permissions                     # ('cases:read', 'cases:write')
 explanation.denied_by                                 # the deny that emptied the grant, or None
 ```
 
-Each `MatchedRule` carries its index in your own `rules` list, so the answer
-points at the entry an administrator edits. It shares the one matcher with the
+Each `MatchedRule` carries the rule's `id` (`rules[i]` when you gave none)
+and its index, so the answer points at the entry an administrator edits. It shares the one matcher with the
 decision, so the two can never disagree. Nothing in the middleware calls it.
 
 For a policy kept as JSON, the npm package ships a CLI that reads the same file
@@ -647,8 +705,8 @@ job.
 
 ## What this does not have
 
-The npm package ships an `mcp-authz` binary that explains a decision and
-reconciles a policy from a terminal. There is no Python equivalent, and there
+The npm package ships an `mcp-authz` binary that checks a policy against its
+contracts and explains a decision from a terminal. There is no Python equivalent, and there
 may never need to be: it reads a JSON policy file, so it already works on yours.
 
 Per-capability OAuth scope step-up is npm-only too, for the reason given under

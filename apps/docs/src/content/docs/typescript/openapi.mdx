@@ -45,8 +45,7 @@ them.
 server, no introspection:
 
 ```ts
-import { recordOperations } from 'mcp-authz/openapi';
-import { toPermissionsModule } from 'mcp-authz/testing';
+import { recordOperations, toPermissionsModule } from 'mcp-authz/openapi';
 
 writeFileSync('permissions.ts', toPermissionsModule(recordOperations(spec)));
 ```

@@ -6,3 +6,5 @@ coverage
 .astro
 node_modules
 **/docs/by-file
+# Written by policy-schema.test.ts; the test checks it byte for byte.
+apps/docs/public/schemas

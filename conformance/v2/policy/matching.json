@@ -1,0 +1,193 @@
+{
+  "description": "Which rules match which identity. issuer and sub are exact; email matches only when verified, with the part before the @ exact and the domain in any case; domain is the verified email's domain, in any case; claim follows dotted paths, a literal name first. Each case lists the ids of the rules that matched, in rule order.",
+  "policy": {
+    "roles": {
+      "reader": ["cases:read"],
+      "editor": ["cases:read", "cases:write"],
+      "workspace": ["drive:read"]
+    },
+    "rules": [
+      {
+        "id": "alice",
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "email": "Alice@Acme.com"
+        },
+        "role": "editor"
+      },
+      {
+        "id": "staff",
+        "match": {
+          "domain": "ACME.com"
+        },
+        "role": "reader"
+      },
+      {
+        "id": "workspace",
+        "match": {
+          "claim": {
+            "hd": "acme.com"
+          }
+        },
+        "role": "workspace"
+      },
+      {
+        "match": {
+          "issuer": "https://auth.acme.com",
+          "sub": "Bob"
+        },
+        "role": "editor"
+      },
+      {
+        "id": "namespaced",
+        "match": {
+          "claim": {
+            "https://acme.com/groups": "ops"
+          }
+        },
+        "role": "editor"
+      },
+      {
+        "id": "nested",
+        "match": {
+          "claim": {
+            "org.id": "acme"
+          }
+        },
+        "role": "reader"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "the local part is exact and the domain in any case",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {},
+        "sub": "a1",
+        "email": "Alice@ACME.COM"
+      },
+      "expected": {
+        "matched": ["alice", "staff"],
+        "roles": ["editor", "reader"]
+      }
+    },
+    {
+      "name": "a local part in another case is another mailbox",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {},
+        "sub": "a2",
+        "email": "alice@acme.com"
+      },
+      "expected": {
+        "matched": ["staff"],
+        "roles": ["reader"]
+      }
+    },
+    {
+      "name": "an unverified email matches neither email nor domain",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": false,
+        "claims": {},
+        "sub": "a3",
+        "email": "Alice@acme.com"
+      },
+      "expected": {
+        "matched": [],
+        "roles": []
+      }
+    },
+    {
+      "name": "domain is the email domain, not the Workspace hd",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {
+          "hd": "acme.com"
+        },
+        "sub": "c1",
+        "email": "carol@contractor.io",
+        "domain": "acme.com"
+      },
+      "expected": {
+        "matched": ["workspace"],
+        "roles": ["workspace"]
+      }
+    },
+    {
+      "name": "a rule without an id is named by its place",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {},
+        "sub": "Bob"
+      },
+      "expected": {
+        "matched": ["rules[3]"],
+        "roles": ["editor"]
+      }
+    },
+    {
+      "name": "sub is exact, case included",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {},
+        "sub": "bob"
+      },
+      "expected": {
+        "matched": [],
+        "roles": []
+      }
+    },
+    {
+      "name": "issuer is exact",
+      "identity": {
+        "issuer": "https://AUTH.acme.com",
+        "emailVerified": true,
+        "claims": {},
+        "sub": "Bob"
+      },
+      "expected": {
+        "matched": [],
+        "roles": []
+      }
+    },
+    {
+      "name": "a namespaced claim name with dots is matched literally, and a list claim contains",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {
+          "https://acme.com/groups": ["dev", "ops"]
+        },
+        "sub": "o1"
+      },
+      "expected": {
+        "matched": ["namespaced"],
+        "roles": ["editor"]
+      }
+    },
+    {
+      "name": "a dotted path steps into a nested claim",
+      "identity": {
+        "issuer": "https://auth.acme.com",
+        "emailVerified": true,
+        "claims": {
+          "org": {
+            "id": "acme"
+          }
+        },
+        "sub": "o2"
+      },
+      "expected": {
+        "matched": ["nested"],
+        "roles": ["reader"]
+      }
+    }
+  ]
+}

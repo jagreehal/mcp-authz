@@ -76,9 +76,10 @@ event is the only place both people appear, because the downstream API still
 sees one service account.
 
 <Aside type="caution" title="Silence is a refusal">
-  `approvalTimeoutMs` defaults to 45s, under the 60s idle timeout most proxies ship with. An `onApproval` that
-  throws refuses too, rather than letting the action through on the strength of a Slack outage. An answer
-  arriving after the deadline changes nothing: the caller has already been told no.
+  `approvalTimeoutMs` defaults to 45s, in `server()` and `createMcpProxy` alike, under the 60s idle timeout
+  most proxies ship with. Set it lower if a proxy in front of yours closes idle requests sooner. An
+  `onApproval` that throws refuses too, rather than letting the action through on the strength of a Slack
+  outage. An answer arriving after the deadline changes nothing: the caller has already been told no.
 </Aside>
 
 ## This is not the permission check again
@@ -123,3 +124,82 @@ this package stays something you install rather than something you run.
 [`gate()`](/mcp-authz/typescript/gate/) takes the same options: an `approval`
 map keyed exactly like `permissions`, plus `onApproval`. Putting a person in
 front of somebody else's destructive tool is the best reason to reach for it.
+
+## Approval in a policy
+
+In front of a server you did not write, the
+[policy document](/mcp-authz/typescript/policy-document/) asks for a person in
+the price. `'always'` asks for every call:
+
+```json
+"tools": { "delete_case": { "permission": "cases:admin", "approval": "always" } }
+```
+
+`when` asks only for the calls whose arguments meet a condition:
+
+```json
+"tools": {
+  "refund": {
+    "permission": "payments:refund",
+    "approval": { "when": [{ "argument": "amount", "above": 20 }] }
+  },
+  "close_case": {
+    "permission": "cases:write",
+    "approval": { "when": [{ "argument": "reason", "in": ["fraud", "legal"] }] }
+  }
+}
+```
+
+Each condition compares one top-level argument with literal values:
+
+| Condition                                 | Asks when the argument                        |
+| ----------------------------------------- | --------------------------------------------- |
+| `{ "argument": "amount", "above": 20 }`   | is a number greater than 20                   |
+| `{ "argument": "amount", "below": 5 }`    | is a number less than 5                       |
+| `{ "argument": "force", "equals": true }` | equals the value: a string, number or boolean |
+| `{ "argument": "id", "in": ["VIP-1"] }`   | equals one of the values: strings or numbers  |
+
+A person is asked when **any** condition holds. A condition that cannot read
+its argument holds too: what it cannot judge, a person does. So `above` and
+`below` ask when the argument is missing or is not a number, and `equals` and
+`in` ask when it is missing. Numbers compare as numbers, so `20` and `20.0`
+are the same amount.
+
+Conditions are deliberately this small. With nothing but literal comparisons,
+`mcp-authz diff` can try every value they tell apart (each threshold and listed
+number, the midpoint between each neighbouring pair, one past each end, each
+listed value, one value none of them names, and the argument left out) and say exactly which calls a change lets through without a
+person. Raising a threshold from 20 to 50 is reported as new access, with an
+amount in between as the example. So is moving from `'always'` to `when`.
+
+A resource read has no arguments, so a condition on a resource is refused when
+the policy is defined:
+`… has approval conditions, but a resource read has no arguments: use approval: 'always'.`
+
+The decision for such a capability is
+`{ effect: 'require-approval', permission, when }`: approval may be needed,
+depending on the call. `check` lists it as `needs approval`.
+
+### The proxy asks `onApproval`
+
+[`createMcpProxy`](/mcp-authz/typescript/proxy/#human-approval) takes the same
+`onApproval` and `approvalTimeoutMs` as `server()`. It asks after the
+permission check, before forwarding, with the call's own arguments, and only
+for the calls the conditions pick out.
+
+```ts
+createMcpProxy({
+  // …
+  onApproval: async (request) => {
+    const reply = await askInSlack('#payments', request); // request.arguments holds { amount, … }
+    return reply.ok ? { approved: true, by: reply.user } : { approved: false, reason: reply.text };
+  },
+  approvalTimeoutMs: 60_000,
+});
+```
+
+A policy that prices anything on the proxy's server with approval, and no
+`onApproval`, refuses to boot:
+`MCP approval is not configured: refund on 'payments' need a person, and no onApproval was given.`
+With a [deployment config](/mcp-authz/typescript/config/), pass `onApproval`
+to `fromConfig`; `mcp-authz serve` cannot take one.

@@ -1,0 +1,56 @@
+{
+  "x-mcp-contract-tools": {
+    "get_case": {
+      "description": "One case",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "get_case"
+    },
+    "prompt:triage": {
+      "description": "Walk a failure",
+      "name": "triage"
+    },
+    "resource:case": {
+      "mimeType": "text/plain",
+      "name": "case",
+      "uriTemplate": "cases://case/{id}"
+    },
+    "resource:cases": {
+      "mimeType": "text/plain",
+      "name": "cases",
+      "uri": "cases://all"
+    },
+    "search_cases": {
+      "description": "Find cases",
+      "inputSchema": {
+        "properties": {
+          "q": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "search_cases"
+    },
+    "update_case": {
+      "description": "Change a case",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "name": "update_case"
+    }
+  }
+}

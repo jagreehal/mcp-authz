@@ -1,0 +1,207 @@
+---
+title: Deployment config
+description: One reviewable file that says where a deployment runs, who signs in and which servers it fronts. serve runs it; diff says which change moves a trust boundary.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The [policy document](/mcp-authz/typescript/policy-document/) says who reaches
+what. The deployment config says the rest: the public URL, who signs in, and
+which upstream servers sit behind it, with what credential. A platform team
+owns one file and security owns the other.
+
+The config is data. A secret appears only as a reference, `env('NAME')`, so
+the file can be reviewed, diffed and committed without holding a secret.
+
+```ts title="mcp-authz.config.ts"
+import { defineConfig, env } from 'mcp-authz/config';
+
+export default defineConfig({
+  url: 'https://mcp.acme.com/mcp',
+  login: { provider: 'oidc', issuer: 'https://auth.acme.com' },
+  servers: {
+    cases: { url: 'https://cases.vendor.com/mcp', bearer: env('CASES_TOKEN') },
+  },
+});
+```
+
+`defineConfig` returns what it is given; it is there for the types. A JSON file
+with the same shape works too, with a reference written as `{ "$env": "CASES_TOKEN" }`.
+`env()` takes upper case letters, digits and `_`, the way a shell names a
+variable.
+
+## Fields
+
+| Field       | Holds                                                                                         |
+| ----------- | --------------------------------------------------------------------------------------------- |
+| `url`       | This deployment's public MCP URL: the resource tokens are minted for                          |
+| `port`      | Defaults to `8000`                                                                            |
+| `policy`    | The policy document, relative to this file. Defaults to `mcp-authz.policy.json`               |
+| `contracts` | The contracts directory, relative to this file. Defaults to `contracts`                       |
+| `login`     | Who signs in. See [Login](#login)                                                             |
+| `servers`   | Each upstream the policy prices, by the name the policy gives it. See [Servers](#servers)     |
+| `audit`     | `'console'` (the default) writes one JSON line per audit event to stdout; `'off'` writes none |
+| `emitter`   | Names this deployment in every audit event                                                    |
+| `codeMode`  | Adds an `execute` tool. See [Code mode](/mcp-authz/typescript/code-mode/)                     |
+
+URLs, issuers and client ids can be literals or `env()` references. A
+credential must be a reference.
+
+## Login
+
+| `provider`  | Takes                                                                         |
+| ----------- | ----------------------------------------------------------------------------- |
+| `oidc`      | `issuer`, and optionally `requireEmail`, `trustClientId`, `dpop`              |
+| `google`    | `clientId`                                                                    |
+| `github`    | `clientId`, `clientSecret` (a reference)                                      |
+| `okta`      | `url`, `clientId`, `clientSecret` (a reference), `authServerId`, `clientAuth` |
+| `microsoft` | `tenant`, and `allowUnboundTokens: true`                                      |
+| `clerk`     | `url`, and `allowUnboundTokens: true`                                         |
+
+`oidc` is any OpenID provider that issues JWT access tokens for this server.
+Its metadata is discovered from `issuer` when the deployment starts.
+
+- `requireEmail` defaults to `true`. Set it to `false` to accept an agent that
+  signs in as itself, such as a client-credentials token. Its identity is its
+  `sub`.
+- `trustClientId: true` trusts this issuer to say which client acts for the
+  caller, so a [boundary](/mcp-authz/concepts/policies/#boundaries) can key on
+  `client`. Only set it for an authorization server that authenticates its
+  clients.
+- `dpop: 'required'` refuses any token that is not DPoP-bound. See
+  [DPoP](/mcp-authz/typescript/proxy/#dpop-tokens-bound-to-a-key).
+
+Microsoft and Clerk tokens carry no check that they were issued for this
+server, so the config has to say `allowUnboundTokens: true`.
+
+## Servers
+
+Each server is a URL and one way to authenticate to it:
+
+```ts
+servers: {
+  // One service credential for every caller.
+  cases: { url: 'https://cases.vendor.com/mcp', bearer: env('CASES_TOKEN') },
+  // Each caller's own token, exchanged at the upstream's authorization server.
+  billing: {
+    url: 'https://billing.vendor.com/mcp',
+    exchange: {
+      issuer: 'https://login.vendor.com',
+      clientId: 'acme-proxy',
+      clientSecret: env('BILLING_CLIENT_SECRET'),
+    },
+  },
+},
+```
+
+`bearer` must be a reference. `exchange` is described in
+[Token exchange](/mcp-authz/typescript/token-exchange/).
+
+Each server runs behind its own proxy with its own credential, so one
+upstream's key never reaches another. With one server, tools keep their own
+names. With several, the deployment is a
+[portal](/mcp-authz/typescript/portal/) and each name carries its server's:
+`cases__get_case`. `codeMode` makes it a portal even with one server.
+
+## Running it
+
+```bash
+npx mcp-authz serve
+```
+
+`serve` reads the config named, or the first of `mcp-authz.config.ts`,
+`.mts`, `.js`, `.mjs` or `.json` in the current directory. It compiles the
+policy against the contracts, checks the deployment, prints any diagnostics,
+and listens on `port`. Any error stops it with exit code 1. It needs the
+optional peer `@modelcontextprotocol/node`.
+
+<Aside type="caution" title="A module config runs">
+  A `.ts` or `.js` config is imported, so its code runs. Serve only a config you trust, and prefer JSON where
+  a pull request can change it.
+</Aside>
+
+`serve` has no way to take an `onApproval`, so a policy that prices a
+capability with approval does not start under it. Call `fromConfig` from your
+own entry point instead:
+
+```ts
+import { compileOrThrow, definePolicy } from 'mcp-authz';
+import { fromConfig } from 'mcp-authz/config';
+import { listenMcp } from 'mcp-authz/node';
+import cases from './contracts/cases.schema.json' with { type: 'json' };
+import { recordFrom } from 'mcp-contract';
+import document from './mcp-authz.policy.json' with { type: 'json' };
+import config from './mcp-authz.config';
+
+const compiled = await compileOrThrow({
+  policy: definePolicy(document),
+  contracts: { cases: recordFrom(cases) },
+});
+
+const handler = await fromConfig({
+  config,
+  compiled,
+  env: process.env,
+  onApproval: (request) => askInSlack(request),
+});
+
+await listenMcp(handler, { port: config.port ?? 8000 });
+```
+
+`fromConfig` returns a `fetch` handler, so it runs on Node, Workers or
+Vercel. It reads no files: a bundle passes the policy and contracts it
+imported. It also takes `upstreamFetch`, to trace upstream requests or test
+without a network.
+
+## Checks before it starts
+
+`fromConfig` and `serve` run `validateDeployment` first and refuse to start
+on any error. Call it yourself to check a config in CI:
+
+```ts
+import { validateDeployment } from 'mcp-authz/config';
+
+const problems = validateDeployment({ config, compiled, env: process.env });
+```
+
+| Severity | Code                   | Means                                                                        |
+| -------- | ---------------------- | ---------------------------------------------------------------------------- |
+| error    | `bad-url`              | A URL setting is not a URL                                                   |
+| error    | `insecure-url`         | A URL is not `https`. Plain `http` is allowed only on loopback               |
+| error    | `literal-credential`   | A `bearer` or `clientSecret` is written in the file instead of `env('NAME')` |
+| error    | `server-not-in-policy` | A deployed server the policy prices nothing on: every call would be refused  |
+| error    | `missing-env`          | A referenced variable is unset or empty. Checked only when `env` is given    |
+| warning  | `server-not-deployed`  | The policy prices a server this deployment does not front                    |
+
+The URL settings are `url`, `login.issuer`, `login.url`, each server's `url`,
+and each `exchange.issuer` and `exchange.identityAssertion.issuer`. A URL given
+as a reference is checked only for being set, since its value is not read until
+the deployment starts.
+
+## What a change moves
+
+`diffDeployment(before, after)` lists every setting that differs between two
+configs. It compares references by name, `env(CASES_TOKEN)`, and never reads a
+secret.
+
+```ts
+import { diffDeployment } from 'mcp-authz/config';
+
+for (const change of diffDeployment(before, after)) {
+  console.log(change.path, change.before, '->', change.after, change.trustBoundary, change.needsReview);
+}
+```
+
+A change is a **trust-boundary** change when it moves who can sign in, where
+calls go, with what credential, or what is recorded: `url`, anything under
+`login`, anything under `servers`, `audit`, and `codeMode` (which gives every
+caller a tool that runs code). `port`, `policy`, `contracts` and `emitter`
+are not. A changed `bearer` or `clientSecret` reference is also marked
+`needsReview`: its value is never read, so a person has to look.
+
+It knows only the fields above. A change to infrastructure outside the config
+does not show up here.
+
+`mcp-authz diff --config <file> --base-config <file>` prints the same list
+beside a policy diff, and `--no-trust-boundary-changes` fails on one. See the
+[CLI](/mcp-authz/typescript/cli/#diff).

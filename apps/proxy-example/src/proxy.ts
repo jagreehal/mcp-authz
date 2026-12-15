@@ -1,7 +1,18 @@
+import { compileOrThrow, definePolicy } from 'mcp-authz';
+import type { PolicySpec } from 'mcp-authz';
 import { createMcpProxy } from 'mcp-authz/proxy';
+import { recordFrom } from 'mcp-contract';
 import { createOtelAuthzSinks, createTracedFetch } from 'mcp-authz/otel';
-import { DEFINITIONS, PERMISSIONS, RESOURCE_URIS } from './permissions';
-import { policy } from './policy';
+import cases from './contracts/cases.schema.json' with { type: 'json' };
+import document from './policy.json' with { type: 'json' };
+
+/**
+ * The policy prices each capability on `cases`; the contract is what
+ * `mcp-contract record` saw the upstream offer. Check both without a server:
+ *
+ *   npx mcp-authz check src/policy.json
+ */
+const POLICY: PolicySpec = document;
 
 function required(env: Record<string, string | undefined>, name: string): string {
   const value = env[name];
@@ -13,12 +24,17 @@ function required(env: Record<string, string | undefined>, name: string): string
   return value;
 }
 
-export function proxyFromEnv(
+export async function proxyFromEnv(
   env: Record<string, string | undefined> = process.env,
-): (request: Request) => Promise<Response> {
+): Promise<(request: Request) => Promise<Response>> {
   const { onAudit, onDecision } = createOtelAuthzSinks({ hashKey: env.AUDIT_HASH_KEY });
   const resourceServerUrl = new URL(required(env, 'MCP_PUBLIC_URL'));
   const issuer = required(env, 'OAUTH_ISSUER');
+
+  const compiled = await compileOrThrow({
+    policy: definePolicy(POLICY),
+    contracts: { cases: recordFrom(cases) },
+  });
 
   return createMcpProxy({
     resourceServerUrl,
@@ -31,10 +47,8 @@ export function proxyFromEnv(
     verifier: {
       jwksUri: required(env, 'OAUTH_JWKS_URI'),
     },
-    policy,
-    permissions: PERMISSIONS,
-    definitions: DEFINITIONS,
-    resourceUris: RESOURCE_URIS,
+    compiled,
+    server: 'cases',
     emitter: 'mcp-authz-proxy-example',
     onAudit,
     onDecision,

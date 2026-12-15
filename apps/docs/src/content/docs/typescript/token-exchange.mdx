@@ -1,0 +1,122 @@
+---
+title: Token exchange
+description: Forward each caller's own upstream token instead of one service key, by exchanging their token at the upstream's authorization server, or through their IdP with ID-JAG.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+By default the proxy forwards every call with one service credential, so the
+upstream sees one account. With token exchange, the proxy swaps each caller's
+verified token for one the upstream's own authorization server issues for that
+person. The upstream then sees, limits and audits the person, and the caller's
+token itself never reaches it.
+
+`tokenExchange` builds an upstream `bearer` that does this:
+
+```ts
+import { tokenExchange } from 'mcp-authz';
+import { createMcpProxy } from 'mcp-authz/proxy';
+
+createMcpProxy({
+  // …
+  server: 'billing',
+  upstream: {
+    url: 'https://billing.vendor.com/mcp',
+    bearer: tokenExchange({
+      issuer: 'https://login.vendor.com',
+      clientId: 'acme-proxy',
+      clientSecret: process.env.BILLING_CLIENT_SECRET!,
+      resource: 'https://billing.vendor.com/mcp',
+    }),
+  },
+});
+```
+
+In a [deployment config](/mcp-authz/typescript/config/), the same is
+`exchange` in place of `bearer`. `resource` defaults to the server's `url`
+there:
+
+```ts
+servers: {
+  billing: {
+    url: 'https://billing.vendor.com/mcp',
+    exchange: {
+      issuer: 'https://login.vendor.com',
+      clientId: 'acme-proxy',
+      clientSecret: env('BILLING_CLIENT_SECRET'),
+    },
+  },
+},
+```
+
+| Option              | Means                                                                     |
+| ------------------- | ------------------------------------------------------------------------- |
+| `issuer`            | The upstream's authorization server, exactly as its metadata names it     |
+| `clientId`          | The proxy's client at that server                                         |
+| `clientSecret`      | Its secret. A reference in a config                                       |
+| `resource`          | The upstream resource the token is for (RFC 8707)                         |
+| `scope`             | The scope to ask for. Optional                                            |
+| `identityAssertion` | The caller's IdP, for ID-JAG: its `issuer`, `clientId` and `clientSecret` |
+| `fetch`             | How to reach the authorization servers. Not in a config                   |
+
+## The exchange
+
+For each call, the proxy sends the caller's verified access token to the
+upstream's token endpoint as an RFC 8693 token exchange, with `resource` and
+`scope`, authenticating as its client with HTTP Basic. The token that comes
+back is what the upstream receives.
+
+Each exchanged token is kept, keyed by a hash of the caller's token, and reused
+until 30 seconds before its `expires_in`. A token issued without `expires_in`
+is not reused. At most 1000 are kept, the oldest dropped first.
+
+If the authorization server refuses, the call fails with
+`https://login.vendor.com refused the token request (400).`
+
+## ID-JAG: through the caller's IdP
+
+When the upstream's authorization server does not trust your login's tokens
+directly, but trusts your IdP, add `identityAssertion`:
+
+```ts
+tokenExchange({
+  issuer: 'https://login.vendor.com',
+  clientId: 'acme-proxy',
+  clientSecret: process.env.VENDOR_SECRET!,
+  resource: 'https://billing.vendor.com/mcp',
+  identityAssertion: {
+    issuer: 'https://idp.acme.com',
+    clientId: 'mcp-proxy',
+    clientSecret: process.env.IDP_SECRET!,
+  },
+});
+```
+
+The proxy first exchanges the caller's token at the IdP for an identity
+assertion grant addressed to the upstream's issuer
+(`requested_token_type` `urn:ietf:params:oauth:token-type:id-jag`), then
+redeems that grant at the upstream's authorization server as an RFC 7523
+`jwt-bearer` grant.
+
+## Each issuer is pinned
+
+The `issuer` must be `https` (plain `http` only on loopback), since metadata
+read in the clear can be rewritten in transit, issuer name and all. Before any
+secret is sent, the proxy reads the issuer's metadata, from
+`/.well-known/oauth-authorization-server` (RFC 8414) and then
+`/.well-known/openid-configuration`. The metadata must name exactly the
+configured `issuer`, and its `token_endpoint` must be `https` too. Otherwise
+nothing is sent:
+
+```text
+The authorization server at https://login.vendor.com names itself https://evil.example, not https://login.vendor.com: no credentials sent.
+```
+
+Without the pin, whoever can answer that metadata request could name a token
+endpoint of their own and collect the client secret, and with it every
+caller's token sent to be exchanged.
+
+An exchanged token is always for a caller. When the proxy reads the upstream's catalogue for itself, to
+check a capability's definition against the record before a call (see [Changed
+definitions](/mcp-authz/typescript/proxy/#changed-definitions)), it reads it with the token exchanged for
+the caller whose call needs the check.

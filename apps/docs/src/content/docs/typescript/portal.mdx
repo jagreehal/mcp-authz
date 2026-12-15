@@ -1,0 +1,128 @@
+---
+title: Portal
+description: One MCP endpoint in front of several upstream servers, each behind its own proxy, with each tool named after its server.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A portal is one MCP endpoint in front of several upstream servers. Each server
+still sits behind its own [proxy](/mcp-authz/typescript/proxy/), which verifies
+the caller, prices the capability and holds the upstream to its contract. The
+portal decides nothing but who is calling: it checks each incoming request's
+credentials once, at its edge, then routes it to the right proxy and names each
+tool after its server. The requests it makes to the proxies carry the identity
+it established, so a DPoP proof is accepted once for the whole portal, not once
+per server.
+
+A [deployment config](/mcp-authz/typescript/config/) with more than one server
+is a portal already. To build one yourself:
+
+```ts
+import { compileOrThrow, createPortal, definePolicy } from 'mcp-authz';
+import { authenticatorFor, createMcpProxy } from 'mcp-authz/proxy';
+
+const compiled = await compileOrThrow({
+  policy: definePolicy(document),
+  contracts: { cases: casesContract, billing: billingContract },
+});
+
+const shared = { resourceServerUrl, oauthMetadata, verifier, compiled };
+
+export default createPortal({
+  compiled,
+  // The same check each proxy would make, made once for all of them.
+  authenticate: authenticatorFor(shared),
+  servers: {
+    cases: createMcpProxy({
+      ...shared,
+      server: 'cases',
+      upstream: { url: 'https://cases.vendor.com/mcp', bearer: process.env.CASES_TOKEN! },
+    }),
+    billing: createMcpProxy({
+      ...shared,
+      server: 'billing',
+      upstream: { url: 'https://billing.vendor.com/mcp', bearer: process.env.BILLING_TOKEN! },
+    }),
+  },
+  onServerError: (server, reason) => console.warn(`${server} left out: ${reason}`),
+});
+```
+
+| Option          | Purpose                                                                                    |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| `servers`       | Each server's proxy, by the name the policy gives it                                       |
+| `compiled`      | The policy the proxies serve. It says which server a resource URI belongs to               |
+| `authenticate`  | The check each incoming request gets, once: `authenticatorFor` the proxies' shared options |
+| `onServerError` | Told when a server is left out of a listing, and why                                       |
+| `name`          | `serverInfo.name` in `server/discover`. Defaults to `mcp-authz-portal`                     |
+
+`createPortal` refuses an empty `servers`, and a server the policy prices
+nothing on: `The policy prices nothing on billing: a portal serves only what
+the policy names.`
+
+## Names
+
+A tool `list_clients` on `payments` is `payments__list_clients` on the wire,
+and the same goes for prompts. Two servers can each have a `search`, and the
+caller can tell them apart. The separator is `__` rather than `.` because
+some clients accept only `[A-Za-z0-9_-]`, up to 64 characters. A server name
+may not contain `__` itself, so the first `__` always splits a name cleanly.
+`check` warns (`portal-name`) when a combined name breaks those limits.
+
+A call goes to the server its name starts with, under the name that server
+knows, with `Mcp-Name` set to match. A name that starts with no server here is
+refused with JSON-RPC `-32602`:
+`'search' names no server here: capabilities are <server>__<name>.`
+
+## Listings
+
+`tools/list` and `prompts/list` ask every server, follow each one's pages, and
+merge the answers, each name prefixed. `resources/list` and
+`resources/templates/list` merge the same way without a prefix, because a
+resource is addressed by its URI. Each proxy has already filtered its own
+listing for the caller.
+
+The merged listing is the caller's alone: `cacheScope: "private"`,
+`Cache-Control: private, no-store`, and a `ttlMs` no longer than the smallest
+any server gave.
+
+A server that is down, answers with an error, answers something that is not a
+listing, gives a `nextCursor` that is not a string, or lists more than 50
+pages is left out whole, and `onServerError` hears why. Half a listing would
+read as the whole of it. The other servers
+are still listed. If no server answers, the first proxy's answer goes back as
+it is, so a caller with no token still gets the `401` and its challenge.
+
+`server/discover` merges the servers' instructions, each under a
+`## <server>` heading.
+
+## Resources
+
+`resources/read` names a URI, not a server. The portal sends it to the one
+server whose recorded contract has a resource or template covering that URI.
+`subscriptions/listen` and a `completion/complete` for a resource route the
+same way.
+
+A URI no server records is refused. So is a URI two servers record:
+
+```text
+Refused file:///reports/q3.md: it is recorded by cases and billing.
+```
+
+Neither server can be trusted over the other, and picking one by order would
+let a broad template on one server open a narrow resource on another.
+
+## Everything else
+
+- A prompt completion is sent to the prompt's server, with the name inside its
+  `ref` rewritten.
+- A notification, such as `notifications/cancelled`, goes to every server,
+  since only one of them holds the request it names.
+- Anything that is not a POST (OAuth metadata, `/health`) and any other method
+  goes to the first proxy, which answers or refuses it as it always does.
+
+<Aside type="caution" title="A repeated key is refused">
+  The portal parses each message before it routes it. A message that repeats a JSON key is refused with
+  JSON-RPC `-32600`, because once re-serialized, the proxy behind it would see something other than what was
+  sent. A body that is not one JSON-RPC request gets `-32700`.
+</Aside>

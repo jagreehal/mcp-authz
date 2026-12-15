@@ -1,0 +1,242 @@
+---
+title: The policy document
+description: One file says who holds which role, and what each capability on each server costs. compile checks it against the recorded contracts.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A policy document answers two questions in one place: who holds which role, and
+what each capability on each server costs. JSON is the canonical form, so a
+reviewer reads it, the CLI checks it, and Python can load the same file. A
+TypeScript module that default-exports a `definePolicy()` result works too, and
+keeps permission names checked by the compiler.
+
+```json title="policy.json"
+{
+  "version": 1,
+  "roles": {
+    "reader": ["cases:read"],
+    "editor": ["cases:read", "cases:write"]
+  },
+  "rules": [
+    {
+      "id": "staff-read",
+      "match": { "issuer": "https://auth.acme.com", "domain": "acme.com" },
+      "role": "reader"
+    },
+    {
+      "id": "alice-edits",
+      "match": { "issuer": "https://auth.acme.com", "email": "alice@acme.com" },
+      "role": "editor"
+    }
+  ],
+  "servers": {
+    "cases": {
+      "tools": {
+        "search_cases": "cases:read",
+        "get_case": "cases:read",
+        "update_case": "cases:write",
+        "delete_case": false
+      },
+      "prompts": { "triage": "cases:read" },
+      "resources": { "cases": "cases:read", "case": "cases:read" }
+    }
+  }
+}
+```
+
+## Fields
+
+| Field         | Holds                                                                                                             |
+| ------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `version`     | `1`. Optional                                                                                                     |
+| `permissions` | Optional catalogue of every permission. A role or price outside it is rejected                                    |
+| `roles`       | Each role to the permissions it grants. `'*'` grants every permission                                             |
+| `rules`       | Who gets which role, in order. See [Rules](#rules)                                                                |
+| `servers`     | Each server's `tools`, `prompts` and `resources`, by name, to what they cost                                      |
+| `boundaries`  | Optional ceilings on what the callers they match keep. See [Boundaries](/mcp-authz/concepts/policies/#boundaries) |
+
+A server name is letters and digits joined by single `-` or `_`. A portal lists
+a tool as `<server>__<tool>`, so a name holding `__` itself would make that
+split ambiguous, and is rejected.
+
+## Rules
+
+```json
+{ "id": "contractors-out", "match": { "claim": { "org.type": "contractor" } }, "deny": true }
+```
+
+Each rule has a `match` and either a `role` (one name or a list) or
+`deny: true`. `id` names it in `explain`, diagnostics and audit. It defaults
+to `rules[i]`, its place in the list, which moves when rules are reordered, so
+give the ones you will talk about a name. Ids must be unique.
+
+A rule matches when every field in its `match` does:
+
+| Field    | Matches                                                                                              |
+| -------- | ---------------------------------------------------------------------------------------------------- |
+| `issuer` | The token's issuer, exactly                                                                          |
+| `sub`    | The subject, exactly                                                                                 |
+| `client` | The OAuth client acting for the caller, exactly. Set only when the verifier has `trustClientId`      |
+| `email`  | A verified email only. The local part matches exactly; the domain ignores case                       |
+| `domain` | The domain of the verified email only, ignoring case                                                 |
+| `claim`  | Each `"dotted.path": value` against the token's claims. A literal key containing dots is tried first |
+
+`domain` reads the verified email and nothing else. To match a Google
+Workspace hosted domain, match the claim the provider signs:
+`{ "claim": { "hd": "acme.com" } }`.
+
+Every matching rule applies, and their roles union. A matching `deny` rule
+wins over all of them and empties the grant. A caller no rule matches holds
+nothing; no setting changes that.
+
+A subject is only unique within its issuer, so a rule on `sub` should name
+`issuer` too. With more than one identity provider, so should a rule on
+`email`. `check` reminds you of both.
+
+## Prices
+
+Each capability in `servers` takes one of three entries:
+
+| Entry                                                           | Means                                                                                                                                                   |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"cases:read"`                                                  | The caller needs that permission                                                                                                                        |
+| `{ "permission": "cases:admin", "approval": "always" }`         | The permission, and a person's approval for each call                                                                                                   |
+| `{ "permission": "pay:refund", "approval": { "when": [ … ] } }` | The permission, and approval for calls whose arguments meet a condition. See [Approval in a policy](/mcp-authz/concepts/approval/#approval-in-a-policy) |
+| `false`                                                         | Disabled: nobody reaches it                                                                                                                             |
+
+A capability the recorded contract offers but the policy does not name is
+**unassigned**. Nobody reaches it, the same as `false`, but `check` warns,
+because a new upstream tool should be priced on purpose rather than slip by.
+`false` is how you say "I saw this, and nobody gets it".
+
+A price must be grantable. Without a `permissions` catalogue, `definePolicy`
+rejects a price no role grants (`… requires 'cases:wrtie', but no role grants
+it.`). With one, it rejects a price absent from the catalogue.
+
+Resources are priced by name, the name they are listed under. The URI or URI
+template a read names comes from the recorded contract. When several priced
+resources cover one URI, a read needs every one of their permissions, and a
+`false` among them denies it, so a broad template cannot open a narrow one.
+
+## Compiling
+
+A policy alone does not know what the server offers. `compile` joins it with
+the contract [mcp-contract records](/mcp-authz/contract/cli/) for each server,
+and checks the two against each other:
+
+```ts
+import { compile, definePolicy } from 'mcp-authz';
+import cases from './contracts/cases.schema.json' with { type: 'json' };
+import { recordFrom } from 'mcp-contract';
+import document from './policy.json' with { type: 'json' };
+
+const result = await compile({
+  policy: definePolicy(document),
+  contracts: { cases: recordFrom(cases) },
+});
+
+if (!result.ok) {
+  console.error(result.diagnostics);
+}
+```
+
+A contract is the label-to-definition map from the record's `.schema.json`,
+as a `Map` or a plain object. `compile` resolves to
+`{ ok: true, value, diagnostics }` or `{ ok: false, diagnostics }`.
+`compileOrThrow` returns the compiled policy, or throws an error listing every
+error, which is what a server starting up wants.
+
+Nothing in `compile` touches the network, the filesystem or the environment,
+so CI and the running proxy compile the same inputs to the same result.
+
+### The compiled policy
+
+The result is frozen. It holds:
+
+- `policy`: the policy it was compiled from.
+- `servers`: each server's capabilities, with kind, label, price and recorded
+  definition.
+- `decide(identity, server, label)`: `{ effect: 'allow' | 'require-approval', permission }`
+  (with `when` for conditional approval), or
+  `{ effect: 'deny', reason, permission?, rule?, boundary? }`. The reason is
+  `unknown-capability`, `unassigned`, `disabled`, `denied-by-rule`,
+  `no-permission` or `outside-boundary`.
+- `matrix()`: every role and every capability it reaches, one row each, with
+  the permission and the effect. This is what a reviewer reads.
+- `tokens()`: per role and server, how many tools it sees and roughly how many
+  tokens their definitions cost in the model's context.
+- `provenance`: digests that name exactly what was compiled. See
+  [Provenance](#provenance).
+
+[`createMcpProxy`](/mcp-authz/typescript/proxy/) takes only a compiled policy
+`compile` produced. An object shaped like one is refused at boot.
+
+### Diagnostics
+
+Each diagnostic has a `severity`, a `code` and a `message`. Any error fails the
+compile; warnings and notes do not.
+
+| Severity | Code                   | Means                                                                           |
+| -------- | ---------------------- | ------------------------------------------------------------------------------- |
+| error    | `no-contract`          | The policy prices a server no contract was given for                            |
+| error    | `not-recorded`         | A priced capability the contract has no record of, so a change would go unseen  |
+| error    | `bad-template`         | A recorded resource template that cannot be parsed                              |
+| warning  | `server-not-in-policy` | A contract for a server the policy does not mention: nothing on it is reachable |
+| warning  | `unassigned`           | Capabilities the contract records and the policy does not price                 |
+| warning  | `portal-name`          | `<server>__<tool>` is over 64 characters or outside `[A-Za-z0-9_-]`             |
+| warning  | `templates-overlap`    | Two resources may cover the same URI, so a read needs both permissions          |
+| warning  | `unused-permission`    | A permission granted that no capability requires                                |
+| warning  | `sub-without-issuer`   | A rule matches `sub` from any issuer                                            |
+| note     | `email-without-issuer` | A rule trusts any issuer that verifies the email                                |
+| note     | `wildcard`             | A role grants `'*'`: what it reaches today, and that later prices join it       |
+
+An unused permission stays a warning because granting a role ahead of the tool
+that will use it is how a staged rollout works.
+
+### Provenance
+
+`provenance` names exactly what was compiled:
+
+| Field             | Holds                                                 |
+| ----------------- | ----------------------------------------------------- |
+| `schemaVersion`   | `1`                                                   |
+| `evaluator`       | The matching semantics, `mcp-authz-evaluator/2`       |
+| `policyDigest`    | SHA-256 of the policy document                        |
+| `contractDigests` | SHA-256 of each server's contract                     |
+| `bundleDigest`    | SHA-256 over all of the above, the evaluator included |
+
+Each digest is taken over the RFC 8785 canonical JSON form, so key order and
+whitespace do not change it. The bundle digest hashes the evaluator in, so a
+change to how rules match never shares a bundle id with the old semantics.
+
+The proxy stamps `bundleDigest` on every audit event as `bundle`, and `check`
+prints it. An audit line then names the exact policy and contract that decided
+it.
+
+<Aside type="note" title="Checking it without a server">
+  `npx mcp-authz check policy.json` runs the same compile and prints the matrix, the token table and the
+  diagnostics. `explain` answers why one person gets what they get. See the [CLI](/mcp-authz/typescript/cli/).
+</Aside>
+
+## Trying it in a test
+
+`compileFlat` from `mcp-authz/testing` builds a one-server compiled policy from
+a flat label-to-price map, with no recorded contract file:
+
+```ts
+import { compileFlat, recordCapabilities } from 'mcp-authz/testing';
+
+const { definitions } = await recordCapabilities(() => buildServer());
+
+const compiled = await compileFlat({
+  policy,
+  permissions: { get_case: 'cases:read', 'prompt:triage': 'cases:read' },
+  definitions,
+});
+```
+
+Labels are the ones `gate()` uses: the bare tool name, `prompt:` and
+`resource:`. The server is called `upstream` unless you pass `server`. The
+policy's roles and rules are kept and its `servers` replaced. It is for tests and quick experiments. A deployment compiles against a contract
+mcp-contract recorded, so the record is what holds the upstream to account.

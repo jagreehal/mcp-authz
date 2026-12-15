@@ -10,9 +10,12 @@ from .audit import (
     AuthorizationDecisionEvent,
     AuthorizationDecisionSink,
 )
+from .canonical_json import canonical_json, digest_of
+from .compile import CompiledPolicy, CompileResult, Decision, Diagnostic, Provenance, compile_policy
+from .diff import AccessChange, AccessDiff, diff_policy, introduces_access
 from .gate import gate
 from .identity import Identity
-from .policy import Explanation, MatchedRule, Policy, Principal, define_policy
+from .policy import EVALUATOR, Explanation, MatchedRule, Policy, Price, Principal, define_policy
 from .routing import ScopedRoute, classify_scoped_request
 from .scopes import decode_mcp_name_header, scopes_for_capability
 from .server import (
@@ -30,6 +33,20 @@ __version__ = "0.2.0"
 
 __all__ = [
     "AUDIT_EVENT_TYPE",
+    "EVALUATOR",
+    "AccessChange",
+    "AccessDiff",
+    "diff_policy",
+    "introduces_access",
+    "CompileResult",
+    "CompiledPolicy",
+    "Decision",
+    "Diagnostic",
+    "Price",
+    "Provenance",
+    "canonical_json",
+    "compile_policy",
+    "digest_of",
     "DECISION_EVENT_TYPE",
     "ApprovalDecision",
     "ApprovalRequest",

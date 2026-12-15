@@ -143,8 +143,10 @@ def _exact(cls: Any) -> Any:
         cls,
         type_checker=checker.redefine(
             "integer",
-            lambda _, value: integer(value)
-            or (isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value()),
+            lambda _, value: (
+                integer(value)
+                or (isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value())
+            ),
         ),
     )
 

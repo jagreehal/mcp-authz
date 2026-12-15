@@ -1,10 +1,21 @@
 # mcp-authz (Python)
 
 PyPI releases are versioned separately from the npm package. Policy behaviour is
-shared and pinned by [`conformance/v1`](../../conformance/README.md); everything
+shared and pinned by [`conformance/v2`](../../conformance/README.md); everything
 else moves independently.
 
 ## Unreleased
+
+Policy documents, new:
+
+- **`compile_policy`** compiles a policy document (roles, rules, servers and
+  boundaries) against recorded contracts, byte for byte with the TypeScript
+  compile. **`diff_policy`** reports who gains or loses access between two
+  compiled policies, conditional approvals included.
+- **`McpProxy(compiled=..., server=...)`** serves one server from a compiled
+  policy: permissions, approvals (`always` or `when` conditions on the call's
+  arguments), recorded definitions and resource URIs. Audit events carry the
+  policy's `bundle` digest.
 
 The proxy, new:
 
@@ -22,7 +33,7 @@ The proxy, new:
 
 The proxy, breaking:
 
-- **`McpProxy` requires `definitions`.** A capability whose live definition
+- **`McpProxy` holds the upstream to its recorded contract.** A capability whose live definition
   differs from the one recorded is hidden from listings and its calls are
   refused; a call the proxy has not seen listed lately is checked against the
   upstream's catalogue first. Changed `server/discover` instructions are

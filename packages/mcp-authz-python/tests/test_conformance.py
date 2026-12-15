@@ -1,6 +1,7 @@
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 import pytest
 
@@ -11,9 +12,12 @@ from mcp_authz import (
     define_policy,
     scopes_for_capability,
 )
+from mcp_authz.canonical_json import Json
+from mcp_authz.compile import CompiledPolicy, compile_policy
 from mcp_authz.definitions import changed_fields
+from mcp_authz.diff import diff_policy, introduces_access
 
-CONFORMANCE = Path(__file__).parents[3] / "conformance" / "v1"
+CONFORMANCE = Path(__file__).parents[3] / "conformance" / "v2"
 
 
 def fixture(path: str) -> dict[str, Any]:
@@ -29,16 +33,7 @@ def test_policy_decisions() -> None:
     policy = define_policy(document["policy"])
 
     for case in document["cases"]:
-        raw_identity = case["identity"]
-        identity = Identity(
-            issuer=raw_identity["issuer"],
-            sub=raw_identity["sub"],
-            email=raw_identity.get("email"),
-            email_verified=raw_identity.get("emailVerified", False),
-            domain=raw_identity.get("domain"),
-            claims=raw_identity.get("claims", {}),
-        )
-        principal = policy(identity)
+        principal = policy(identity_from(case["identity"]))
         assert list(principal.roles) == case["expected"]["roles"], case["name"]
         assert list(principal.permissions) == case["expected"]["permissions"], case["name"]
         assert all(principal.can(permission) for permission in case["expected"]["can"]), case["name"]
@@ -50,15 +45,7 @@ def test_policy_explanations() -> None:
     policy = define_policy(document["policy"])
 
     for case in document["cases"]:
-        raw_identity = case["identity"]
-        identity = Identity(
-            issuer=raw_identity["issuer"],
-            sub=raw_identity["sub"],
-            email=raw_identity.get("email"),
-            email_verified=raw_identity.get("emailVerified", False),
-            domain=raw_identity.get("domain"),
-            claims=raw_identity.get("claims", {}),
-        )
+        identity = identity_from(case["identity"])
         explanation = policy.explain(identity)
         expected = case["expected"]
 
@@ -84,6 +71,86 @@ def test_policy_validation() -> None:
         with pytest.raises(ValueError) as error:
             define_policy(case["policy"])
         assert case["errorIncludes"] in str(error.value), case["name"]
+
+
+class _Who(TypedDict):
+    issuer: str
+    sub: str
+
+
+class RawIdentity(_Who, total=False):
+    email: str
+    emailVerified: bool
+    domain: str
+    client: str
+    claims: dict[str, Json]
+
+
+def identity_from(raw: RawIdentity) -> Identity:
+    return Identity(
+        issuer=raw["issuer"],
+        sub=raw["sub"],
+        email=raw.get("email"),
+        email_verified=raw.get("emailVerified", False),
+        domain=raw.get("domain"),
+        claims=raw.get("claims", {}),
+        client=raw.get("client"),
+    )
+
+
+def test_policy_matching() -> None:
+    document = fixture("policy/matching.json")
+    policy = define_policy(document["policy"])
+
+    for case in document["cases"]:
+        explanation = policy.explain(identity_from(case["identity"]))
+        assert [rule.id for rule in explanation.matched] == case["expected"]["matched"], case["name"]
+        assert list(explanation.principal.roles) == case["expected"]["roles"], case["name"]
+
+
+def test_compile() -> None:
+    for case in fixture("compile/compile.json")["cases"]:
+        result = compile_policy(define_policy(case["policy"]), case["contracts"])
+        expected = case["expected"]
+
+        assert result.ok == expected["ok"], case["name"]
+        assert sorted({diagnostic.code for diagnostic in result.diagnostics}) == expected["diagnostics"], case["name"]
+        if result.value is None:
+            continue
+        # The digests are the cross-language claim: the same bundle id names the same policy everywhere.
+        assert result.value.provenance.as_json() == expected["provenance"], case["name"]
+        for decision in expected["decisions"]:
+            actual = result.value.decide(identity_from(decision["identity"]), decision["server"], decision["label"])
+            assert actual.as_json() == decision["decision"], (case["name"], decision["label"])
+
+
+def test_diff() -> None:
+    document = fixture("diff/diff.json")
+    contracts = document["contracts"]
+
+    def compiled(spec: Mapping[str, Json]) -> CompiledPolicy:
+        result = compile_policy(define_policy(spec), contracts)
+        assert result.value is not None, result.diagnostics
+        return result.value
+
+    before = compiled(document["before"])
+    for case in document["cases"]:
+        result = diff_policy(before, compiled(case["after"]))
+        assert {
+            "status": result.status,
+            "classes": result.classes,
+            "added": sorted(change.move for change in result.added),
+            "removed": sorted(change.move for change in result.removed),
+        } == case["expected"], case["name"]
+        assert introduces_access(result) == (case["expected"]["status"] == "expanded")
+
+
+def test_diff_fails_closed_past_its_limit() -> None:
+    document = fixture("diff/diff.json")
+    result = compile_policy(define_policy(document["before"]), document["contracts"])
+    assert result.value is not None
+    diff = diff_policy(result.value, result.value, limit=1)
+    assert (diff.status, diff.exhaustive, introduces_access(diff)) == ("indeterminate", False, True)
 
 
 def test_stable_subject_includes_issuer() -> None:

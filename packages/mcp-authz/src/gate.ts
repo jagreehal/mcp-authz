@@ -14,7 +14,7 @@ import type {
   Variables,
 } from '@modelcontextprotocol/server';
 import type { Principal } from './policy';
-import { approvalPredicate, guarding } from './tools';
+import { APPROVAL_TIMEOUT_MS, approvalPredicate, guarding } from './tools';
 import type { ApprovalSink, AuditErrorSink, AuditSink, Capability } from './tools';
 
 /**
@@ -221,7 +221,7 @@ function guard<P extends string, R extends CallbackResult>(
     onAudit: options.onAudit,
     onAuditError: options.onAuditError,
     onApproval: options.onApproval,
-    approvalTimeoutMs: options.approvalTimeoutMs ?? 45_000,
+    approvalTimeoutMs: options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS,
     needsApproval,
     emitter: options.emitter === '' ? undefined : options.emitter,
   });

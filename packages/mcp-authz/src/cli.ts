@@ -1,58 +1,87 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { changes, failOnFrom, finding, INSTRUCTIONS, missingDefinitions, report } from 'mcp-contract';
-import type { Definition, Finding, Severity } from 'mcp-contract';
+import { parseJsonc, recordAt } from 'mcp-contract';
+import type { Definition } from 'mcp-contract';
 import { z } from 'zod';
-import { definePolicy, reconcile } from './policy';
-import type { Identity, MatchedRule, PolicySpec } from './policy';
+import { compile } from './compile';
+import type { CompiledPolicy, CompileResult, Contract, Contracts, Diagnostic } from './compile';
+import { DEPLOYMENT_CONFIG, diffDeployment, fromConfig } from './config';
+import type { DeploymentChange, DeploymentConfig } from './config';
+import { diffPolicy, introducesAccess } from './diff';
+import type { AccessDiff } from './diff';
+import { formatDiff } from './diff-report';
+import { runPolicyTests } from './policy-tests';
+import type { PolicyTestResult } from './policy-tests';
+import { definePolicy } from './policy';
+import type { Identity, MatchedRule, Policy, PolicySpec } from './policy';
 import { VERIFIED_CLAIMS } from './identity';
-import type * as Testing from './testing';
 
 /**
- * Two questions a policy file cannot answer by being read.
+ * Questions a policy cannot answer by being read.
  *
- * `check` runs the same reconciliation the server runs at boot, without booting
- * it, so CI catches drift on the pull request rather than on deploy. `explain`
- * answers "why can Alice do this", which nothing else answers at all: the
- * decision carries the permissions, and only `policy.explain` carries the rules
- * that produced them.
+ * `check` compiles the policy against the recorded contracts exactly as the
+ * proxy does at boot, without booting it, and prints what each role reaches.
+ * `explain` answers "why can Alice do this", which only the rules that
+ * produced a decision can answer. `test` holds the policy to what people
+ * wrote down they should reach, and `diff` says who gains or loses access
+ * between two versions of it.
  *
  * Deliberately no colour library and no argument parser. `node:util` has one,
  * and a dependency here would be a dependency in every install of the package.
  */
 
-const USAGE = `mcp-authz — inspect a policy without running a server
+const USAGE = `mcp-authz — check, explain and compare a policy without running a server
 
-  mcp-authz check <policy.json> [--capabilities <map.json>]
-  mcp-authz record <connector.ts> [--out <permissions.ts>]
-  mcp-authz record --upstream <url> [--token <bearer>] [--out <permissions.ts>]
-  mcp-authz record <connector.ts|--upstream <url>> --check <permissions.ts> [--fail-on <level>]
-  mcp-authz explain <policy.json> --identity <identity.json>|- [--capabilities <map.json>]
+  mcp-authz check <policy> [--contracts <dir>] [--json]
+  mcp-authz explain <policy> --identity <file>|- [--contracts <dir>]
+  mcp-authz explain <policy> --role <role> [--contracts <dir>]
+  mcp-authz test <policy> [--tests <file>] [--contracts <dir>] [--json]
+  mcp-authz diff <policy> --base <ref|file> [--no-new-access]
+                 [--format text|json|markdown|sarif] [--contracts <dir>] [--base-contracts <dir>]
+                 [--config <file> --base-config <file> [--no-trust-boundary-changes]]
+  mcp-authz serve [<config>]
 
 Files
-  <policy.json>     the object you would hand definePolicy
-  --capabilities    a .json map, or a .ts/.js module exporting PERMISSIONS,
-                    which is what record writes
+  <policy>          a policy document: .json or .jsonc, or a .ts/.js module whose
+                    default export is the document or a definePolicy() result
+  --contracts       the directory holding <server>.schema.json for each server
+                    the policy prices, as mcp-contract record writes them.
+                    Defaults to ./contracts beside the policy.
   --identity        an Identity, or a decoded token payload (iss, sub, email,
                     email_verified, hd). Use - to read it from stdin.
+  --tests           who should reach what: {"tests": [{"name", "identity",
+                    "expect": {"cases/get_case": "allow"}}]}. Defaults to
+                    mcp-authz.tests.json beside the policy.
+  --base            the policy to compare against: a file, or a git ref to read
+                    this same .json/.jsonc policy and its contracts from.
+  --no-new-access   fail unless the analysis finished and nobody gained access.
+                    Policy decisions only: it cannot see an upstream changing
+                    behaviour or an identity provider changing claims.
+  --config, --base-config
+                    two deployment configs to compare as well. A change to the
+                    URL, login, a server's URL or credential reference, audit or
+                    code mode is a trust-boundary change; --no-trust-boundary-changes
+                    fails on one.
+  <config>          for serve: mcp-authz.config.{ts,mts,js,mjs,json} in the
+                    current directory unless named. Its policy and contracts are
+                    read relative to it, and secrets from the environment.
 
---check and --fail-on
-  Each difference is dangerous (more can reach the server or the model:
-  a wider input, reworded text, a withdrawn read-only claim), breaking
-  (something that worked stops), or additive (a new tool, still unreachable).
-  --fail-on any (default), breaking or dangerous sets what exits 1. Whatever
-  passes, createMcpProxy hides a changed capability until you record it again.
+Recording a server is mcp-contract's job:
+  npx -y mcp-contract record contracts/payments.jsonc --url <url>
 
 Exit codes
-  0  fine, warnings included
-  1  the policy is invalid, or a capability no role can reach
+  0  the policy compiles (warnings included), every test passes, and with
+     --no-new-access nobody gains access
+  1  otherwise: the output says which line or which change
 `;
 
 /** Commands that live in mcp-contract, answered before parsing so their flags reach no error first. */
-const CONTRACT_COMMANDS = new Set(['tools', 'list', 'approve', 'wrap', 'init', 'doctor']);
+const CONTRACT_COMMANDS = new Set(['record', 'tools', 'list', 'approve', 'wrap', 'init', 'doctor']);
 
 export function main(argv: ReadonlyArray<string>): number | Promise<number> {
   if (argv[0] !== undefined && CONTRACT_COMMANDS.has(argv[0])) {
@@ -63,13 +92,18 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
     args: [...argv],
     allowPositionals: true,
     options: {
-      capabilities: { type: 'string' },
+      contracts: { type: 'string' },
       identity: { type: 'string' },
-      out: { type: 'string' },
-      upstream: { type: 'string' },
-      token: { type: 'string' },
-      check: { type: 'string' },
-      'fail-on': { type: 'string' },
+      role: { type: 'string' },
+      tests: { type: 'string' },
+      base: { type: 'string' },
+      'base-contracts': { type: 'string' },
+      'no-new-access': { type: 'boolean' },
+      format: { type: 'string' },
+      config: { type: 'string' },
+      'base-config': { type: 'string' },
+      'no-trust-boundary-changes': { type: 'boolean' },
+      json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -82,91 +116,365 @@ export function main(argv: ReadonlyArray<string>): number | Promise<number> {
     return values.help === true ? 0 : 1;
   }
 
-  return command === 'record'
-    ? recordCommand(path, values, failOnFrom(values['fail-on']))
-    : policyCommand(command, path, values);
+  const known = COMMAND.safeParse(command);
+
+  if (!known.success) {
+    process.stderr.write(`Unknown command '${command}'.\n\n${USAGE}`);
+
+    return 1;
+  }
+
+  if (known.data === 'serve') {
+    return serveCommand(path);
+  }
+
+  if (path === undefined) {
+    return refuse(`${command} needs a path to a policy.`);
+  }
+
+  return dispatch(known.data, path, values);
 }
 
-/** `record` takes a module rather than a policy, so it branches before any policy file is read. */
-function recordCommand(
-  modulePath: string | undefined,
-  flags: { upstream?: string; token?: string; out?: string; check?: string },
-  failOn: Severity,
-): Promise<number> | number {
-  const options = { out: flags.out, against: flags.check, failOn };
+const COMMAND = z.enum(['check', 'explain', 'test', 'diff', 'serve']);
 
-  if (flags.upstream !== undefined) {
-    return record({ upstream: flags.upstream, token: flags.token }, options);
+type Flags = {
+  contracts?: string;
+  identity?: string;
+  role?: string;
+  tests?: string;
+  base?: string;
+  'base-contracts'?: string;
+  'no-new-access'?: boolean;
+  format?: string;
+  config?: string;
+  'base-config'?: string;
+  'no-trust-boundary-changes'?: boolean;
+  json?: boolean;
+};
+
+function dispatch(
+  command: Exclude<z.infer<typeof COMMAND>, 'serve'>,
+  path: string,
+  flags: Flags,
+): Promise<number> {
+  switch (command) {
+    case 'diff': {
+      return diffCommand(path, flags);
+    }
+
+    case 'test': {
+      return testCommand(path, flags);
+    }
+
+    default: {
+      return run(command, path, flags);
+    }
   }
-
-  if (modulePath === undefined) {
-    return refuse('record needs a module whose default export builds the server, or --upstream <url>.');
-  }
-
-  return record({ module: modulePath }, options);
 }
 
-/** `check` and `explain`: the commands that read a policy file. */
-function policyCommand(
-  command: string,
-  policyPath: string | undefined,
-  flags: { identity?: string; capabilities?: string },
-): number | Promise<number> {
-  if (policyPath === undefined) {
-    return refuse(`${command} needs a path to a policy file.`);
+async function compileAt(path: string, contracts: string | undefined): Promise<CompileResult> {
+  const policy = await loadPolicy(path);
+
+  return compile({ policy, contracts: loadContracts(policy, path, contracts) });
+}
+
+async function run(command: 'check' | 'explain', path: string, flags: Flags): Promise<number> {
+  const result = await compileAt(path, flags.contracts);
+
+  if (command === 'check') {
+    return check(result, flags.json === true);
   }
 
-  // A policy is JSON; `record` writes wrap configs as JSONC.
-  if (policyPath.endsWith('.jsonc')) {
-    return refuse(
-      `${policyPath} is a wrap config. To compare it with its server, run: mcp-contract check ${policyPath}`,
+  if (!result.ok) {
+    printDiagnostics(result.diagnostics);
+
+    return 1;
+  }
+
+  if (flags.role !== undefined) {
+    return explainRole(result.value, flags.role);
+  }
+
+  if (flags.identity === undefined) {
+    return refuse('explain needs --identity <file> (or - for stdin), or --role <role>.');
+  }
+
+  return explainIdentity(result.value, readIdentity(flags.identity));
+}
+
+const EXPECTATIONS = z.object({
+  $schema: z.string().optional(),
+  tests: z.array(
+    z.object({
+      name: z.string().min(1),
+      identity: z.custom<Definition>((value) => PLAIN_OBJECT.safeParse(value).success),
+      expect: z.record(z.string(), z.enum(['allow', 'require-approval', 'deny'])),
+    }),
+  ),
+});
+
+async function testCommand(path: string, flags: Flags): Promise<number> {
+  const result = await compileAt(path, flags.contracts);
+
+  if (!result.ok) {
+    printDiagnostics(result.diagnostics);
+
+    return 1;
+  }
+
+  const suite = readJson(
+    flags.tests ?? join(dirname(path), 'mcp-authz.tests.json'),
+    EXPECTATIONS,
+    'A tests file is {"tests": [{"name", "identity", "expect": {"<server>/<label>": "allow" | "require-approval" | "deny"}}]}.',
+  );
+
+  const results = runPolicyTests(
+    result.value,
+    suite.tests.map((test) => ({
+      name: test.name,
+      identity: identityFrom(test.identity),
+      expect: test.expect,
+    })),
+  );
+
+  const failed = results.filter((outcome) => outcome.failures.length > 0).length;
+
+  process.stdout.write(flags.json === true ? `${JSON.stringify(results, null, 2)}\n` : testReport(results));
+
+  return failed > 0 ? 1 : 0;
+}
+
+function testReport(results: ReadonlyArray<PolicyTestResult>): string {
+  const failed = results.filter((outcome) => outcome.failures.length > 0).length;
+
+  const lines = results.flatMap(({ name, failures }) => [
+    `  ${failures.length === 0 ? '✓' : '✗'} ${name}`,
+    ...failures.map(({ capability, expected, actual }) => {
+      const why =
+        actual.effect === 'deny' ? ` (${[actual.reason, actual.rule].filter(Boolean).join(', rule ')})` : '';
+
+      return `      ${capability}  expected ${expected}, got ${actual.effect}${why}`;
+    }),
+  ]);
+
+  return `${lines.join('\n')}\n\n  ${results.length - failed} passed, ${failed} failed\n`;
+}
+
+const FORMAT = z.enum(['text', 'json', 'markdown', 'sarif']);
+
+async function diffCommand(path: string, flags: Flags): Promise<number> {
+  if (flags.base === undefined) {
+    return refuse('diff needs --base <git ref or policy file>.');
+  }
+
+  const format = FORMAT.safeParse(flags.format ?? 'text');
+
+  if (!format.success) {
+    return refuse('--format is one of text, json, markdown, sarif.');
+  }
+
+  const before = await compileBase(flags.base, path, flags);
+  const after = await compileAt(path, flags.contracts);
+
+  if (!before.ok || !after.ok) {
+    process.stderr.write(
+      `The ${before.ok ? '' : 'base '}policy does not compile, so nothing can be compared.\n`,
+    );
+    printDiagnostics(before.ok ? after.diagnostics : before.diagnostics);
+
+    return 1;
+  }
+
+  const diff = diffPolicy(before.value, after.value);
+
+  if (boundaryGateUnchecked(flags)) {
+    process.stderr.write(
+      '--no-trust-boundary-changes needs --config and --base-config: without both there is no deployment to check.\n',
+    );
+
+    return 1;
+  }
+
+  const deployment = await deploymentChanges(flags);
+
+  process.stdout.write(
+    formatDiff(
+      {
+        diff,
+        before: before.value.provenance,
+        after: after.value.provenance,
+        policyPath: path,
+        noNewAccess: flags['no-new-access'] === true,
+        deployment,
+      },
+      format.data,
+    ),
+  );
+
+  return gateFails(flags, diff, deployment) ? 1 : 0;
+}
+
+/** Whether the trust-boundary gate was asked for without two deployments to compare: it would pass unchecked. */
+function boundaryGateUnchecked(flags: Flags): boolean {
+  return (
+    flags['no-trust-boundary-changes'] === true &&
+    (flags.config === undefined || flags['base-config'] === undefined)
+  );
+}
+
+/** Whether a gate the caller asked for fails: new access, or a moved trust boundary. */
+function gateFails(flags: Flags, diff: AccessDiff, deployment: ReadonlyArray<DeploymentChange>): boolean {
+  const newAccess = flags['no-new-access'] === true && introducesAccess(diff);
+
+  const movedBoundary =
+    flags['no-trust-boundary-changes'] === true && deployment.some((change) => change.trustBoundary);
+
+  return newAccess || movedBoundary;
+}
+
+async function deploymentChanges(flags: Flags): Promise<Array<DeploymentChange>> {
+  if (flags.config === undefined && flags['base-config'] === undefined) {
+    return [];
+  }
+
+  if (flags.config === undefined || flags['base-config'] === undefined) {
+    throw new Error('Comparing deployments needs both --config and --base-config.');
+  }
+
+  const [before, after] = [await loadConfig(flags['base-config']), await loadConfig(flags.config)];
+
+  return diffDeployment(before, after);
+}
+
+/** The base as a file, or this policy and its contracts as they were at a git ref. */
+async function compileBase(base: string, path: string, flags: Flags): Promise<CompileResult> {
+  if (existsSync(base)) {
+    return compileAt(base, flags['base-contracts']);
+  }
+
+  if (!/\.jsonc?$/u.test(path)) {
+    throw new Error(
+      `diff --base <ref> reads a .json or .jsonc policy from git; for a module, pass --base a file. ${base} is not a file either.`,
     );
   }
 
-  const policy = definePolicy(readJson(policyPath, POLICY_SPEC, 'Policy must be an object.'));
+  const checkout = mkdtempSync(join(tmpdir(), 'mcp-authz-base-'));
+  const policyFile = join(checkout, basename(path));
 
-  const run = (capabilities: ReadonlyMap<string, string> | undefined): number =>
-    answer(command, policy, { identity: flags.identity, capabilities });
+  writeFileSync(policyFile, gitShow(base, path));
 
-  if (flags.capabilities === undefined) {
-    return run(undefined);
+  const contracts = join(checkout, 'contracts');
+  const contractsAt = flags.contracts ?? join(dirname(path), 'contracts');
+
+  mkdirSync(contracts);
+
+  for (const server of (await loadPolicy(policyFile)).servers.keys()) {
+    const file = join(contractsAt, `${server}.schema.json`);
+
+    // A contract the base never had is the compiler's to report.
+    if (existsAt(base, file)) {
+      writeFileSync(join(contracts, `${server}.schema.json`), gitShow(base, file));
+    }
   }
 
-  // `record` writes a module, so reading only JSON here left the documented loop
-  // open: you could generate a map and then not check it. A .json path stays
-  // synchronous, which is what every other command is.
-  if (flags.capabilities.endsWith('.json')) {
-    return run(readJson(flags.capabilities, CAPABILITIES, capabilitiesProblem(flags.capabilities)));
-  }
-
-  return importCapabilities(flags.capabilities).then(run);
+  return compileAt(policyFile, contracts);
 }
 
-type Policy = ReturnType<typeof definePolicy>;
+function gitShow(ref: string, file: string): string {
+  try {
+    return execFileSync('git', ['show', `${ref}:./${basename(file)}`], {
+      cwd: dirname(resolve(file)),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw new Error(`Could not read ${file} at ${ref}: is it a git ref, and did the file exist there?`);
+  }
+}
 
-function answer(
-  command: string,
-  policy: Policy,
-  {
-    identity,
-    capabilities,
-  }: { identity: string | undefined; capabilities: ReadonlyMap<string, string> | undefined },
-): number {
-  if (command === 'check') {
-    return check(policy, capabilities);
+function existsAt(ref: string, file: string): boolean {
+  try {
+    gitShow(ref, file);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const CONFIG_NAMES = ['ts', 'mts', 'js', 'mjs', 'json'].map((extension) => `mcp-authz.config.${extension}`);
+
+/** The config at `path`, or the first mcp-authz.config.* in the current directory. */
+export function findConfig(path: string | undefined): string {
+  const found = path ?? CONFIG_NAMES.find((name) => existsSync(name));
+
+  if (found === undefined) {
+    throw new Error(`No deployment config: name one, or add ${CONFIG_NAMES.join(', ')} here.`);
   }
 
-  if (command === 'explain') {
-    if (identity === undefined) {
-      return refuse('explain needs --identity <file>, or - for stdin.');
-    }
+  return found;
+}
 
-    return explain(policy, readIdentity(identity), capabilities);
+/** A JSON config, or a module whose default export is `defineConfig({...})`. A module runs: load only one you trust. */
+export async function loadConfig(path: string): Promise<DeploymentConfig> {
+  const parsed = DEPLOYMENT_CONFIG.safeParse(
+    path.endsWith('.json') ? JSON.parse(readFileSync(path, 'utf8')) : await configModule(path),
+  );
+
+  if (!parsed.success) {
+    throw new Error(`${path} is not a deployment config:\n${z.prettifyError(parsed.error)}`);
   }
 
-  process.stderr.write(`Unknown command '${command}'.\n\n${USAGE}`);
+  return parsed.data;
+}
 
-  return 1;
+async function configModule(path: string) {
+  const loaded = POLICY_MODULE.safeParse(await import(pathToFileURL(resolve(path)).href));
+
+  if (!loaded.success) {
+    throw new Error(`${path} must default-export defineConfig({...}).`);
+  }
+
+  return loaded.data.default;
+}
+
+async function serveCommand(path: string | undefined): Promise<number> {
+  const at = findConfig(path);
+  const config = await loadConfig(at);
+  const base = dirname(at);
+
+  const result = await compileAt(
+    join(base, config.policy ?? 'mcp-authz.policy.json'),
+    join(base, config.contracts ?? 'contracts'),
+  );
+
+  printDiagnostics(result.diagnostics);
+
+  if (!result.ok) {
+    return 1;
+  }
+
+  const handler = await fromConfig({
+    config,
+    compiled: result.value,
+    env: process.env,
+    onWarnings: printDiagnostics,
+  });
+
+  // An optional peer: check, test and diff never need it, so only serve loads it.
+  const { listenMcp } = await import('./node').catch((error: unknown) => {
+    throw new Error('serve needs @modelcontextprotocol/node: npm install @modelcontextprotocol/node', {
+      cause: error,
+    });
+  });
+
+  await listenMcp(handler, {
+    port: config.port ?? 8000,
+    name: 'mcp-authz',
+    info: { bundle: result.value.provenance.bundleDigest, servers: Object.keys(config.servers).join(', ') },
+  });
+
+  return 0;
 }
 
 function refuse(message: string): number {
@@ -175,287 +483,257 @@ function refuse(message: string): number {
   return 1;
 }
 
-/** Read the map out of a module `record` produced, or one written by hand. */
-async function importCapabilities(path: string): Promise<ReadonlyMap<string, string>> {
-  const loaded = CAPABILITIES_MODULE.parse(await import(pathToFileURL(resolve(path)).href));
-  const map = CAPABILITIES.safeParse(loaded.PERMISSIONS ?? loaded.default);
-
-  if (!map.success) {
-    throw new Error(`${path} must export PERMISSIONS, or default, mapping each capability to a permission.`);
-  }
-
-  return map.data;
-}
-
-function capabilitiesProblem(path: string): string {
-  return `${path} must map each capability to a permission.`;
-}
-
-/**
- * An object, checked with z.record but kept as it is: z.record's copy drops a
- * key named __proto__, and a capability or tool by that name would vanish.
- */
-const PLAIN_OBJECT = z.record(z.string(), z.unknown());
-
-const OBJECT = z.custom<Definition>((value) => PLAIN_OBJECT.safeParse(value).success);
-
-const CAPABILITIES = OBJECT.transform((object) => new Map(Object.entries(object))).pipe(
-  z.map(z.string(), z.string()),
-);
-
-const CAPABILITIES_MODULE = z.object({
-  PERMISSIONS: z.unknown().optional(),
-  default: z.unknown().optional(),
-});
-
 // definePolicy checks every field itself, with messages that name the field, so this only names the type.
 const POLICY_SPEC = z.custom<PolicySpec>();
 
-/**
- * Read the capabilities off a connector and write the map to start from.
- *
- * `mcp-authz/testing` is imported lazily, so the other commands do not load an
- * MCP client to read a JSON file.
- */
-type RecordSource = { module: string } | { upstream: string; token?: string };
-
-type ServerFactory = Parameters<typeof Testing.recordCapabilities>[0];
-
-// The factory is only checked to be callable: recordCapabilities finds out what it builds.
-const CONNECTOR_MODULE = z.object({
-  default: z.custom<ServerFactory>((value) => z.function().safeParse(value).success),
-});
-
-async function record(
-  source: RecordSource,
-  { out, against, failOn }: { out: string | undefined; against: string | undefined; failOn: Severity },
-): Promise<number> {
-  const toolkit = await import('./testing');
-
-  let capabilities;
-
-  if ('upstream' in source) {
-    // Only a URL and a credential: the case the library has always told people
-    // to solve with a gateway. Reading it is not enforcing it.
-    capabilities = await toolkit.recordUpstream(source.upstream, { bearer: source.token });
-  } else {
-    const loaded = CONNECTOR_MODULE.safeParse(await import(pathToFileURL(resolve(source.module)).href));
-
-    if (!loaded.success) {
-      return refuse(`${source.module} must default-export a function that builds the server.`);
-    }
-
-    capabilities = await toolkit.recordCapabilities(loaded.data.default);
-  }
-
-  if (against !== undefined) {
-    return drift(capabilities, against, failOn);
-  }
-
-  const generated = toolkit.toPermissionsModule(capabilities);
-
-  if (out !== undefined) {
-    writeFileSync(out, generated);
-  } else {
-    process.stdout.write(generated);
-  }
-
-  return 0;
+/** A definePolicy() result: a function carrying the document it was made from. */
+function isPolicy(value: unknown): value is Policy {
+  return typeof value === 'function' && 'document' in value && 'analysis' in value;
 }
 
-/**
- * Compare what the server has now against the map somebody committed.
- *
- * The snapshot story needs a test runner, and the upstream path has none — this
- * is what lets a URL-only server be watched from CI at all.
- */
-async function drift(
-  live: { names: Array<string>; definitions: Record<string, Definition> },
-  path: string,
-  failOn: Severity,
-): Promise<number> {
-  const loaded = RECORDED_MODULE.safeParse(await import(pathToFileURL(resolve(path)).href));
+const POLICY_MODULE = z.object({ default: z.unknown() });
+
+/** A JSON or JSONC document, or a module whose default export is one, or a definePolicy() result. */
+export async function loadPolicy(path: string): Promise<Policy> {
+  if (/\.jsonc?$/u.test(path)) {
+    return definePolicy(POLICY_SPEC.parse(parseJsonc(readFileSync(path, 'utf8'))));
+  }
+
+  const loaded = POLICY_MODULE.safeParse(await import(pathToFileURL(resolve(path)).href));
 
   if (!loaded.success) {
-    throw new Error(`${path} must export PERMISSIONS and DEFINITIONS the way record writes them.`);
+    throw new Error(`${path} must default-export a policy document or a definePolicy() result.`);
   }
 
-  const priced = [...(loaded.data.PERMISSIONS?.keys() ?? [])];
-  const recorded = loaded.data.DEFINITIONS ?? new Map<string, Definition>();
+  const exported = loaded.data.default;
 
-  const findings: Array<Finding> = [
-    ...live.names.flatMap((name) =>
-      priced.includes(name)
-        ? []
-        : [
-            finding({
-              severity: 'additive',
-              change: 'added',
-              subject: name,
-              meaning: 'never priced, so nobody decided who may reach it',
-            }),
-          ],
-    ),
-    ...priced.flatMap((name) =>
-      live.names.includes(name)
-        ? []
-        : [
-            finding({
-              severity: 'breaking',
-              change: 'removed',
-              subject: name,
-              meaning: 'priced here, but the server no longer offers it',
-            }),
-          ],
-    ),
-    // The proxy refuses to boot without a definition for every priced
-    // capability, so a record with a gap is a failure here too, not a pass that
-    // checked less than it says.
-    ...missingDefinitions(
-      priced.filter((name) => live.names.includes(name)),
-      recorded,
-    ).map((name) =>
-      finding({
-        severity: 'dangerous',
-        change: 'missing',
-        subject: name,
-        meaning: 'priced, but DEFINITIONS has no record of it, so a change would go unseen',
-      }),
-    ),
-    ...live.names.flatMap((name) =>
-      priced.includes(name)
-        ? changes(
-            name,
-            { recorded: recorded.get(name), live: live.definitions[name] ?? {} },
-            'hidden by createMcpProxy',
-          )
-        : [],
-    ),
-    ...changes(
-      'server instructions',
-      { recorded: recorded.get(INSTRUCTIONS) ?? {}, live: live.definitions[INSTRUCTIONS] ?? {} },
-      'removed by createMcpProxy',
-    ),
-  ];
-
-  if (findings.length === 0) {
-    process.stdout.write(`${live.names.length} capabilities, unchanged since ${path}\n`);
-
-    return 0;
-  }
-
-  const { text, failed } = report('The server no longer matches the recorded capabilities', findings, {
-    failOn,
-    next: ['Re-record when the change is expected, and review the diff.'],
-  });
-
-  process.stdout.write(text);
-
-  return failed ? 1 : 0;
+  return isPolicy(exported) ? exported : definePolicy(POLICY_SPEC.parse(exported));
 }
 
-const RECORDED_MODULE = z.object({
-  PERMISSIONS: CAPABILITIES.optional(),
-  DEFINITIONS: OBJECT.transform((object) => new Map(Object.entries(object)))
-    .pipe(z.map(z.string(), OBJECT))
-    .optional(),
-});
+/** Each priced server's record, from `<dir>/<server>.schema.json`. A missing one is the compiler's to report. */
+export function loadContracts(policy: Policy, policyPath: string, dir: string | undefined): Contracts {
+  const base = dir ?? join(dirname(policyPath), 'contracts');
 
-function check(policy: Policy, capabilities: ReadonlyMap<string, string> | undefined): number {
-  const lines = [
-    `${policy.roles.size} role${policy.roles.size === 1 ? '' : 's'}`,
-    `${policy.permissions.length} permission${policy.permissions.length === 1 ? '' : 's'}`,
-  ];
+  return Object.fromEntries(
+    [...policy.servers.keys()].flatMap((server): Array<[string, Contract]> => {
+      const file = join(base, `${server}.schema.json`);
 
-  if (capabilities) {
-    lines.push(`${capabilities.size} capabilities`);
+      return existsSync(file) ? [[server, recordAt(file)]] : [];
+    }),
+  );
+}
+
+function check(result: Awaited<ReturnType<typeof compile>>, json: boolean): number {
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify(
+        result.ok
+          ? {
+              ok: true,
+              provenance: result.value.provenance,
+              matrix: result.value.matrix(),
+              tokens: result.value.tokens(),
+              diagnostics: result.diagnostics,
+            }
+          : { ok: false, diagnostics: result.diagnostics },
+        null,
+        2,
+      )}\n`,
+    );
+
+    return result.ok ? 0 : 1;
   }
 
-  for (const line of lines) {
-    process.stdout.write(`  ok  ${line}\n`);
-  }
-
-  if (!capabilities) {
-    process.stdout.write('\nPass --capabilities to reconcile the policy against the tools that use it.\n');
-
-    return 0;
-  }
-
-  // The same call the server makes at boot, so the two cannot disagree.
-  const { error, warning } = reconcile(policy.roles, capabilities);
-
-  if (warning !== undefined) {
-    process.stdout.write(`\n${warning}\n`);
-  }
-
-  if (error !== undefined) {
-    process.stderr.write(`\n${error}\n`);
+  if (!result.ok) {
+    printDiagnostics(result.diagnostics);
 
     return 1;
   }
 
+  const compiled = result.value;
+  const { policy, provenance } = compiled;
+
+  const capabilities = [...compiled.servers.values()].reduce(
+    (sum, server) => sum + server.capabilities.size,
+    0,
+  );
+
+  process.stdout.write(
+    `  ok  ${plural(policy.roles.size, 'role')}, ${plural(policy.permissions.length, 'permission')}, ` +
+      `${plural(compiled.servers.size, 'server')}, ${plural(capabilities, 'capability', 'capabilities')}\n`,
+  );
+  process.stdout.write(`  bundle  ${provenance.bundleDigest}\n`);
+
+  const rows = compiled.matrix();
+
+  if (rows.length > 0) {
+    process.stdout.write('\nWho reaches what\n');
+    process.stdout.write(
+      table(
+        rows.map((row) => [
+          row.role,
+          row.server,
+          row.label,
+          row.permission,
+          row.effect === 'allow' ? '' : 'needs approval',
+        ]),
+      ),
+    );
+  }
+
+  const tokens = compiled.tokens();
+
+  if (tokens.length > 0) {
+    process.stdout.write("\nWhat each role puts in the model's context\n");
+    process.stdout.write(
+      table(tokens.map((row) => [row.role, row.server, plural(row.tools, 'tool'), `~${row.tokens} tokens`])),
+    );
+  }
+
+  printDiagnostics(result.diagnostics);
+
   return 0;
 }
 
-function explain(
-  policy: Policy,
-  identity: Identity,
-  capabilities: ReadonlyMap<string, string> | undefined,
-): number {
-  const { principal, matched, deniedBy } = policy.explain(identity);
-  process.stdout.write(`${identity.email ?? identity.sub}\n\n`);
+const HEADINGS = { error: 'Errors', warning: 'Warnings', note: 'Notes' } as const;
 
-  process.stdout.write('Matched rules\n');
+function printDiagnostics(diagnostics: ReadonlyArray<Diagnostic>): void {
+  for (const severity of ['error', 'warning', 'note'] as const) {
+    const found = diagnostics.filter((diagnostic) => diagnostic.severity === severity);
+
+    if (found.length === 0) {
+      continue;
+    }
+
+    const stream = severity === 'error' ? process.stderr : process.stdout;
+
+    stream.write(`\n${HEADINGS[severity]}\n`);
+
+    for (const diagnostic of found) {
+      stream.write(`  ${diagnostic.code}  ${diagnostic.message}\n`);
+    }
+  }
+}
+
+function explainRole(compiled: CompiledPolicy, role: string): number {
+  if (!compiled.policy.roles.has(role)) {
+    return refuse(`There is no role '${role}'. Roles: ${[...compiled.policy.roles.keys()].join(', ')}.`);
+  }
+
+  const rows = compiled.matrix().filter((row) => row.role === role);
+
+  process.stdout.write(`${role}\n\nPermissions\n  ${list([...(compiled.policy.roles.get(role) ?? [])])}\n`);
+  process.stdout.write('\nCapabilities\n');
+  process.stdout.write(
+    rows.length > 0
+      ? table(
+          rows.map((row) => [
+            row.server,
+            row.label,
+            row.permission,
+            row.effect === 'allow' ? '' : 'needs approval',
+          ]),
+        )
+      : '  none\n',
+  );
+
+  const holders = compiled.policy.document.rules.filter((rule) => rule.role.includes(role));
+
+  process.stdout.write(
+    `\nGiven by\n  ${list(holders.map((rule) => `${rule.id}  ${describe(rule.match)}`))}\n`,
+  );
+
+  return 0;
+}
+
+function explainIdentity(compiled: CompiledPolicy, identity: Identity): number {
+  const { principal, matched, deniedBy, boundedBy = [] } = compiled.policy.explain(identity);
+
+  process.stdout.write(`${identity.email ?? identity.sub}\n\nMatched rules\n`);
 
   if (matched.length === 0) {
     process.stdout.write('  none, so this caller holds nothing\n');
   }
 
   for (const rule of matched) {
-    const verdict = rule.deny ? 'DENY' : rule.roles.join(', ');
-    process.stdout.write(`  rule ${rule.index}  ${describe(rule)} -> ${verdict}\n`);
+    process.stdout.write(
+      `  ${rule.id}  ${describe(rule.match)} -> ${rule.deny ? 'DENY' : rule.roles.join(', ')}\n`,
+    );
   }
 
   if (deniedBy) {
-    process.stdout.write(`\nRule ${deniedBy.index} denies, which empties the grant whatever else matched.\n`);
+    process.stdout.write(`\nRule ${deniedBy.id} denies, which empties the grant whatever else matched.\n`);
+  }
+
+  for (const boundary of boundedBy) {
+    process.stdout.write(`\nBoundary ${boundary.id} caps the grant to: ${list(boundary.allow)}\n`);
   }
 
   process.stdout.write(`\nEffective roles\n  ${list(principal.roles)}\n`);
   const permissions = principal.permissions.map((p) => (p === '*' ? '* (every permission)' : p));
   process.stdout.write(`\nPermissions\n  ${list(permissions)}\n`);
 
-  if (capabilities) {
-    const usable = [...capabilities].flatMap(([capability, permission]) =>
-      principal.can(permission) ? [capability] : [],
-    );
+  const decisions = [...compiled.servers.values()].flatMap((server) =>
+    [...server.capabilities.values()].map((capability) => {
+      const decision = compiled.decide(identity, server.name, capability.label);
 
-    process.stdout.write(`\nCapabilities\n  ${list(usable)}\n`);
+      return [
+        server.name,
+        capability.label,
+        decision.effect === 'deny' ? `deny (${decision.reason})` : decision.effect,
+      ];
+    }),
+  );
+
+  if (decisions.length > 0) {
+    process.stdout.write('\nCapabilities\n');
+    process.stdout.write(table(decisions));
   }
 
   return 0;
 }
 
 /** Every field of a match, so a rule that matched on two things reads as two. */
-function describe(rule: MatchedRule): string {
-  const { claim = {}, ...fields } = rule.match;
+function describe(match: MatchedRule['match']): string {
+  const { claim = {}, ...fields } = match;
 
-  // Keyed by field, so the parts come out in the order the rule names them.
-  const parts = new Map<string, Array<string>>([
-    ...Object.entries(fields).map(([field, value]): [string, Array<string>] => [
-      field,
-      [`${field}=${value}`],
-    ]),
-    ['claim', Object.entries(claim).map(([path, want]) => `${path}=${want}`)],
-  ]);
-
-  const described = Object.keys(rule.match).flatMap((field) => parts.get(field) ?? []);
+  const described = [
+    ...Object.entries(fields).map(([field, value]) => `${field}=${value}`),
+    ...Object.entries(claim).map(([path, want]) => `${path}=${want}`),
+  ];
 
   return described.length > 0 ? described.join(' and ') : 'every caller';
+}
+
+function table(rows: ReadonlyArray<ReadonlyArray<string>>): string {
+  const widths = rows.reduce<Array<number>>(
+    (max, row) => row.map((cell, index) => Math.max(max[index] ?? 0, cell.length)),
+    [],
+  );
+
+  return rows
+    .map(
+      (row) =>
+        `  ${row
+          .map((cell, index) => cell.padEnd(widths[index] ?? 0))
+          .join('  ')
+          .trimEnd()}\n`,
+    )
+    .join('');
+}
+
+function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`;
 }
 
 function list(values: ReadonlyArray<string>): string {
   return values.length > 0 ? values.join('\n  ') : 'none';
 }
+
+/** An object, checked with z.record but kept as it is: z.record's copy drops a key named __proto__. */
+const PLAIN_OBJECT = z.record(z.string(), z.unknown());
+
+const OBJECT = z.custom<Definition>((value) => PLAIN_OBJECT.safeParse(value).success);
 
 // Anything else reads as absent, as a missing claim would.
 const NOTHING = z.unknown().transform(() => undefined);
@@ -471,6 +749,9 @@ const TOKEN = z.object({
   email_verified: z.unknown().optional(),
   domain: TEXT,
   hd: TEXT,
+  client: TEXT,
+  client_id: TEXT,
+  azp: TEXT,
   claims: z.union([OBJECT, NOTHING]).optional(),
 });
 
@@ -480,8 +761,11 @@ const TOKEN = z.object({
  * This mirrors what the verifier produces, for a caller who has not been
  * verified: `explain` answers a what-if, so it trusts the file it was handed.
  */
-function readIdentity(path: string): Identity {
-  const payload = readJson(path, OBJECT, 'Identity must be an object.');
+export function readIdentity(path: string): Identity {
+  return identityFrom(readJson(path, OBJECT, 'Identity must be an object.'));
+}
+
+export function identityFrom(payload: Definition): Identity {
   const token = TOKEN.parse(payload);
   const issuer = token.issuer ?? token.iss;
 
@@ -489,14 +773,24 @@ function readIdentity(path: string): Identity {
     throw new Error("Identity needs an issuer ('iss') and a subject ('sub').");
   }
 
-  return {
+  const identity: Identity = {
     issuer,
     sub: token.sub,
-    email: token.email,
     emailVerified: token.emailVerified === true || token.email_verified === true,
-    domain: token.domain ?? token.hd,
     claims: VERIFIED_CLAIMS.parse(token.claims ?? payload),
   };
+
+  // As the verifier reads a client: client_id, else azp.
+  const optional = {
+    email: token.email,
+    domain: token.domain ?? token.hd,
+    client: token.client ?? token.client_id ?? token.azp,
+  };
+
+  return Object.assign(
+    identity,
+    Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined)),
+  );
 }
 
 function readJson<T>(path: string, schema: z.ZodType<T>, problem: string): T {

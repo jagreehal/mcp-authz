@@ -78,7 +78,12 @@ names.
 
 ### The record is mandatory
 
-The schema file beside the config is the record (`x-mcp-contract-tools`).
+The schema file beside the config is the record (`x-mcp-contract-tools`). It
+holds each definition keyed by label: the bare tool name, `prompt:<name>`,
+`resource:<name>` (resource templates included), plus `server:instructions`
+and `server:package`. Prompts and resources are recorded as well as tools, so
+mcp-authz can compile a policy that prices them against the same record
+(`mcp-authz check policy.json` reads `contracts/<server>.schema.json`).
 `wrap <file>` and `check` refuse to start if it is missing, unreadable
 or malformed, or if `allow`/`deny` names a tool it does not record.
 `approve` replaces a missing record; with nothing to compare against,

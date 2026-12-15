@@ -1,0 +1,434 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "unknown top-level field",
+      "policy": {
+        "roles": {},
+        "rules": [],
+        "default": "allow"
+      },
+      "errorIncludes": "unknown field 'default'"
+    },
+    {
+      "name": "rule names an unknown role",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "raeder"
+          }
+        ]
+      },
+      "errorIncludes": "names role 'raeder'"
+    },
+    {
+      "name": "rule grants nothing",
+      "policy": {
+        "roles": {},
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            }
+          }
+        ]
+      },
+      "errorIncludes": "grants nothing"
+    },
+    {
+      "name": "match value has the wrong type",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": 42
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "match 'domain'"
+    },
+    {
+      "name": "wildcard is mixed with redundant permissions",
+      "policy": {
+        "roles": {
+          "admin": ["*", "cases:read"]
+        },
+        "rules": [
+          {
+            "role": "admin"
+          }
+        ]
+      },
+      "errorIncludes": "must not list redundant permissions"
+    },
+    {
+      "name": "role permission is absent from the catalogue",
+      "policy": {
+        "permissions": ["cases:read"],
+        "roles": {
+          "editor": ["cases:write"]
+        },
+        "rules": [
+          {
+            "role": "editor"
+          }
+        ]
+      },
+      "errorIncludes": "absent from the permission catalogue"
+    },
+    {
+      "name": "catalogue contains wildcard",
+      "policy": {
+        "permissions": ["*"],
+        "roles": {
+          "admin": ["*"]
+        },
+        "rules": [
+          {
+            "role": "admin"
+          }
+        ]
+      },
+      "errorIncludes": "concrete permissions"
+    },
+    {
+      "name": "a document version other than 1",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "version": 2
+      },
+      "errorIncludes": "Policy 'version' must be 1"
+    },
+    {
+      "name": "two rules with one id",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "id": "x",
+            "match": {},
+            "role": "reader"
+          },
+          {
+            "id": "x",
+            "match": {},
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule id 'x' is used twice"
+    },
+    {
+      "name": "an email without an @",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "email": "alice"
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "match 'email' must be an address with an '@'"
+    },
+    {
+      "name": "a server name with a double underscore",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "a__b": {}
+        }
+      },
+      "errorIncludes": "Policy server 'a__b' must be letters and digits, joined by single '-' or '_'."
+    },
+    {
+      "name": "a server field that is not a capability kind",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "actions": {}
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' has unknown field 'actions'."
+    },
+    {
+      "name": "a price of true",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": true
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] } }."
+    },
+    {
+      "name": "a price of every permission",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "*"
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must name a permission, not '*'."
+    },
+    {
+      "name": "a price no role grants",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": "cases:admin"
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' requires 'cases:admin', but no role grants it."
+    },
+    {
+      "name": "a price outside the catalogue",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "permissions": ["cases:read"],
+        "servers": {
+          "cases": {
+            "prompts": {
+              "triage": "cases:write"
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' prompts 'triage' requires 'cases:write', but it is absent from the permission catalogue."
+    },
+    {
+      "name": "an approval other than always",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "approval": "sometimes"
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] } }."
+    },
+    {
+      "name": "a boundary allows what nobody can hold",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader"
+          }
+        ],
+        "boundaries": [
+          {
+            "match": {
+              "client": "bot"
+            },
+            "allow": ["cases:delete"]
+          }
+        ]
+      },
+      "errorIncludes": "Policy boundary 0 allows 'cases:delete', but no role grants it."
+    },
+    {
+      "name": "a boundary shares an id with a rule",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "id": "bot",
+            "role": "reader"
+          }
+        ],
+        "boundaries": [
+          {
+            "id": "bot",
+            "match": {
+              "client": "bot"
+            },
+            "allow": ["cases:read"]
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule or boundary id 'bot' is used twice"
+    },
+    {
+      "name": "an approval condition on a resource",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "resources": {
+              "all": {
+                "permission": "cases:read",
+                "approval": {
+                  "when": [
+                    {
+                      "argument": "x",
+                      "equals": 1
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "resources 'all' has approval conditions"
+    },
+    {
+      "name": "an approval condition with two comparisons",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "refund": {
+                "permission": "cases:read",
+                "approval": {
+                  "when": [
+                    {
+                      "argument": "amount",
+                      "above": 1,
+                      "below": 9
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "tools 'refund' must be a permission, false, or"
+    }
+  ]
+}

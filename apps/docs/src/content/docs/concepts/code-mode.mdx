@@ -10,9 +10,11 @@ that calls your other tools. It saves context and round trips. It also
 raises a risk: if the script can call any tool, then anyone allowed to call
 `execute` can reach everything.
 
-mcp-authz needs no code-mode feature to prevent this. Put the code-mode layer
-**on top of the server built for one caller**. That way every call the script
-makes goes through the same gate as a direct call.
+In front of servers you did not write, the proxy has code mode built in: see
+[Code mode](/mcp-authz/typescript/code-mode/) under TypeScript. For a server
+you wrote, mcp-authz needs no code-mode feature to prevent this. Put the
+code-mode layer **on top of the server built for one caller**. That way every
+call the script makes goes through the same gate as a direct call.
 
 ```ts
 const tools = server(definitions, { name: 'acme', version: '1.0.0', onAudit, onApproval });

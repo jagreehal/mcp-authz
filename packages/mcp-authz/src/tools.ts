@@ -101,6 +101,8 @@ export type AuditEvent = {
   phase: 'attempt' | 'success' | 'failure' | 'refused';
   /** Who approved it, when the capability asked for a second person. */
   approvedBy?: string;
+  /** The compiled policy bundle that decided, when the call went through one (the proxy). */
+  bundle?: string;
   at: string;
   durationMs?: number;
   error?: string;
@@ -373,18 +375,48 @@ async function approval(request: {
   timeoutMs: number;
   refuse: (reason: string, by?: string) => Promise<never>;
 }): Promise<string> {
-  const decision = await decideWithin(request.ask, request.timeoutMs);
+  const answer = await askApproval(request.ask, request.timeoutMs);
+
+  return answer.approved ? answer.by : request.refuse(answer.reason, answer.by);
+}
+
+/**
+ * How long a person has to answer before silence is a no: under the 60s idle
+ * timeout most proxies ship with, so the refusal reaches the client.
+ */
+export const APPROVAL_TIMEOUT_MS = 45_000;
+
+/** What asking a person came to: who said yes, or why it is a no. */
+export type ApprovalAnswer =
+  { approved: true; by: string } | { approved: false; reason: string; by?: string };
+
+/**
+ * Ask, within a deadline, and read the answer strictly: a sink that throws, a
+ * late answer, and a yes that names nobody are all a no. Shared by embed mode
+ * and the proxy, so a person's yes means the same thing in both.
+ */
+export async function askApproval(
+  ask: () => ApprovalDecision | Promise<ApprovalDecision>,
+  timeoutMs: number,
+): Promise<ApprovalAnswer> {
+  const decision = await decideWithin(ask, timeoutMs);
 
   if (!decision.approved) {
-    return request.refuse(decision.reason ?? 'refused', decision.by);
+    const refused: ApprovalAnswer = { approved: false, reason: decision.reason ?? 'refused' };
+
+    if (decision.by !== undefined) {
+      refused.by = decision.by;
+    }
+
+    return refused;
   }
 
   // The type requires `by`, but a sink written in plain JS can still omit it.
-  if (!namedApprover.safeParse(decision.by).success) {
-    return request.refuse('approval did not name who gave it');
-  }
+  const by = namedApprover.safeParse(decision.by);
 
-  return decision.by;
+  return by.success
+    ? { approved: true, by: by.data }
+    : { approved: false, reason: 'approval did not name who gave it' };
 }
 
 async function deliverTerminalAudit(
@@ -698,7 +730,7 @@ function buildServer<P extends string, C>(
       onAuditError,
       onApproval,
       emitter,
-      approvalTimeoutMs = 45_000,
+      approvalTimeoutMs = APPROVAL_TIMEOUT_MS,
       mcp: mcpOptions = {},
       ...serverInfo
     } = options;

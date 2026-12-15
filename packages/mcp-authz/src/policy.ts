@@ -1,9 +1,23 @@
 import { z } from 'zod';
+import { MATCH_FIELDS, projectIdentity } from './atoms';
+import type { Match } from './atoms';
+import { deepFreeze, documentOf } from './document';
+import type { PolicyDocument } from './document';
+import { compileRules } from './evaluate';
+import type { ParsedBoundary, ParsedRule, PolicyAnalysis } from './evaluate';
 import type { Identity } from './identity';
+import { EMAIL } from './policy-schema';
+import { parseServers } from './prices';
+import type { Grantable, ServerPrices, ServerSpec } from './prices';
+import { anArray, anObject, nonEmpty, rejectUnknownFields } from './shapes';
 
 // The input to every policy, re-exported so `mcp-authz/policy` is usable
 // without reaching back into the MCP half of the package.
 export type { Identity } from './identity';
+export type { Atom, Match } from './atoms';
+export type { PolicyDocument } from './document';
+export type { CompiledBoundary, CompiledRule, Evaluated, PolicyAnalysis } from './evaluate';
+export type { CapabilityEntry, CapabilityKind, Price, ServerPrices, ServerSpec } from './prices';
 
 /**
  * Permissions are the authorization primitive. Roles are only a convenient name
@@ -26,22 +40,13 @@ export type Principal<P extends string = string> = {
   can: (permission: P) => boolean;
 };
 
-/** Everything a rule can match on. All present fields must match. */
-export type Match = {
-  issuer?: string;
-  sub?: string;
-  email?: string;
-  domain?: string;
-  /**
-   * A claim name, or a dotted path into a nested one (`org.id`). A namespaced
-   * name containing dots is matched literally first, so Auth0's
-   * `https://acme.com/groups` works as written. A scalar claim must equal the
-   * value; an array claim must contain it, which is how group lists match.
-   */
-  claim?: Record<string, string>;
-};
-
 export type Rule<R extends string = string> = {
+  /**
+   * Names the rule in explanations, audit and `diff`. Defaults to its place
+   * in the list, `rules[2]`, which moves when rules are reordered; give
+   * one to any rule a person will ask about.
+   */
+  id?: string;
   /** Omit to match every authenticated caller. */
   match?: Match;
   role?: R | ReadonlyArray<R>;
@@ -49,7 +54,23 @@ export type Rule<R extends string = string> = {
   deny?: boolean;
 };
 
+/**
+ * A ceiling: whoever it matches keeps only the permissions in `allow`, whatever
+ * their roles grant. It never grants anything. Several that match all apply.
+ * Keyed on `client`, it caps what one agent can do on anyone's behalf.
+ */
+export type Boundary<P extends string = string> = {
+  /** Names the boundary in explanations and decisions. Defaults to `boundaries[i]`. */
+  id?: string;
+  match: Match;
+  allow: ReadonlyArray<P>;
+};
+
 export type PolicySpec = {
+  /** Lets a JSON policy name its schema for an editor. Ignored. */
+  $schema?: string;
+  /** The document format. Only 1 exists. */
+  version?: number;
   /**
    * Optional source-of-truth permission catalogue. Required for a policy whose
    * roles grant only `*`; otherwise TypeScript has no literal names to infer.
@@ -57,10 +78,15 @@ export type PolicySpec = {
   permissions?: ReadonlyArray<string>;
   roles: Record<string, ReadonlyArray<string>>;
   rules: ReadonlyArray<Rule>;
+  /** What each capability of each upstream server costs. Used by the proxy, `check` and `diff`. */
+  servers?: Readonly<Record<string, ServerSpec>>;
+  /** Ceilings on what the identities they match can do. */
+  boundaries?: ReadonlyArray<Boundary>;
 };
 
 /** One rule that matched, pointed back at the line an administrator edits. */
 export type MatchedRule = {
+  id: string;
   /** Index into the policy's own `rules` array. */
   index: number;
   match: Match;
@@ -82,6 +108,8 @@ export type Explanation<P extends string = string> = {
   matched: Array<MatchedRule>;
   /** The deny that emptied the grant, when one did. */
   deniedBy?: MatchedRule;
+  /** The boundaries that capped the grant, when any matched. */
+  boundedBy?: Array<{ id: string; index: number; allow: Array<string> }>;
 };
 
 export type Policy<P extends string = string> = ((identity: Identity) => Principal<P>) & {
@@ -94,6 +122,11 @@ export type Policy<P extends string = string> = ((identity: Identity) => Princip
    * nothing in the gate calls this, so it costs a served request nothing.
    */
   readonly explain: (identity: Identity) => Explanation<P>;
+  /** Each server's capability prices, as `servers` in the document gave them. */
+  readonly servers: ReadonlyMap<string, ServerPrices<P>>;
+  /** The validated document, deep-frozen. */
+  readonly document: Readonly<PolicyDocument>;
+  readonly analysis: PolicyAnalysis;
 };
 
 export type PermissionCatalog<P extends string = string> = {
@@ -109,29 +142,121 @@ type PermissionsIn<T extends PolicySpec> = T extends { readonly permissions: Rea
   ? T['permissions'][number]
   : Exclude<T['roles'][keyof T['roles']][number], '*'>;
 
+const TOP_LEVEL = ['$schema', 'version', 'permissions', 'roles', 'rules', 'servers', 'boundaries'];
+
 /**
  * A policy from a plain object.
  *
  * Written inline as a literal, the permission names become a string-literal
- * union, so a tool requiring `cases:wrtie` fails to compile. Handed
- * `JSON.parse(process.env.MCP_POLICY)` or a parsed YAML file the same call
- * still validates its shape and still reconciles against the tools at boot —
- * it just cannot type-check names TypeScript never sees. Nothing here reads the
- * environment or the filesystem: how an application loads configuration is the
- * application's business.
+ * union, so a tool requiring `cases:wrtie` fails to compile. Handed a parsed
+ * JSON document the same call still validates its shape and still reconciles
+ * against the tools at boot — it just cannot type-check names TypeScript never
+ * sees. Nothing here reads the environment or the filesystem.
  *
  * There is deliberately no `default` setting. Matching no rule means no
  * permissions, and that is not configurable — a default that can be widened
  * eventually is, and the failure is silent.
  */
 export function definePolicy<const T extends PolicySpec>(
-  spec: T & { rules: ReadonlyArray<Rule<RolesIn<T>>> },
+  spec: T & {
+    rules: ReadonlyArray<Rule<RolesIn<T>>>;
+    servers?: Readonly<Record<string, ServerSpec<PermissionsIn<T>>>>;
+    boundaries?: ReadonlyArray<Boundary<PermissionsIn<T>>>;
+  },
 ): Policy<PermissionsIn<T>> {
+  const catalogue = parseTopLevel(spec);
+  const roles = parseRoles(spec.roles, catalogue);
+
+  // Validated once here rather than per request, so a malformed policy fails on
+  // boot instead of quietly refusing one person on a Tuesday.
+  const parsedRules = spec.rules.map((rule, index) =>
+    parseRule(rule, `Policy rule ${index}`, { index, roles }),
+  );
+
+  // Without a catalogue, the roles are the catalogue: a price nobody can be granted is a typo or a gap.
+  const granted = catalogue ?? [...new Set([...roles.values()].flat())];
+  const known = new Set(granted);
+  const from = catalogue === undefined ? 'no role grants it' : 'it is absent from the permission catalogue';
+
+  // `PermissionsIn<T>` is computed from the catalogue, or else the role lists, in `spec`; a role granting '*' grants any price.
+  const grantable: Grantable<PermissionsIn<T>> = {
+    prices: (permission): permission is PermissionsIn<T> => known.has(permission) || known.has('*'),
+    from,
+  };
+
+  const boundaries = parseBoundaries(spec.boundaries, { known, from });
+
+  rejectDuplicateIds(parsedRules);
+  rejectDuplicateIds([...parsedRules, ...boundaries], 'rule or boundary');
+
+  const servers = parseServers(spec.servers, grantable);
+  const analysis = compileRules(parsedRules, roles, boundaries);
+
+  // One evaluation, every caller: the gate, `explain` and the access analysis
+  // all read the same answers to the same facts.
+  const evaluate = (identity: Identity) => {
+    const outcome = analysis.evaluate(projectIdentity(identity, analysis.atoms));
+    const matched = outcome.matched.map((rule) => parsedRules[rule.index] ?? missingRule(rule.index));
+    const deniedBy = outcome.deniedBy === undefined ? undefined : parsedRules[outcome.deniedBy.index];
+
+    const boundedBy = outcome.boundedBy.map((boundary) => ({
+      id: boundary.id,
+      index: boundary.index,
+      allow: [...boundary.allow],
+    }));
+
+    return {
+      matched,
+      deniedBy,
+      boundedBy,
+      principal: createPrincipal(identity, outcome.roles, outcome.permissions),
+    };
+  };
+
+  const policy = (identity: Identity): Principal<PermissionsIn<T>> => evaluate(identity).principal;
+
+  const explain = (identity: Identity): Explanation<PermissionsIn<T>> => {
+    const { matched, deniedBy, boundedBy, principal } = evaluate(identity);
+
+    const explanation: Explanation<PermissionsIn<T>> = {
+      principal,
+      matched: matched.map((rule) => toMatchedRule(rule)),
+    };
+
+    if (deniedBy) {
+      explanation.deniedBy = toMatchedRule(deniedBy);
+    }
+
+    if (boundedBy.length > 0) {
+      explanation.boundedBy = boundedBy;
+    }
+
+    return explanation;
+  };
+
+  return Object.assign(policy, {
+    roles,
+    permissions: granted.filter((permission): permission is PermissionsIn<T> => permission !== '*'),
+    explain,
+    servers,
+    document: deepFreeze(documentOf({ catalogue, roles, rules: parsedRules, servers, boundaries })),
+    analysis,
+  });
+}
+
+const VERSION = z.literal(1).optional();
+
+/** The top level's shape, and the permission catalogue when there is one. */
+function parseTopLevel(spec: PolicySpec): ReadonlyArray<string> | undefined {
   if (!anObject.safeParse(spec).success) {
     throw new Error('Policy must be an object.');
   }
 
-  rejectUnknownFields(Object.keys(spec), ['permissions', 'roles', 'rules'], 'Policy');
+  rejectUnknownFields(Object.keys(spec), TOP_LEVEL, 'Policy');
+
+  if (!VERSION.safeParse(spec.version).success) {
+    throw new Error("Policy 'version' must be 1, the only document format there is.");
+  }
 
   if (!anObject.safeParse(spec.roles).success) {
     throw new Error("Policy 'roles' must be an object.");
@@ -148,57 +273,69 @@ export function definePolicy<const T extends PolicySpec>(
     throw new Error("Policy 'permissions' must name concrete permissions, not '*'.");
   }
 
-  const roles = parseRoles(spec.roles, catalogue === undefined ? undefined : new Set(catalogue));
+  return catalogue;
+}
 
-  // Validated once here rather than per request, so a malformed policy fails on
-  // boot instead of quietly refusing one person on a Tuesday.
-  const rules = spec.rules.map((rule, index) => parseRule(rule, `Policy rule ${index}`, { index, roles }));
+function rejectDuplicateIds(rules: ReadonlyArray<{ id: string }>, what = 'rule'): void {
+  const ids = new Set<string>();
 
-  // One evaluation, two callers. `explain` reading a second implementation is
-  // how the answer starts disagreeing with the decision.
-  const evaluate = (identity: Identity) => {
-    const matched = rules.filter((rule) => matches(rule.match, identity));
-    const deniedBy = matched.find((rule) => rule.deny);
-
-    const held = deniedBy ? [] : [...new Set(matched.flatMap((rule) => rule.roles))];
-    const permissions = deniedBy ? [] : [...new Set(held.flatMap((role) => [...(roles.get(role) ?? [])]))];
-
-    return { matched, deniedBy, principal: createPrincipal(identity, held, permissions) };
-  };
-
-  const policy = (identity: Identity): Principal<PermissionsIn<T>> => evaluate(identity).principal;
-
-  const explain = (identity: Identity): Explanation<PermissionsIn<T>> => {
-    const { matched, deniedBy, principal } = evaluate(identity);
-
-    const explanation: Explanation<PermissionsIn<T>> = {
-      principal,
-      matched: matched.map((rule) => toMatchedRule(rule)),
-    };
-
-    if (deniedBy) {
-      explanation.deniedBy = toMatchedRule(deniedBy);
+  for (const rule of rules) {
+    if (ids.has(rule.id)) {
+      throw new Error(`Policy ${what} id '${rule.id}' is used twice; ids name one ${what} each.`);
     }
 
-    return explanation;
-  };
+    ids.add(rule.id);
+  }
+}
 
-  const granted = catalogue ?? [...new Set([...roles.values()].flat())];
+function missingRule(index: number): never {
+  throw new Error(`Policy rule ${index} is out of range; the compiled rules disagree with the document.`);
+}
 
-  // `PermissionsIn<T>` is computed from the catalogue, or else the role lists, in `spec`.
-  const isGrantable = (permission: string): permission is PermissionsIn<T> =>
-    permission !== '*' && granted.includes(permission);
+/** What a boundary may allow: only what some role, or the catalogue, names. */
+type Allowable = { known: ReadonlySet<string>; from: string };
 
-  return Object.assign(policy, {
-    roles,
-    permissions: granted.filter((permission) => isGrantable(permission)),
-    explain,
+function parseBoundaries(spec: PolicySpec['boundaries'], grantable: Allowable): Array<ParsedBoundary> {
+  if (spec === undefined) {
+    return [];
+  }
+
+  if (!anArray.safeParse(spec).success) {
+    throw new TypeError("Policy 'boundaries' must be an array.");
+  }
+
+  return spec.map((boundary, index) => {
+    const at = `Policy boundary ${index}`;
+
+    if (!anObject.safeParse(boundary).success) {
+      throw new Error(`${at} must be an object.`);
+    }
+
+    rejectUnknownFields(Object.keys(boundary), ['id', 'match', 'allow'], at);
+
+    if (boundary.id !== undefined && !nonEmpty.safeParse(boundary.id).success) {
+      throw new Error(`${at} 'id' must be a non-empty string.`);
+    }
+
+    const allow = stringList(boundary.allow, `${at} 'allow'`);
+    const ungrantable = allow.find((permission) => !grantable.known.has(permission));
+
+    if (ungrantable !== undefined) {
+      throw new Error(`${at} allows '${ungrantable}', but ${grantable.from}.`);
+    }
+
+    return {
+      index,
+      id: boundary.id ?? `boundaries[${index}]`,
+      match: validateMatch(boundary.match, at),
+      allow,
+    };
   });
 }
 
 function parseRoles(
   spec: PolicySpec['roles'],
-  known: ReadonlySet<string> | undefined,
+  catalogue: ReadonlyArray<string> | undefined,
 ): Map<string, ReadonlyArray<string>> {
   const roles = new Map<string, ReadonlyArray<string>>();
 
@@ -214,7 +351,7 @@ function parseRoles(
     }
 
     const unknown = validated.find(
-      (permission) => permission !== '*' && known !== undefined && !known.has(permission),
+      (permission) => permission !== '*' && catalogue !== undefined && !catalogue.includes(permission),
     );
 
     if (unknown !== undefined) {
@@ -229,8 +366,6 @@ function parseRoles(
   return roles;
 }
 
-type ParsedRule = { index: number; match: Match; deny: boolean; roles: Array<string> };
-
 function parseRule(
   rule: Rule,
   at: string,
@@ -240,7 +375,11 @@ function parseRule(
     throw new Error(`${at} must be an object.`);
   }
 
-  rejectUnknownFields(Object.keys(rule), ['match', 'role', 'deny'], at);
+  rejectUnknownFields(Object.keys(rule), ['id', 'match', 'role', 'deny'], at);
+
+  if (rule.id !== undefined && !nonEmpty.safeParse(rule.id).success) {
+    throw new Error(`${at} 'id' must be a non-empty string.`);
+  }
 
   if (!z.boolean().optional().safeParse(rule.deny).success) {
     throw new Error(`${at} 'deny' must be a boolean.`);
@@ -257,11 +396,17 @@ function parseRule(
     throw new Error(`${at} names role '${undefinedRole}', which is not defined.`);
   }
 
-  return { index, match: validateMatch(rule.match, at), deny: rule.deny === true, roles: named };
+  return {
+    index,
+    id: rule.id ?? `rules[${index}]`,
+    match: validateMatch(rule.match, at),
+    deny: rule.deny === true,
+    roles: named,
+  };
 }
 
 function toMatchedRule(rule: ParsedRule): MatchedRule {
-  return { index: rule.index, match: rule.match, roles: [...rule.roles], deny: rule.deny };
+  return { id: rule.id, index: rule.index, match: rule.match, roles: [...rule.roles], deny: rule.deny };
 }
 
 /** A typed permission vocabulary for async authorizers that do not use a static policy. */
@@ -310,24 +455,6 @@ export function createPrincipal<P extends string>(
   };
 }
 
-const nonEmpty = z.string().min(1);
-
-/** Any non-null, non-array object, whatever its prototype. */
-const anObject = z.looseObject({});
-const anArray = z.array(z.unknown());
-
-function rejectUnknownFields(
-  keys: ReadonlyArray<string>,
-  allowed: ReadonlyArray<string>,
-  subject: string,
-): void {
-  const unknown = keys.find((key) => !allowed.includes(key));
-
-  if (unknown !== undefined) {
-    throw new Error(`${subject} has unknown field '${unknown}'.`);
-  }
-}
-
 /** The entries of a permission or role list, deduplicated, after checking each is a non-empty string. */
 function stringList<S extends string>(value: ReadonlyArray<S>, at: string): Array<S> {
   // The declared type is what a literal policy promises; one parsed from JSON can be anything.
@@ -369,7 +496,6 @@ function roleNames(value: Rule['role'], at: string): Array<string> {
   return [...new Set(parsed.data)];
 }
 
-const MATCH_FIELDS = ['issuer', 'sub', 'email', 'domain'] as const;
 const claimEntries = z.record(nonEmpty, nonEmpty);
 
 function validateMatch(value: Match | undefined, at: string): Match {
@@ -389,6 +515,10 @@ function validateMatch(value: Match | undefined, at: string): Match {
     throw new Error(`${at} match '${invalid}' must be a non-empty string.`);
   }
 
+  if (value.email !== undefined && !EMAIL.safeParse(value.email).success) {
+    throw new Error(`${at} match 'email' must be an address with an '@'.`);
+  }
+
   if (value.claim !== undefined) {
     if (!anObject.safeParse(value.claim).success) {
       throw new Error(`${at} match 'claim' must be an object.`);
@@ -400,94 +530,6 @@ function validateMatch(value: Match | undefined, at: string): Match {
   }
 
   return value;
-}
-
-function matches(match: Match, identity: Identity): boolean {
-  return identityMatches(match, identity) && claimsMatch(match.claim ?? {}, identity.claims);
-}
-
-function identityMatches(match: Match, identity: Identity): boolean {
-  if (match.issuer !== undefined && match.issuer !== identity.issuer) {
-    return false;
-  }
-
-  if (match.sub !== undefined && match.sub !== identity.sub) {
-    return false;
-  }
-
-  if (match.email !== undefined && (!identity.emailVerified || !equalsFold(match.email, identity.email))) {
-    return false;
-  }
-
-  return match.domain === undefined || equalsFold(match.domain, domainOf(identity));
-}
-
-function claimsMatch(expected: Record<string, string>, claims: Identity['claims']): boolean {
-  return Object.entries(expected).every(([path, value]) => {
-    const actual = claimAt(claims, path);
-
-    return Array.isArray(actual) ? actual.includes(value) : actual === value;
-  });
-}
-
-function equalsFold(a: string, b: string | undefined): boolean {
-  return b !== undefined && a.toLowerCase() === b.toLowerCase();
-}
-
-/** The `hd` claim when the AS passes it, otherwise whatever follows the `@`. */
-function domainOf(identity: Identity): string | undefined {
-  if (!identity.emailVerified || identity.email === undefined || identity.email === '') {
-    return undefined;
-  }
-
-  if (identity.domain !== undefined && identity.domain !== '') {
-    return identity.domain;
-  }
-
-  const at = identity.email.lastIndexOf('@');
-
-  return at === -1 ? undefined : identity.email.slice(at + 1);
-}
-
-/** What a claim can be compared against: a scalar must equal, a list must contain. */
-const claimLeaf = z.union([
-  z.string(),
-  z.array(z.unknown()).transform((items) => items.flatMap((item) => z.string().safeParse(item).data ?? [])),
-]);
-
-/** What a dotted path can step into. */
-const claimContainer = z.union([z.array(z.unknown()), anObject]);
-
-/**
- * A literal claim name wins over a dotted path, because the namespaced claims
- * an IdP actually emits are full of dots — Auth0 writes group memberships to
- * `https://acme.com/groups`, and splitting that on `.` finds nothing.
- */
-function claimAt(claims: Identity['claims'], path: string): string | Array<string> | undefined {
-  if (path in claims) {
-    return claimLeaf.safeParse(claims[path]).data;
-  }
-
-  const keys = path.split('.');
-  const last = keys.pop() ?? '';
-  let current: ClaimContainer | undefined = claims;
-
-  for (const key of keys) {
-    if (current === undefined) {
-      return undefined;
-    }
-
-    current = memberOf(current, key, claimContainer);
-  }
-
-  return current === undefined ? undefined : memberOf(current, last, claimLeaf);
-}
-
-type ClaimContainer = z.infer<typeof claimContainer>;
-
-/** One step down a dotted path, kept only when it is what `schema` expects next. */
-function memberOf<T>(container: ClaimContainer, key: string, schema: z.ZodType<T>): T | undefined {
-  return schema.safeParse(Array.isArray(container) ? container[Number(key)] : container[key]).data;
 }
 
 export type Drift = {

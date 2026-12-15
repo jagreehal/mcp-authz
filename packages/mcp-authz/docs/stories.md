@@ -1,5 +1,30 @@
 # User Stories
 
+## src/boundaries.story.test.ts
+
+### a boundary caps what an agent can do for anyone
+
+### ✅ lets a lead write directly, but only read through the triage agent
+
+Tags: `boundaries`
+
+- **When** a lead updates a case directly, and then through triage-bot
+- **Then** the direct call is allowed; the agent call is outside its boundary, which is named
+
+### ✅ shows dropping a boundary as new access, for the agent it capped
+
+Tags: `boundaries`, `diff`
+
+- **When** the triage-bot boundary is removed
+- **Then** the diff is an expansion, witnessed by an identity acting through triage-bot
+
+### ✅ reads the client from a token only when its issuer is trusted to vouch for it
+
+Tags: `boundaries`
+
+- **When** the same token, carrying client_id claude, is verified with and without trustClientId
+- **Then** only the trusted verifier sets the client a boundary can key on
+
 ## src/codemode.story.test.ts
 
 ### Code mode over a gated server
@@ -30,6 +55,95 @@ Tags: `approval`, `code-mode`
 - **When** a script refunds 5 and then 50
 - **Then** the small refund runs unasked; the large one is put to a person and refused
   > Approval is a server-side callback, so it needs nothing from the code-mode layer or the client.
+
+## src/conditions.story.test.ts
+
+### approval only for the calls that need it
+
+### ✅ asks a person about a call on a VIP case, and lets the others through
+
+Tags: `approval`, `conditions`
+
+- **Given** update_case needs approval only when its id is one of the VIP cases
+- **When** alice updates C1, then VIP-1
+- **Then** a person was asked about VIP-1 only
+
+### ✅ asks about an amount written more precisely than a number can hold, and reads 20.0 as 20
+
+Tags: `approval`, `conditions`, `security`
+
+- **Then** 20.000000000000001 asks a person; 20, 20.0 and 2e1 do not; 25 does
+
+### diff over approval conditions
+
+### ✅ shows raising an approval threshold as new access, for the amounts that no longer need a person
+
+Tags: `conditions`, `diff`
+
+- **When** the threshold moves from 20 to 50
+- **Then** the diff is an expansion, witnessed by an amount between them
+
+## src/config.story.test.ts
+
+### a deployment config
+
+### ✅ serves the policy from a config that names its secrets but holds none
+
+Tags: `config`
+
+- **Given** a config whose upstream credential is env(UPSTREAM_TOKEN)
+  **mcp-authz.config.ts**
+
+  ```json
+  {
+    "url": "https://mcp.acme.com/mcp",
+    "login": {
+      "provider": "oidc",
+      "issuer": "https://auth.acme.com"
+    },
+    "servers": {
+      "upstream": {
+        "url": "https://upstream.vendor.com/mcp",
+        "bearer": {
+          "$env": "UPSTREAM_TOKEN"
+        }
+      }
+    },
+    "audit": "off"
+  }
+  ```
+
+- **When** a reader lists the tools
+- **Then** they get the reader tools, and the upstream sees only the service credential
+
+### ✅ refuses a plain http upstream URL given through the environment, before any credential is sent
+
+Tags: `config`, `security`
+
+- **Given** the upstream URL is env(UPSTREAM_URL), set to plain http on a remote host
+- **Then** validation names the variable and its value, and the deployment will not start
+
+## src/dpop.story.test.ts
+
+### a deployment that requires DPoP
+
+### ✅ serves a bound token with a fresh proof from its key
+
+Tags: `dpop`
+
+- **When** the client sends Authorization: DPoP with a proof signed by the bound key
+- **Then** the listing comes back
+
+### ✅ refuses a Bearer token, even with a good proof, saying DPoP is required
+
+Tags: `dpop`
+
+### ✅ refuses a stolen token whose proof is signed by another key
+
+Tags: `dpop`
+
+- **When** someone holding only the token signs a proof with their own key
+- **Then** it is refused: the token is bound to the owner key
 
 ## src/e2e.story.test.ts
 
@@ -357,6 +471,46 @@ Tags: `e2e`, `gate`
 - **Then** they are precisely the labels PERMISSIONS gives a price to
   > The two vocabularies are written by different code. This is what keeps them one.
 
+## src/exchange.story.test.ts
+
+### per-user upstream tokens
+
+### ✅ forwards the caller's own exchanged token, never theirs or a shared key, and reuses it
+
+Tags: `exchange`
+
+- **When** dana lists the tools twice
+- **Then** the upstream sees only the exchanged token, obtained once, for her token
+
+### ✅ sends no secret to an authorization server whose metadata names another issuer
+
+Tags: `exchange`
+
+- **When** the upstream's metadata names a different issuer
+- **Then** no token request is made, so the secret never leaves, and nothing is forwarded
+
+### ✅ gets an identity assertion grant from the IdP, then redeems it at the upstream (ID-JAG)
+
+Tags: `exchange`
+
+### a contract checked per upstream credential
+
+### ✅ checks each caller catalogue, so one caller passing does not pass the next
+
+Tags: `contract`, `exchange`, `security`
+
+- **Given** an upstream credential exchanged per caller, and a search changed only in Bob catalogue
+- **When** Alice calls search, then Bob does
+- **Then** Alice passes, Bob is refused, and each catalogue was read with that caller credential
+
+### ✅ checks a key chosen per role once for each role, not once per caller
+
+Tags: `contract`, `upstream`
+
+- **Given** a bearer function that hands leads a write key and readers a read key
+- **When** two readers and a lead call search
+- **Then** the catalogue was read once with each key the calls go on
+
 ## src/mcp.story.test.ts
 
 ### Connecting Claude through Google
@@ -465,7 +619,7 @@ Tags: `approval`, `operations`
 
 - **Given** an approver who takes a moment, as a person does
   > A duration that stopped at the handler would say a destructive call took a millisecond, when it actually held a connection open while somebody decided.
-- **When** the call is approved
+- **When** the call is approved after thirty seconds
 - **Then** the success event covers the whole wait, not just the handler
 - **And** the events are stamped in the order they happened
 - **And** the attempt is recorded before the answer, so a refusal still has a start
@@ -875,6 +1029,125 @@ Tags: `operations`, `policy`
   > Granting a role ahead of the tool that will use it is how a staged rollout works. Failing the boot on it teaches people to add dummy tools to deploy.
 - **And** a policy that matches its tools starts silently
 
+## src/portal.story.test.ts
+
+### a portal in front of two servers
+
+### ✅ lists each server's tools under its own name, filtered by the policy
+
+Tags: `portal`
+
+- **When** a reader lists the tools of a deployment fronting cases and billing
+- **Then** each tool carries its server, and only the reader tools are there
+
+### ✅ sends a call to its server, under the name that server knows, with only that server credential
+
+Tags: `portal`
+
+- **When** the reader calls billing__get_case
+- **Then** billing answers, and only billing saw the call, with its own key
+
+### ✅ keeps listing the others when one server answers a malformed page
+
+Tags: `portal`
+
+- **Given** billing answers tools/list with a nextCursor that is a number
+- **When** a caller lists tools through the portal
+- **Then** cases is listed, and billing is reported as left out
+
+### ✅ leaves out a server whose listing runs past the page limit, rather than list half of it
+
+Tags: `portal`
+
+- **Given** billing answers every page of tools/list with another cursor
+- **When** a caller lists tools through the portal
+- **Then** only cases is listed, and billing is reported as left out
+
+### one check of the caller, at the edge of a portal
+
+### ✅ refuses to run a script for a caller with no token, before any script starts
+
+Tags: `code-mode`, `portal`, `security`
+
+- **When** an execute request arrives with no Authorization header
+- **Then** the answer is the 401 challenge, and no upstream was reached
+
+### ✅ runs a script under required DPoP on one proof from the caller, and refuses that proof again
+
+Tags: `code-mode`, `dpop`, `portal`
+
+- **When** dana runs a script that lists her tools and calls one, presenting one proof
+- **Then** the script ran its call, and the same proof is refused as a replay
+
+### ✅ accepts one DPoP proof once across the whole portal, not once per server
+
+Tags: `dpop`, `portal`, `security`
+
+- **When** a proof spent on a call to cases is presented again on a call to billing
+- **Then** the first call is served and the replay is refused
+
+### code mode at the portal
+
+### ✅ lists execute beside the tools, and describes only the ones this caller can reach
+
+Tags: `code-mode`, `portal`
+
+- **Then** execute is listed, and its description names the reader tools and not update_case
+
+### ✅ runs a script whose calls each go through the caller's own proxy
+
+Tags: `code-mode`, `portal`
+
+- **When** a script reads one case from cases and one from billing
+- **Then** both answers come back, and each server saw its own call with its own key
+
+### ✅ cannot reach a tool the policy withholds from the caller
+
+Tags: `code-mode`, `portal`
+
+- **When** a reader's script calls update_case, through the api and around it
+- **Then** the script has no such function, and no server saw the call
+
+### ✅ gives a script no network, process, module loader or code generation
+
+Tags: `code-mode`, `portal`
+
+### servers whose names cannot be variables
+
+### ✅ calls each server by an alias the script can bind, and says which
+
+Tags: `code-mode`
+
+- **Given** servers named class, log, servers and payments-eu
+- **When** a script calls each by its alias
+- **Then** every call reached the server it named
+
+### tool names outside ASCII
+
+### ✅ lets a script call a tool whose name is not ASCII, and the call reaches its server
+
+Tags: `code-mode`, `portal`
+
+- **Given** cases offers a tool named 検索
+- **When** a script calls it
+- **Then** the answer comes back, and cases saw the name in the body and base64 in Mcp-Name
+
+## src/proxy-approval.story.test.ts
+
+### createMcpProxy approvals
+
+### ✅ asks a person before forwarding a call priced with approval, and forwards it on a yes
+
+Tags: `proxy`, `security`
+
+- **Given** update_case is priced cases:write, with approval always
+- **When** alice, who holds cases:write, calls it
+- **Then** a person was asked about this call, with its arguments, and the call went through
+
+### ✅ refuses a call a person said no to, and never forwards it
+
+Tags: `proxy`, `security`
+
 ## src/proxy.story.test.ts
 
 ### createMcpProxy
@@ -1043,6 +1316,13 @@ Tags: `proxy`, `security`
 ### ✅ filters JSON listing responses from the upstream
 
 Tags: `catalogue`, `proxy`
+
+### ✅ refuses a capability priced false, even to a wildcard role
+
+Tags: `policy`, `proxy`
+
+- **When** an admin whose role grants '*' calls a tool the policy switched off
+- **Then** the proxy refuses it, and the upstream never sees the call
 
 ### ✅ refuses a POST whose routing headers disagree with its body
 
@@ -1413,6 +1693,7 @@ Tags: `audit`, `proxy`
       "name": "get_case",
       "permission": "cases:read",
       "decision": "allow",
+      "bundle": "sha256:daf02d038b2cbeb89c5959a7632c7515f0ab60c173137fe6b36bc2d31205892a",
       "email": "dana@acme.com",
       "domain": "acme.com",
       "phase": "attempt",
@@ -1427,6 +1708,7 @@ Tags: `audit`, `proxy`
       "name": "get_case",
       "permission": "cases:read",
       "decision": "allow",
+      "bundle": "sha256:daf02d038b2cbeb89c5959a7632c7515f0ab60c173137fe6b36bc2d31205892a",
       "email": "dana@acme.com",
       "domain": "acme.com",
       "phase": "success",
@@ -1442,6 +1724,7 @@ Tags: `audit`, `proxy`
       "name": "case",
       "permission": "cases:read",
       "decision": "allow",
+      "bundle": "sha256:daf02d038b2cbeb89c5959a7632c7515f0ab60c173137fe6b36bc2d31205892a",
       "email": "dana@acme.com",
       "domain": "acme.com",
       "resource": "cases://case/C1",
@@ -1457,6 +1740,7 @@ Tags: `audit`, `proxy`
       "name": "case",
       "permission": "cases:read",
       "decision": "allow",
+      "bundle": "sha256:daf02d038b2cbeb89c5959a7632c7515f0ab60c173137fe6b36bc2d31205892a",
       "email": "dana@acme.com",
       "domain": "acme.com",
       "resource": "cases://case/C1",
@@ -1512,17 +1796,32 @@ Tags: `proxy`, `upstream`
 
   ```
   server/discover Bearer read-key
-  server/discover Bearer catalogue-key
-  tools/list Bearer catalogue-key
-  prompts/list Bearer catalogue-key
-  resources/list Bearer catalogue-key
-  resources/templates/list Bearer catalogue-key
+  server/discover Bearer read-key
+  tools/list Bearer read-key
+  prompts/list Bearer read-key
+  resources/list Bearer read-key
+  resources/templates/list Bearer read-key
   tools/call Bearer read-key
   server/discover Bearer write-key
+  server/discover Bearer write-key
+  tools/list Bearer write-key
+  prompts/list Bearer write-key
+  resources/list Bearer write-key
+  resources/templates/list Bearer write-key
   tools/call Bearer write-key
   ```
 
-- **Then** each call reaches the upstream with that person's key; the proxy's own reads use neither
+- **Then** each call, and the catalogue check made for it, reaches the upstream with that person's key
+
+### a resource turned off in the policy
+
+### ✅ refuses a read that a turned-off template also covers, even when an allowed one covers it
+
+Tags: `proxy`, `resources`, `security`
+
+- **Given** cases://case/{id} is priced cases:read, and cases://case/{secret} is turned off
+- **When** a reader reads cases://case/C1, which both templates cover
+- **Then** the read is refused, and never forwarded
 
 ## src/resource-overlap.story.test.ts
 
