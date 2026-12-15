@@ -11,9 +11,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/client": "^2.5.0",
     "@modelcontextprotocol/node": "^2.1.2",
-    "@modelcontextprotocol/server": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.5.0",
     "mcp-authz": "workspace:*",
     "mcp-contract": "workspace:*",
     "zod": "^4.6.7"
@@ -21,7 +21,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "jose": "^6.3.0",
+    "jose": "^6.3.1",
     "tsx": "^4.23.15",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^5.1.2"
