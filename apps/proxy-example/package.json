@@ -13,9 +13,9 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@modelcontextprotocol/node": "^2.1.2",
-    "autotel": "^9.10.0",
-    "autotel-cloudflare": "^19.0.17",
+    "@modelcontextprotocol/node": "^2.1.3",
+    "autotel": "^9.11.1",
+    "autotel-cloudflare": "^19.0.21",
     "mcp-authz": "workspace:*"
   },
   "devDependencies": {
