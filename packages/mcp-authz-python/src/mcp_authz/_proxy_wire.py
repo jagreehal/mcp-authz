@@ -492,5 +492,17 @@ async def maybe_await(result: Awaitable[None] | None) -> None:
         await result
 
 
-async def protocol_error(send: Send, status: int, code: int, message: str, request_id: str | int | None = None) -> None:
-    await json_response(send, status, {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+async def protocol_error(
+    send: Send,
+    status: int,
+    code: int,
+    message: str,
+    request_id: str | int | None = None,
+    reason: str | None = None,
+) -> None:
+    """A JSON-RPC error, with a ``reason`` a client can act on where the code alone does not tell it apart."""
+
+    error: dict[str, Json] = {"code": code, "message": message}
+    if reason is not None:
+        error["data"] = {"reason": reason}
+    await json_response(send, status, {"jsonrpc": "2.0", "id": request_id, "error": error})

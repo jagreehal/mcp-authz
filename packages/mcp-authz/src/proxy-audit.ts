@@ -121,6 +121,19 @@ export function recordedOnCompletion(
   });
 }
 
+/**
+ * The invocation a message makes, or for `tasks/update` the one it continues:
+ * answers for a running task are input to the tool that started it, so they are
+ * audited and approved as a call of that tool.
+ */
+export function invocationOf(route: TrustedMcpRoute, startedBy: ReadonlyArray<string>): TrustedMcpRoute {
+  const [tool] = startedBy;
+
+  return route.method === 'tasks/update' && tool !== undefined
+    ? { ...route, method: 'tools/call', name: tool }
+    : route;
+}
+
 const AUDITED_KIND = { 'tools/call': 'tool', 'prompts/get': 'prompt', 'resources/read': 'resource' } as const;
 
 /**

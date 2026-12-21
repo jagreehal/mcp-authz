@@ -4,15 +4,20 @@ import type {
   GetPromptResult,
   Icon,
   Implementation,
+  JSONObject,
   ReadResourceResult,
   ResourceMetadata,
   ResourceTemplate,
   ServerCapabilities,
+  ServerContext,
   StandardSchemaV1,
   StandardSchemaWithJSON,
   ToolAnnotations,
   ServerOptions as McpServerOptions,
+  Variables,
 } from '@modelcontextprotocol/server';
+import { PARSED_JSON } from 'mcp-contract';
+import type { ParsedJson } from 'mcp-contract';
 import { z } from 'zod';
 import type { PermissionCatalog, Policy, Principal } from './policy';
 
@@ -137,6 +142,11 @@ export type ApprovalRequest<A = unknown> = {
   permission: string;
   /** The arguments the call would run with, so the message can name them. */
   arguments: A;
+  /**
+   * The answers the client sends with this round, when the server asked for
+   * more input. Absent on a first call. Each round is asked about on its own.
+   */
+  inputResponses?: ParsedJson;
   /** Whatever the definition's own `audit` said the call touches. */
   resource?: string;
   at: string;
@@ -154,13 +164,16 @@ export type ApprovalSink = (request: ApprovalRequest) => ApprovalDecision | Prom
 /** Thrown into the handler's place when a person said no, or said nothing in time. */
 export class ApprovalRefusedError extends Error {
   readonly capability: string;
+  readonly refusal: ApprovalRefusal;
   readonly by?: string;
 
-  constructor(capability: string, reason: string, by?: string) {
-    super(`${capability} was not approved: ${reason}`);
+  constructor(capability: string, answer: Omit<RefusedAnswer, 'approved'>) {
+    // The SDK passes a client the message and nothing else, so the code goes in it.
+    super(`${capability} was not approved (${answer.refusal}): ${answer.reason}`);
     this.name = 'ApprovalRefusedError';
     this.capability = capability;
-    this.by = by;
+    this.refusal = answer.refusal;
+    this.by = answer.by;
   }
 }
 
@@ -271,6 +284,10 @@ type Outcome = Pick<AuditEvent, 'decision' | 'phase' | 'approvedBy' | 'error'>;
 
 const now = () => new Date().toISOString();
 const namedApprover = z.string().trim().min(1);
+const SDK_CONTEXT = z.object({ mcpReq: z.object({ inputResponses: PARSED_JSON.optional() }) });
+
+/** What the SDK passes a callback after its arguments, its context last. With no schema, the context comes alone. */
+type CallbackRest = ReadonlyArray<JSONObject | URL | ServerContext | Variables>;
 
 /**
  * Everything that wraps a permitted invocation, whatever kind it is, and
@@ -284,11 +301,11 @@ export function guarding<A>(
   call: GuardedCall<A>,
   principal: Caller,
   guards: Guards<A>,
-): <T>(args: A, run: () => T | Promise<T>) => Promise<T> {
+): <T>(args: A, run: () => T | Promise<T>, rest: CallbackRest) => Promise<T> {
   const { kind, name, permission, audit } = call;
   const { onAudit, onAuditError, onApproval, approvalTimeoutMs, needsApproval, emitter } = guards;
 
-  return async (args, run) => {
+  return async (args, run, rest) => {
     const asking = needsApproval?.(args) === true;
 
     if (onAudit === undefined && !asking) {
@@ -329,12 +346,24 @@ export function guarding<A>(
               throw new Error('no onApproval sink is configured');
             }
 
-            return onApproval({ ...base, arguments: args, at: now() });
+            const context = SDK_CONTEXT.safeParse(rest.at(-1) ?? args).data;
+
+            return onApproval({
+              ...base,
+              arguments: args,
+              inputResponses: context?.mcpReq.inputResponses,
+              at: now(),
+            });
           },
           timeoutMs: approvalTimeoutMs,
-          refuse: async (error, by) => {
-            await finish({ decision: 'deny', phase: 'refused', approvedBy: by, error });
-            throw new ApprovalRefusedError(name, error, by);
+          refuse: async (answer) => {
+            await finish({
+              decision: 'deny',
+              phase: 'refused',
+              approvedBy: answer.by,
+              error: answer.reason,
+            });
+            throw new ApprovalRefusedError(name, answer);
           },
         })
       : undefined;
@@ -373,11 +402,11 @@ function auditedCall(
 async function approval(request: {
   ask: () => ApprovalDecision | Promise<ApprovalDecision>;
   timeoutMs: number;
-  refuse: (reason: string, by?: string) => Promise<never>;
+  refuse: (answer: RefusedAnswer) => Promise<never>;
 }): Promise<string> {
   const answer = await askApproval(request.ask, request.timeoutMs);
 
-  return answer.approved ? answer.by : request.refuse(answer.reason, answer.by);
+  return answer.approved ? answer.by : request.refuse(answer);
 }
 
 /**
@@ -386,29 +415,61 @@ async function approval(request: {
  */
 export const APPROVAL_TIMEOUT_MS = 45_000;
 
+/**
+ * Why a call that needed a person did not run, for a client to act on: someone
+ * said no, nobody answered in time, or the approver could not be asked or gave
+ * no usable answer.
+ */
+export type ApprovalRefusal = 'approval_refused' | 'approval_timeout' | 'approval_unavailable';
+
 /** What asking a person came to: who said yes, or why it is a no. */
-export type ApprovalAnswer =
-  { approved: true; by: string } | { approved: false; reason: string; by?: string };
+export type ApprovalAnswer = { approved: true; by: string } | RefusedAnswer;
+
+export type RefusedAnswer = { approved: false; refusal: ApprovalRefusal; reason: string; by?: string };
 
 /**
- * Ask, within a deadline, and read the answer strictly: a sink that throws, a
- * late answer, and a yes that names nobody are all a no. Shared by embed mode
- * and the proxy, so a person's yes means the same thing in both.
+ * Ask a person, but not forever, and read the answer strictly: a sink that
+ * throws, a late answer, and a yes that names nobody are all a no. Shared by
+ * embed mode and the proxy, so a person's yes means the same thing in both.
+ *
+ * The caller waits on an open request, so keep the deadline under the idle
+ * timeout of whatever proxy sits in front.
  */
 export async function askApproval(
   ask: () => ApprovalDecision | Promise<ApprovalDecision>,
   timeoutMs: number,
 ): Promise<ApprovalAnswer> {
-  const decision = await decideWithin(ask, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
+  const expiry = new Promise<ApprovalAnswer>((resolve) => {
+    timer = setTimeout(
+      () =>
+        resolve({ approved: false, refusal: 'approval_timeout', reason: `no answer within ${timeoutMs}ms` }),
+      timeoutMs,
+    );
+  });
+
+  try {
+    return await Promise.race([Promise.resolve(ask()).then(answerOf), expiry]);
+  } catch (error) {
+    // A sink that throws refuses, rather than letting the action through on the
+    // strength of a Slack outage.
+    const reason = error instanceof Error ? error.message : String(error);
+
+    return { approved: false, refusal: 'approval_unavailable', reason };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function answerOf(decision: ApprovalDecision): ApprovalAnswer {
   if (!decision.approved) {
-    const refused: ApprovalAnswer = { approved: false, reason: decision.reason ?? 'refused' };
-
-    if (decision.by !== undefined) {
-      refused.by = decision.by;
-    }
-
-    return refused;
+    return {
+      approved: false,
+      refusal: 'approval_refused',
+      reason: decision.reason ?? 'refused',
+      by: decision.by,
+    };
   }
 
   // The type requires `by`, but a sink written in plain JS can still omit it.
@@ -416,7 +477,7 @@ export async function askApproval(
 
   return by.success
     ? { approved: true, by: by.data }
-    : { approved: false, reason: 'approval did not name who gave it' };
+    : { approved: false, refusal: 'approval_unavailable', reason: 'approval did not name who gave it' };
 }
 
 async function deliverTerminalAudit(
@@ -434,40 +495,6 @@ async function deliverTerminalAudit(
     } catch {
       // The handler returned or threw. An observer cannot change that result.
     }
-  }
-}
-
-/**
- * Wait for a person, but not forever.
- *
- * The deadline is the whole reason this stays a library rather than a service:
- * the caller is still on the other end of an open request, so nothing has to
- * survive a restart — a process that dies mid-question takes the request with
- * it, and the action correctly did not happen.
- *
- * The ceiling is deliberate: blocking, in-memory, one process. Keep the
- * deadline under the idle timeout of whatever proxy sits in front, and reach
- * for MCP progress notifications (or a pending-ticket tool of your own) if you
- * need longer.
- */
-async function decideWithin(
-  ask: () => ApprovalDecision | Promise<ApprovalDecision>,
-  ms: number,
-): Promise<ApprovalDecision> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const expiry = new Promise<ApprovalDecision>((resolve) => {
-    timer = setTimeout(() => resolve({ approved: false, reason: `no answer within ${ms}ms` }), ms);
-  });
-
-  try {
-    return await Promise.race([Promise.resolve(ask()), expiry]);
-  } catch (error) {
-    // A sink that throws refuses, rather than letting the action through on the
-    // strength of a Slack outage.
-    return { approved: false, reason: error instanceof Error ? error.message : String(error) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -501,8 +528,8 @@ function toolsFor<P extends string, C, H>(handlerContext: (context: C, principal
         server.registerTool<StandardSchemaWithJSON, StandardSchemaWithJSON>(
           name,
           toolConfig,
-          parsedBySdk(async (args: InferArgs<S>) =>
-            record(args, () => handler(args, handlerContext(context, principal))),
+          parsedBySdk(async (args: InferArgs<S>, ...rest: Array<ServerContext>) =>
+            record(args, () => handler(args, handlerContext(context, principal)), rest),
           ),
         );
       },
@@ -519,8 +546,12 @@ type SdkParsedArgs = StandardSchemaWithJSON.InferOutput<StandardSchemaWithJSON>;
  * instantiated. The SDK parses the arguments against the same schema before it
  * calls back, so what arrives is what `InferArgs<S>` describes.
  */
-function parsedBySdk<S, R>(callback: (args: InferArgs<S>) => R): (args: SdkParsedArgs) => R;
-function parsedBySdk<R>(callback: (args: never) => R): (args: never) => R {
+function parsedBySdk<S, R>(
+  callback: (args: InferArgs<S>, ...rest: Array<ServerContext>) => R,
+): (args: SdkParsedArgs, ...rest: Array<ServerContext>) => R;
+function parsedBySdk<R>(
+  callback: (args: never, ...rest: Array<ServerContext>) => R,
+): (args: never, ...rest: Array<ServerContext>) => R {
   return callback;
 }
 
@@ -566,8 +597,8 @@ function promptsFor<P extends string, C, H>(handlerContext: (context: C, princip
         server.registerPrompt<StandardSchemaWithJSON>(
           name,
           promptConfig,
-          parsedBySdk(async (args: InferArgs<S>) =>
-            record(args, () => handler(args, handlerContext(context, principal))),
+          parsedBySdk(async (args: InferArgs<S>, ...rest: Array<ServerContext>) =>
+            record(args, () => handler(args, handlerContext(context, principal)), rest),
           ),
         );
       },
@@ -604,8 +635,8 @@ function resourcesFor<P extends string, C, H>(handlerContext: (context: C, princ
           needsApproval: approvalPredicate(approval),
         });
 
-        const read = async (target: URL) =>
-          record(target, () => handler(target, handlerContext(context, principal)));
+        const read = async (target: URL, ...rest: Array<Variables | ServerContext>) =>
+          record(target, () => handler(target, handlerContext(context, principal)), rest);
 
         if (isUriString(uri)) {
           server.registerResource(name, uri, metadata, read);

@@ -2,7 +2,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { story } from 'executable-stories-vitest';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { defineConfig, diffDeployment, env, fromConfig, validateDeployment } from './config';
+import { defineConfig, deploymentFrom, diffDeployment, env, fromConfig, validateDeployment } from './config';
 import type { DeploymentConfig } from './config';
 import { compileOrThrow } from './compile';
 import { definePolicy } from './policy';
@@ -272,5 +272,60 @@ describe('diffDeployment', () => {
         needsReview: false,
       },
     ]);
+  });
+});
+
+const RPC = z.object({ id: z.union([z.string(), z.number()]), method: z.string() });
+
+describe('a deployment reloaded in your own entry point', () => {
+  it('keeps a running task with the person who started it, from one build to the next', async ({ task }) => {
+    story.init(task, { tags: ['config', 'tasks'], covers: ['src/config.ts'] });
+    stubIssuer();
+    const upstream = createMcpHandler(() => caseTrackerServer(), { legacy: 'stateless' });
+
+    // The upstream runs get_case as a task, and answers a poll for it.
+    const upstreamFetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const { id, method } = RPC.parse(await request.clone().json());
+
+      if (method === 'tools/call') {
+        const result = { resultType: 'task', taskId: 'task-1', status: 'working', ttlMs: 60_000 };
+
+        return Response.json({ jsonrpc: '2.0', id, result });
+      }
+
+      if (method === 'tasks/get') {
+        return Response.json({
+          jsonrpc: '2.0',
+          id,
+          result: { resultType: 'complete', taskId: 'task-1', status: 'working' },
+        });
+      }
+
+      return upstream.fetch(request);
+    };
+
+    story.given('deploymentFrom with no tasks store of its own');
+
+    const deploy = deploymentFrom({
+      config: CONFIG,
+      env: { UPSTREAM_TOKEN: 'service-token' },
+      upstreamFetch,
+    });
+
+    const before = await deploy(await compiled());
+
+    const started = await before(
+      await rpc('tools/call', { name: 'get_case', arguments: { id: 'C-1' } }, { name: 'get_case' }),
+    );
+
+    expect(started.status).toBe(200);
+
+    story.when('the policy is built again and the person polls their task');
+    const after = await deploy(await compiled());
+    const polled = await after(await rpc('tasks/get', { taskId: 'task-1' }, { name: 'task-1' }));
+
+    story.then('the new build still knows whose task it is');
+    expect(polled.status).toBe(200);
   });
 });

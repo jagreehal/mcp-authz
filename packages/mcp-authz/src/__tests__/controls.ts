@@ -49,6 +49,8 @@ const AUTHENTICATE = 'authenticate.ts';
 const UPSTREAM_RECORD = 'upstream-record.ts';
 const EVALUATE = 'evaluate.ts';
 const PROXY_APPROVAL = 'proxy-approval.ts';
+const PROXY_AUDIT = 'proxy-audit.ts';
+const PROXY_CONTEXT = 'proxy-context.ts';
 const PROXY_STATE = 'proxy-state.ts';
 const PROXY_REWRITE = 'proxy-rewrite.ts';
 const RESOURCE_URIS = 'resource-uris.ts';
@@ -436,18 +438,39 @@ export const CONTROLS: ReadonlyArray<Control> = [
   }),
   defineControl({
     id: 'AUTHZ-023',
-    threat:
-      'A client forges, replays or moves a requestState to resume a call the upstream never issued it for, or to skip an approval',
+    threat: 'A client forges or moves a requestState to resume a call the upstream never issued it for',
     guarantee:
       "The client holds the upstream's requestState sealed to the caller, the method and the call's params; a retry with any other state is refused before it is forwarded",
     code: '`proxy-state.ts` `stateSeal`, `proxy.ts` `resume`',
     stories: [
       'refuses a requestState from another caller, for other arguments, or written by the client',
-      'seals the upstream requestState to the caller and the call, and asks for approval once',
+      'seals the upstream requestState to the caller and the call, and asks for approval each round',
     ],
     mutations: [
       never(PROXY_STATE, 'claims === undefined || claims.call !== (await callDigest(call))'),
       { file: PROXY, find: 'const sealed = retriedState(route);', replace: 'const sealed = undefined;' },
+    ],
+  }),
+  defineControl({
+    id: 'AUTHZ-025',
+    threat:
+      'One approval is stretched: to answers given after it, to a second use of its requestState, or to input sent to the task it started',
+    guarantee:
+      'Each round of a call, and each input to a running task, is asked about on its own, with the answers it carries; a no keeps them from the upstream',
+    code: '`proxy-approval.ts` `approval`, `proxy-audit.ts` `invocationOf`',
+    stories: [
+      'never lets an approval cover answers given after it, or a second use of its requestState',
+      'asks a person before input reaches a running task whose tool needs approval',
+    ],
+    mutations: [
+      {
+        file: PROXY_APPROVAL,
+        find: 'approvals === undefined ||',
+        replace: 'approvals === undefined || inputResponsesOf(route) !== undefined ||',
+      },
+      { file: PROXY_AUDIT, find: "route.method === 'tasks/update' && tool !== undefined", replace: 'false' },
+      { file: PROXY_CONTEXT, find: "method: z.enum(['tools/call', 'prompts/get']),", replace: '' },
+      { file: PROXY_APPROVAL, find: 'inputResponses: inputResponsesOf(route),', replace: '' },
     ],
   }),
   defineControl({

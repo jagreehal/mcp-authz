@@ -6,6 +6,26 @@ else moves independently.
 
 ## Unreleased
 
+Policies:
+
+- **`define_policy` refuses an explicit `null`**, as the TypeScript package does.
+  Leave a field out instead of setting it to `null`.
+
+Approvals:
+
+- **Approval applies to one round of a call.** At the proxy, a retry that brings
+  the input the upstream asked for is approved again, with the answers in
+  `ApprovalRequest.input_responses`. A `tasks/update` is approved as a call of
+  the tool that started the task.
+- **A refusal names its reason**: `approval_refused`, `approval_timeout` or
+  `approval_unavailable`, as `reason` in the error's data, and at the proxy as
+  `error.data.reason`.
+- **The approver sees the answers a retry brings** in `AuthorizedMCPServer` and
+  `gate()` too, as `ApprovalRequest.input_responses`.
+- **An approval must name someone**: a `by` of only whitespace is refused.
+- **The audit log names the approver** on the `success` and `failure` events of
+  an approved call, in `AuthorizedMCPServer` and `gate()`.
+
 Policy documents, new:
 
 - **`compile_policy`** compiles a policy document (roles, rules, servers and

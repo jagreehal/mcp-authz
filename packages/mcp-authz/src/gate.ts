@@ -227,7 +227,7 @@ function guard<P extends string, R extends CallbackResult>(
   });
 
   return async function guarded(this: Registered, first: CallbackArg, ...rest: Array<CallbackArg>) {
-    return record(first, () => callback.call(this, first, ...rest));
+    return record(first, () => callback.call(this, first, ...rest), rest);
   };
 }
 

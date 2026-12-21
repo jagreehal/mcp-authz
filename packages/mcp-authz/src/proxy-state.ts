@@ -11,19 +11,16 @@ import type { TrustedMcpRoute } from './routing';
  * A request that needs more input (an elicitation, a file upload) comes back
  * as an `input_required` or `upload_required` result carrying `requestState`,
  * and the client sends the same request again with it. The client can write
- * anything there, so the proxy seals what the upstream sent to the caller,
- * the exact call and the approval already given, and opens the seal on the
- * retry. The upstream only ever sees state it issued, for the call it issued
- * it for, from the person it issued it to, and the person who approved the
- * call is not asked again for each round.
+ * anything there, so the proxy seals what the upstream sent to the caller and
+ * the exact call, and opens the seal on the retry. The upstream only ever sees
+ * state it issued, for the call it issued it for, from the person it issued it
+ * to. An approval is not carried: a retry brings answers its approver never saw.
  */
 
 /** What a sealed state carries. */
 export type Resumed = {
   /** The upstream's own `requestState`, when it sent one. */
   state?: string;
-  /** Who approved the call on an earlier round. */
-  approvedBy?: string;
 };
 
 export type StateSeal = {
@@ -38,7 +35,7 @@ export type SealedCall = { principal: Pick<Principal, 'issuer' | 'sub'>; route: 
 /** How long a client has to come back with the input asked for. */
 const STATE_TTL = '30m';
 
-const CLAIMS = z.object({ st: z.string().optional(), by: z.string().optional(), call: z.string() });
+const CLAIMS = z.object({ st: z.string().optional(), call: z.string() });
 
 /**
  * The method whose answers the proxy reads whole, and so can seal. A prompt or
@@ -60,8 +57,8 @@ export function stateSeal(key: string | undefined, audience: string): StateSeal 
     key === undefined ? crypto.getRandomValues(new Uint8Array(32)) : new TextEncoder().encode(key);
 
   return {
-    async seal({ state, approvedBy }, call) {
-      return new SignJWT({ st: state, by: approvedBy, call: await callDigest(call) })
+    async seal({ state }, call) {
+      return new SignJWT({ st: state, call: await callDigest(call) })
         .setProtectedHeader({ alg: 'HS256' })
         .setAudience(audience)
         .setExpirationTime(STATE_TTL)
@@ -82,17 +79,7 @@ export function stateSeal(key: string | undefined, audience: string): StateSeal 
         return { ok: false, why: 'its requestState was issued for another caller or another request' };
       }
 
-      const resumed: Resumed = {};
-
-      if (claims.st !== undefined) {
-        resumed.state = claims.st;
-      }
-
-      if (claims.by !== undefined) {
-        resumed.approvedBy = claims.by;
-      }
-
-      return { ok: true, resumed };
+      return { ok: true, resumed: claims.st === undefined ? {} : { state: claims.st } };
     },
   };
 }

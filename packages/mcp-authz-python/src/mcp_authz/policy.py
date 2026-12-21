@@ -199,7 +199,7 @@ def define_policy(spec: Mapping[str, Any]) -> Policy:
     reason = "no role grants it" if catalogue is None else "it is absent from the permission catalogue"
     boundaries = _boundaries(spec.get("boundaries", []), grantable, reason)
     _reject_duplicate_ids([*rules, *boundaries], "rule or boundary")
-    servers = _servers(spec.get("servers"), grantable, reason)
+    servers = _servers(spec.get("servers", {}), grantable, reason)
 
     concrete = catalogue or _unique(
         permission for granted in roles.values() for permission in granted if permission != "*"
@@ -225,7 +225,7 @@ def _boundary(raw: Json, index: int, grantable: set[str], reason: str) -> Bounda
     ungrantable = next((permission for permission in allow if permission not in grantable), None)
     if ungrantable is not None:
         raise ValueError(f"{at} allows '{ungrantable}', but {reason}.")
-    return Boundary(boundary_id, index, _validate_match(raw.get("match"), at), allow)
+    return Boundary(boundary_id, index, _validate_match(raw.get("match", {}), at), allow)
 
 
 def _top_level(spec: Mapping[str, Json]) -> tuple[str, ...] | None:
@@ -281,11 +281,11 @@ def _rule(raw_rule: Json, index: int, roles: Mapping[str, tuple[str, ...]]) -> _
         raise ValueError(f"{at} 'deny' must be a boolean.")
     if not deny and "role" not in raw_rule:
         raise ValueError(f"{at} grants nothing: it needs a 'role' or 'deny: true'.")
-    named_roles = _role_names(raw_rule.get("role"), at)
+    named_roles = _role_names(raw_rule, at)
     undefined = next((role for role in named_roles if role not in roles), None)
     if undefined is not None:
         raise ValueError(f"{at} names role '{undefined}', which is not defined.")
-    return _Rule(rule_id, index, _validate_match(raw_rule.get("match"), at), named_roles, deny)
+    return _Rule(rule_id, index, _validate_match(raw_rule.get("match", {}), at), named_roles, deny)
 
 
 def _reject_duplicate_ids(rules: Sequence[_Rule | Boundary], what: str) -> None:
@@ -297,8 +297,6 @@ def _reject_duplicate_ids(rules: Sequence[_Rule | Boundary], what: str) -> None:
 
 
 def _servers(raw: Json, grantable: set[str], reason: str) -> dict[str, dict[str, dict[str, Entry]]]:
-    if raw is None:
-        return {}
     if not isinstance(raw, Mapping):
         raise ValueError("Policy 'servers' must be an object.")
     servers: dict[str, dict[str, dict[str, Entry]]] = {}
@@ -309,7 +307,7 @@ def _servers(raw: Json, grantable: set[str], reason: str) -> dict[str, dict[str,
             raise ValueError(f"Policy server '{server}' must be an object.")
         _known_fields(kinds, {field for field, _ in KINDS}, f"Policy server '{server}'")
         servers[server] = {
-            kind: _entries(kinds.get(field), f"Policy server '{server}' {field}", grantable, reason)
+            kind: _entries(kinds.get(field, {}), f"Policy server '{server}' {field}", grantable, reason)
             for field, kind in KINDS
         }
         _reject_resource_conditions(server, servers[server]["resource"])
@@ -340,8 +338,6 @@ def _reject_resource_conditions(server: str, resources: Mapping[str, Entry]) -> 
 
 
 def _entries(raw: Json, at: str, grantable: set[str], reason: str) -> dict[str, Entry]:
-    if raw is None:
-        return {}
     if not isinstance(raw, Mapping):
         raise ValueError(f"{at} must be an object.")
     entries: dict[str, Entry] = {}
@@ -362,7 +358,7 @@ def _price(raw: Json, at: str) -> Entry:
         return _priced(raw, approval=False, at=at)
     if not isinstance(raw, Mapping):
         raise _not_an_entry(at)
-    when = _approval_when(raw.get("approval"), at)
+    when = _approval_when(raw.get("approval", "always"), at)
     permission = _entry_permission(raw)
     if permission is None:
         raise _not_an_entry(at)
@@ -386,7 +382,7 @@ def _entry_permission(raw: Mapping[str, Json]) -> str | None:
 def _approval_when(raw: Json, at: str) -> tuple[Condition, ...] | None:
     """The conditions of `{ when: [...] }`; None for 'always' or no approval."""
 
-    if raw is None or raw == "always":
+    if raw == "always":
         return None
     if not isinstance(raw, Mapping) or set(raw) != {"when"}:
         raise _not_an_entry(at)
@@ -469,9 +465,10 @@ def _string_list(value: Any, at: str) -> tuple[str, ...]:
     return _unique(value)
 
 
-def _role_names(value: Any, at: str) -> tuple[str, ...]:
-    if value is None:
+def _role_names(rule: Mapping[str, Json], at: str) -> tuple[str, ...]:
+    if "role" not in rule:
         return ()
+    value = rule["role"]
     values = value if isinstance(value, list) else [value]
     if not values or any(not isinstance(role, str) or not role for role in values):
         raise ValueError(f"{at} 'role' must be a non-empty role name or array of role names.")
@@ -479,24 +476,20 @@ def _role_names(value: Any, at: str) -> tuple[str, ...]:
 
 
 def _validate_match(value: Any, at: str) -> Mapping[str, Any]:
-    if value is None:
-        return {}
+    # A null match is refused, not read as absent: absent matches every caller.
     if not isinstance(value, Mapping):
         raise ValueError(f"{at} 'match' must be an object.")
     _known_fields(value, {"issuer", "sub", "client", "email", "domain", "claim"}, f"{at} match")
     for key in ("issuer", "sub", "client", "email", "domain"):
-        field = value.get(key)
-        if field is not None and (not isinstance(field, str) or not field):
+        if key in value and (not isinstance(value[key], str) or not value[key]):
             raise ValueError(f"{at} match '{key}' must be a non-empty string.")
     if "email" in value and "@" not in value["email"]:
         raise ValueError(f"{at} match 'email' must be an address with an '@'.")
-    _validate_claims(value.get("claim"), at)
+    _validate_claims(value.get("claim", {}), at)
     return dict(value)
 
 
 def _validate_claims(claims: Json, at: str) -> None:
-    if claims is None:
-        return
     if not isinstance(claims, Mapping):
         raise ValueError(f"{at} match 'claim' must be an object.")
     if any(not path or not isinstance(expected, str) or not expected for path, expected in claims.items()):

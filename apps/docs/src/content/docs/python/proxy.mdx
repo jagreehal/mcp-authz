@@ -73,9 +73,15 @@ upstream sees it, with the call's own arguments. A price with
 `approval: {"when": [...]}` asks only when the arguments meet a condition, and
 asks when a condition cannot read its argument. A no, a timeout
 (`approval_timeout`, 45 seconds by default) or an approver that raises answers
-`403` with `-32003`, and the audit log records the call as `refused`. A yes
-puts the approver in the outcome event's `approved_by`. A policy that prices an
+`403` with `-32003`, and the audit log records the call as `refused`.
+`error.data.reason` says which: `approval_refused`, `approval_timeout` or
+`approval_unavailable`. A yes puts the approver in the outcome event's `approved_by`. A policy that prices an
 approval fails at construction when no `on_approval` is given.
+
+A yes covers one request. A retry that brings the input an upstream asked for is
+asked about again, with the answers in `request.input_responses`, and so is a
+`tasks/update` to a task such a tool started. See
+[An approval covers one call, once](/mcp-authz/concepts/approval/#an-approval-covers-one-call-once).
 
 ## It is stricter than the in-process seams
 

@@ -250,7 +250,8 @@ npx mcp-authz serve
 
 Runs a deployment from its config, by default `mcp-authz.config.ts`, `.mts`,
 `.js`, `.mjs` or `.json` in the current directory. It compiles the policy,
-checks the deployment, and listens. See
+checks the deployment, and listens. Send it `SIGUSR2` to
+[read the policy and contracts again](/mcp-authz/typescript/config/#changing-the-policy-without-a-restart). See
 [Deployment config](/mcp-authz/typescript/config/#running-it).
 
 ## Recording a server

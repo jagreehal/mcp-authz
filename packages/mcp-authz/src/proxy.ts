@@ -42,7 +42,7 @@ import type {
   ProxyResourceIndex,
   Target,
 } from './proxy-context';
-import { auditedCall, recordAttempt, recordedOnCompletion } from './proxy-audit';
+import { auditedCall, invocationOf, recordAttempt, recordedOnCompletion } from './proxy-audit';
 import { approval } from './proxy-approval';
 import { rewriteAnswer } from './proxy-rewrite';
 import type { Answered } from './proxy-rewrite';
@@ -97,17 +97,16 @@ export function createMcpProxy<P extends string = string>(
       call.id = idOf(route);
       // Resolved once: the contract is checked against what the upstream shows the credential the call goes on.
       const credential = await credentialFor(upstream, principal, { token: auth.token });
-      await s.price(principal, route, credential);
+      const invocation = await s.price(principal, route, credential);
       await s.resume(call, route, principal);
-      const audited = await s.audit(call, route, principal);
-      await s.approve(call, route, audited);
+      const audited = await s.audit(call, invocation, principal);
+      await s.approve(call, invocation, audited);
       const upstreamResponse = await s.forward(call, credential);
 
       const answer = await s.rewrite(upstreamResponse, {
         route,
         principal,
         credential,
-        approvedBy: audited?.approvedBy,
       });
 
       // The call ends when the client has the whole answer, not when headers arrive.
@@ -418,15 +417,15 @@ function proxySteps<P extends string>(context: ProxyContext<P>) {
       return ok(result.preflight.route);
     },
 
-    /** Refuse any method not on the list, and anything unpriced, unpermitted or changed. */
+    /** Refuse any method not on the list, and anything unpriced, unpermitted or changed; else what it invokes. */
     price: async (
       principal: Principal<P>,
       route: TrustedMcpRoute,
       credential: UpstreamCredential,
-    ): AsyncResult<undefined, Response> => {
-      const denied = await authorizeMessage(context, { principal, credential }, route);
+    ): AsyncResult<TrustedMcpRoute, Response> => {
+      const priced = await authorizeMessage(context, { principal, credential }, route);
 
-      return denied ? err(denied) : ok(undefined);
+      return priced instanceof Response ? err(priced) : ok(priced.invocation);
     },
 
     /** Open the sealed `requestState` a retry carries, and send the upstream its own. */
@@ -449,7 +448,6 @@ function proxySteps<P extends string>(context: ProxyContext<P>) {
         );
       }
 
-      call.resumed = opened.resumed;
       call.request = unsealedRequest(call.request, route, opened.resumed);
 
       return ok(undefined);
@@ -473,24 +471,16 @@ function proxySteps<P extends string>(context: ProxyContext<P>) {
       route: TrustedMcpRoute,
       audited: Audited | undefined,
     ): AsyncResult<undefined, Response> => {
-      // Approved on an earlier round of this same call, by the same caller.
-      if (call.resumed?.approvedBy !== undefined) {
-        if (audited !== undefined) {
-          audited.approvedBy = call.resumed.approvedBy;
-        }
-
-        return ok(undefined);
-      }
-
       const refused = await approval(route, audited, context);
 
       if (refused === undefined) {
         return ok(undefined);
       }
 
-      await call.finish?.(refused, { refused: true });
+      const { refusal, message } = refused;
+      await call.finish?.(message, { refused: true });
 
-      return err(jsonRpcError(403, { code: -32_003, message: refused }, call.id));
+      return err(jsonRpcError(403, { code: -32_003, message, data: { reason: refusal } }, call.id));
     },
 
     /** Swap the caller's credential for the upstream one and forward. */
@@ -586,15 +576,19 @@ async function authorizeMessage<P extends string>(
   context: ProxyContext<P>,
   who: { principal: Principal<P>; credential: UpstreamCredential },
   route: TrustedMcpRoute,
-): Promise<Response | undefined> {
+): Promise<Response | Priced> {
   if (PASS_THROUGH.has(route.method)) {
-    return undefined;
+    return { invocation: route };
   }
 
   const refusal = await refusalOf(context, who, route);
 
-  if (refusal === undefined || 'response' in refusal) {
-    return refusal?.response;
+  if ('invocation' in refusal) {
+    return refusal;
+  }
+
+  if ('response' in refusal) {
+    return refusal.response;
   }
 
   const { onDecision, emitter } = context.options;
@@ -611,16 +605,23 @@ async function authorizeMessage<P extends string>(
 /** A policy refusal, and why; or an answer that is not one, such as a malformed request. */
 type Refusal = { because: string } | { response: Response };
 
+/** A message that may go on, and the call it makes or, for `tasks/update`, continues: that is what is audited and approved. */
+type Priced = { invocation: TrustedMcpRoute };
+
 async function refusalOf<P extends string>(
   context: ProxyContext<P>,
   { principal, credential }: { principal: Principal<P>; credential: UpstreamCredential },
   route: TrustedMcpRoute,
-): Promise<Refusal | undefined> {
+): Promise<Refusal | Priced> {
   const can = granting(principal, context.permissions);
   const tasks = await taskRefusal(context, { principal, can }, route);
 
-  if (tasks !== undefined || TASK_METHODS.has(route.method)) {
+  if (!('startedBy' in tasks)) {
     return tasks;
+  }
+
+  if (TASK_METHODS.has(route.method)) {
+    return { invocation: invocationOf(route, tasks.startedBy) };
   }
 
   const reached = reach(route);
@@ -659,7 +660,7 @@ async function refusalOf<P extends string>(
     return { because: changed };
   }
 
-  return argumentRefusal(route, reached, context);
+  return argumentRefusal(route, reached, context) ?? { invocation: route };
 }
 
 /** The arguments a tool takes are part of what was approved. */
@@ -677,32 +678,28 @@ function argumentRefusal<P extends string>(
 }
 
 /**
- * Why a message may not reach the tasks it names, or `undefined` when each
- * was started by this caller through a tool they may still call. Someone
+ * Why a message may not reach the tasks it names, or the tool that started each
+ * when this caller started them all through a tool they may still call. Someone
  * else's task reads as no task at all: its id says nothing about whether it exists.
  */
 async function taskRefusal<P extends string>(
   context: ProxyContext<P>,
   { principal, can }: { principal: Principal<P>; can: (permission: string) => boolean },
   route: TrustedMcpRoute,
-): Promise<Refusal | undefined> {
+): Promise<Refusal | { startedBy: Array<string> }> {
   const tasks = tasksReached(route);
 
   if (tasks === undefined) {
     return { because: `a ${route.method} that names no task, or names one other than by its id` };
   }
 
+  const startedBy: Array<string> = [];
+
   for (const taskId of tasks) {
     const owner = await context.tasks.get(taskId);
 
     if (!owns(owner, principal, context.options.server)) {
-      return {
-        response: jsonRpcError(
-          400,
-          { code: -32_602, message: `Invalid params: no task '${taskId}'.` },
-          idOf(route),
-        ),
-      };
+      return { response: noSuchTask(taskId, route) };
     }
 
     const permission = context.permissions.get(owner.tool);
@@ -710,9 +707,16 @@ async function taskRefusal<P extends string>(
     if (permission === undefined || !can(permission)) {
       return { because: `the permission for '${owner.tool}', which started task '${taskId}'` };
     }
+
+    startedBy.push(owner.tool);
   }
 
-  return undefined;
+  return { startedBy };
+}
+
+/** The same answer for someone else's task as for one that never existed. */
+function noSuchTask(taskId: string, route: TrustedMcpRoute): Response {
+  return jsonRpcError(400, { code: -32_602, message: `Invalid params: no task '${taskId}'.` }, idOf(route));
 }
 
 /** The record labels a target reaches when the principal may reach it, or why it may not. */

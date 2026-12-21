@@ -1419,12 +1419,30 @@ class TestApproval:
         response = await _rpc(proxy, "tools/call", {"name": "update_case"}, token="alice@acme.com")
 
         assert response.status_code == 403
-        assert response.json()["error"] == {"code": -32003, "message": "update_case was not approved: not today"}
+        assert response.json()["error"] == {
+            "code": -32003,
+            "message": "update_case was not approved: not today",
+            "data": {"reason": "approval_refused"},
+        }
         assert upstream.requests == []
         assert [(event.phase, event.decision, event.approved_by, event.error) for event in events] == [
             ("attempt", "allow", None, None),
             ("refused", "deny", "lead@acme.com", "update_case was not approved: not today"),
         ]
+
+    async def test_tells_the_client_silence_and_a_broken_approver_from_a_no(self) -> None:
+        async def never(_: ApprovalRequest) -> ApprovalDecision:
+            await asyncio.sleep(10)
+            raise AssertionError("unreachable")
+
+        async def own_timeout(_: ApprovalRequest) -> ApprovalDecision:
+            # What a Slack client raises when Slack hangs, which is not the person's silence.
+            raise asyncio.TimeoutError("slack timed out")
+
+        for approver, reason in ((never, "approval_timeout"), (own_timeout, "approval_unavailable")):
+            proxy = _proxy(compiled=_compiled(tools=UPDATE_ALWAYS), on_approval=approver, approval_timeout=0.02)
+            response = await _rpc(proxy, "tools/call", {"name": "update_case"}, token="alice@acme.com")
+            assert response.json()["error"]["data"] == {"reason": reason}
 
     async def test_asks_only_about_calls_whose_arguments_meet_a_condition(self) -> None:
         asked: list[ApprovalRequest] = []

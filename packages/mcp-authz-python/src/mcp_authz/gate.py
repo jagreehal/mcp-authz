@@ -17,11 +17,14 @@ from __future__ import annotations
 import functools
 import inspect
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar, cast
 
+from mcp import UriTemplate
 from mcp.server import MCPServer
-from mcp.shared.exceptions import MCPError
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.prompts.base import Prompt
+from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
 
 from .audit import (
     AuditErrorSink,
@@ -31,10 +34,65 @@ from .audit import (
     new_call_id,
     now,
 )
+from .canonical_json import Json
 from .policy import Principal
-from .server import ApprovalPredicate, ApprovalSink, request_approval, without_context
+from .server import (
+    ApprovalPredicate,
+    ApprovalSink,
+    ending_of,
+    input_responses_of,
+    request_approval,
+    without_context,
+)
 
 _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
+
+#: The parameter a gated tool that takes no Context of its own gets one through, for the answers a retry brings.
+_HIDDEN_CONTEXT = "mcp_authz_context"
+
+
+def _answers(hidden: Context[Any, Any] | None, arguments: Iterable[object]) -> Json:
+    """What the client answered this round, from the request the SDK is serving."""
+
+    context = hidden or next((value for value in arguments if isinstance(value, Context)), None)
+    if context is None:
+        return None
+    try:
+        params = context.request_context.params
+    except ValueError:  # called directly, outside a request
+        return None
+    return input_responses_of(params)
+
+
+def _resource_handler(guarded: _CallableT, function: Callable[..., Any], uri: str) -> _CallableT:
+    """A template's handler is passed the request's Context; a static resource cannot take one, nor be retried."""
+
+    return _with_context(guarded, function) if UriTemplate.parse(uri).variable_names else guarded
+
+
+def _prompt_with_context(prompt: Prompt, fn: Callable[..., Any]) -> Prompt:
+    """The prompt run by ``fn``, passed the request's Context under the prompt's own name for it, or the hidden one."""
+
+    return prompt.model_copy(update={"fn": fn, "context_kwarg": prompt.context_kwarg or _HIDDEN_CONTEXT})
+
+
+def _with_context(guarded: _CallableT, function: Callable[..., Any]) -> _CallableT:
+    """``guarded``, passed the request's Context by the SDK even when the tool takes none, unseen in its schema."""
+
+    if find_context_parameter(function) is not None:
+        return guarded
+    try:
+        signature = inspect.signature(function, eval_str=True)
+    except NameError:  # an annotation that does not resolve: the SDK cannot read it either
+        return guarded
+    parameters = list(signature.parameters.values())
+    at = next((i for i, p in enumerate(parameters) if p.kind is inspect.Parameter.VAR_KEYWORD), len(parameters))
+    parameters.insert(
+        at, inspect.Parameter(_HIDDEN_CONTEXT, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Context)
+    )
+    object.__setattr__(guarded, "__signature__", signature.replace(parameters=parameters))
+    object.__setattr__(guarded, "__annotations__", {**inspect.get_annotations(function), _HIDDEN_CONTEXT: Context})
+    return guarded
 
 
 def gate(
@@ -115,6 +173,7 @@ def gate(
 
         @functools.wraps(function)
         async def guarded(*args: Any, **kwargs: Any) -> Any:
+            hidden = kwargs.pop(_HIDDEN_CONTEXT, None)
             call_id = new_call_id()
             bound = signature.bind_partial(*args, **kwargs)
             bound.apply_defaults()
@@ -126,9 +185,10 @@ def gate(
                 # server was written by somebody else.
                 await _call_audit(on_audit, event("attempt", call_id))
             started = time.perf_counter()
+            approver: str | None = None
             try:
                 if ask:
-                    await request_approval(
+                    approver = await request_approval(
                         on_approval=on_approval,
                         approval_timeout=approval_timeout,
                         kind=kind,
@@ -136,32 +196,25 @@ def gate(
                         permission=permission,
                         arguments=arguments,
                         principal=principal,
+                        input_responses=_answers(hidden, bound.arguments.values()),
                     )
                 result = function(*args, **kwargs)
                 value = await result if inspect.isawaitable(result) else result
-            except MCPError as mcp_error:
-                data = mcp_error.data if isinstance(mcp_error.data, Mapping) else {}
-                refused = data.get("reason") == "approval_refused"
-                by = data.get("by")
-                await deliver_terminal_audit(
-                    on_audit,
-                    on_audit_error,
-                    event(
-                        "refused" if refused else "failure",
-                        call_id,
-                        started,
-                        decision="deny" if refused else "allow",
-                        approved_by=by if isinstance(by, str) else None,
-                        error=str(data.get("detail") or mcp_error.message),
-                    ),
-                )
-                raise
             except Exception as error:
-                await deliver_terminal_audit(
-                    on_audit, on_audit_error, event("failure", call_id, started, error=str(error))
+                end = ending_of(error, approver)
+                ended = event(
+                    end.phase,
+                    call_id,
+                    started,
+                    decision=end.decision,
+                    approved_by=end.approved_by,
+                    error=end.error,
                 )
+                await deliver_terminal_audit(on_audit, on_audit_error, ended)
                 raise
-            await deliver_terminal_audit(on_audit, on_audit_error, event("success", call_id, started))
+            await deliver_terminal_audit(
+                on_audit, on_audit_error, event("success", call_id, started, approved_by=approver)
+            )
             return value
 
         return guarded
@@ -171,7 +224,7 @@ def gate(
         permission = _permission(tool_name, "tool", tool_name)
         needed = _approval_for(tool_name, "tool", tool_name)
         wrapped = (
-            _guard(fn, kind="tool", name=tool_name, permission=permission, needed=needed)
+            _with_context(_guard(fn, kind="tool", name=tool_name, permission=permission, needed=needed), fn)
             if needed is not None or on_audit is not None
             else fn
         )
@@ -187,7 +240,7 @@ def gate(
         to_add = prompt
         if (needed is not None or on_audit is not None) and getattr(prompt, "fn", None) is not None:
             wrapped_fn = _guard(prompt.fn, kind="prompt", name=prompt_name, permission=permission, needed=needed)
-            to_add = prompt.model_copy(update={"fn": wrapped_fn})
+            to_add = _prompt_with_context(prompt, wrapped_fn)
         original_add_prompt(to_add)
         if not principal.can(permission):
             server.remove_prompt(prompt_name)
@@ -221,7 +274,9 @@ def gate(
 
         def decorate(function: _CallableT) -> _CallableT:
             to_register = (
-                _guard(function, kind="resource", name=uri, permission=permission, needed=needed)
+                _resource_handler(
+                    _guard(function, kind="resource", name=uri, permission=permission, needed=needed), function, uri
+                )
                 if needed is not None or on_audit is not None
                 else function
             )

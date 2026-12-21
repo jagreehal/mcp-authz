@@ -156,7 +156,8 @@ npx -y mcp-contract approve contracts/cases.jsonc  # after reading the diff
 `check` prints the old and new text of each changed definition, marked
 `dangerous`, `breaking` or `additive`. `createMcpProxy` holds the upstream to
 the record at runtime: it hides a changed capability and refuses calls to it.
-Approving a change means re-recording, then redeploying.
+Approving a change means re-recording, then redeploying, or sending
+`mcp-authz serve` a `SIGUSR2` when the policy is JSON.
 
 ## Mistakes to avoid
 

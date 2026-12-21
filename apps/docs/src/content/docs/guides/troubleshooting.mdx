@@ -28,7 +28,9 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 | `forbidden/policy_denied` on a direct call             | Same cause, reached by name instead of by listing                   |
 | `forbidden/policy_denied` on every call, listings too  | The caller matched no rule, so they hold nothing. By design         |
 | `forbidden/undeclared_capability`                      | Registered on `.mcp` directly, so no permission prices it           |
-| `forbidden/approval_refused`                           | A person declined, said nothing in time, or approved without a name |
+| `forbidden/approval_refused`                           | A person declined                                                   |
+| `forbidden/approval_timeout`                           | Nobody answered within `approval_timeout`                           |
+| `forbidden/approval_unavailable`                       | `on_approval` raised, or approved without a name                    |
 
 </TabItem>
 </Tabs>

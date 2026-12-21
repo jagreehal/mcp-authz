@@ -123,8 +123,9 @@ TypeScript widens its strings.
 - **Sealed `requestState`.** When a tool call answers `input_required` or
   `upload_required`, the client gets a signed copy of the upstream's state,
   bound to the caller and the exact arguments. A retry with any other state is
-  a 400 with `-32602`. Approval is asked once across the rounds. File bytes go
-  straight to the upstream's upload URL.
+  a 400 with `-32602`. A priced approval is asked for each round, with the
+  answers in `request.inputResponses`, and for `tasks/update` to a task such a
+  tool started. File bytes go straight to the upstream's upload URL.
 - **Unpriced means unreachable.** A capability the policy does not price is
   refused, so an upstream that adds a tool gets nothing from your credential.
 - **Definitions held to the record.** A capability whose live definition
@@ -163,7 +164,9 @@ TypeScript widens its strings.
 | `onAudit`, `onAuditError`, `onDecision`, `onSecurityEvent`, `emitter` | none      | See the mcp-authz-audit and mcp-authz-otel skills                            |
 
 A refused approval returns HTTP 403 with JSON-RPC `-32003`
-`<name> was not approved: <reason>` and an audit event with `phase: 'refused'`.
+`<name> was not approved: <reason>`, with `error.data.reason` set to
+`approval_refused`, `approval_timeout` or `approval_unavailable`, and an audit
+event with `phase: 'refused'`.
 
 ## Sign-in through a provider
 
@@ -300,6 +303,7 @@ takes `text`, `json`, `markdown` or `sarif`.
 | Every Worker request recompiles and refetches signing keys | The proxy is built per request                          | Build it once: `proxy ??= proxyFromEnv(env)`, then `(await proxy)(request)` |
 | `its requestState was not issued here` on a retry          | Instances sign with different keys                      | Set the same `requestStateKey` (`env('NAME')` in the config) everywhere     |
 | `no task '<id>'` for the person who started it             | Instances keep tasks in their own memory                | Pass every instance one shared `tasks` store                                |
+| `Reload failed, still serving bundle ...` on `SIGUSR2`     | The new policy does not compile, or is a `.ts`/`.js`    | Fix it and signal again; restart for a module policy                        |
 | `... is not the file recorded for skill:x`                 | The upstream changed a skill file                       | `mcp-contract check`, read the diff, `approve`, redeploy                    |
 
 Related skills: mcp-authz-permission-map, mcp-authz-gate (cheaper when a wrap

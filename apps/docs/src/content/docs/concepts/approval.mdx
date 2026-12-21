@@ -82,6 +82,23 @@ sees one service account.
   outage. An answer arriving after the deadline changes nothing: the caller has already been told no.
 </Aside>
 
+## An approval covers one call, once
+
+A yes applies to the call the person was shown and to nothing after it. Nothing
+stores it or hands it to the client, so there is no approval to replay.
+
+A call can take several rounds: the server asks for more input, and the client
+sends the call again with the answers. Each round is asked about on its own, and
+the request carries the answers as `inputResponses` (`input_responses` in Python), so a person who agreed to a refund of 25 has not agreed to one of
+2,500 typed in later. At the proxy, input sent to a task that is already running
+(`tasks/update`) is asked about as a call of the tool that started it. Its
+`arguments` are empty: the task's own are not in the request, and any the client
+adds are ignored.
+
+An approved call that asks for input once is two questions to the approver. If
+your `onApproval` answers some rounds without a person, that rule is yours to
+write, and `inputResponses` is what to judge it on.
+
 ## This is not the permission check again
 
 The caller already holds `cases:delete`. Approval is the separate question of
@@ -92,12 +109,31 @@ register something, because it turns on arguments that do not exist until the
 call. An approval-gated capability therefore stays visible in `tools/list` and
 is refused on invocation, unlike an unpermitted one.
 
+## Why a call was refused
+
+A client can tell a person's no from nobody answering:
+
+| Reason                 | What happened                                                                 |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| `approval_refused`     | A person said no                                                              |
+| `approval_timeout`     | Nobody answered before the deadline                                           |
+| `approval_unavailable` | `onApproval` threw, or gave no usable answer, such as a yes that names nobody |
+
+Both proxies send it as `error.data.reason` beside code `-32003`. In Python's
+embedded modes it is `reason` in the error's data. In TypeScript's it is
+`refusal` on the `ApprovalRefusedError`, and in the text the client sees,
+because the SDK passes on nothing else:
+`delete_case was not approved (approval_timeout): no answer within 45000ms`.
+
+None of the three is an instruction to try again. A client that retries every
+`approval_timeout` by itself sends the same person the same question until they
+say yes to stop it. Let the caller decide.
+
 A refusal reaches the handler's place as an `ApprovalRefusedError` carrying the
 capability and, when there was one, the person who declined. The audit event is
 `phase: 'refused'` with `decision: 'deny'`, and its `durationMs` covers the
 wait, so the log shows what a call actually cost rather than what the handler
-did. In Python the caller sees
-`{"error": "forbidden", "reason": "approval_refused"}`.
+did.
 
 ## A capability with nowhere to ask fails at boot
 

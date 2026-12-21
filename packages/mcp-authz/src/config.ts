@@ -12,7 +12,9 @@ import { createPortal } from './portal';
 import { authenticatorFor, createMcpProxy } from './proxy';
 import type { McpProxyOptions } from './proxy';
 import type { ApprovalSink, AuditSink } from './tools';
+import { memoryTaskStore } from './proxy-tasks';
 import type { TaskStore } from './proxy-tasks';
+import { verifierFor } from './verifier';
 
 /**
  * Where a deployment runs, who signs in and which servers it fronts: the half
@@ -350,9 +352,42 @@ export type FromConfigOptions<P extends string = string> = {
 export async function fromConfig<P extends string>(
   options: FromConfigOptions<P>,
 ): Promise<(request: Request) => Promise<Response>> {
-  const { config, compiled } = options;
+  return deploymentFrom<P>(options)(options.compiled);
+}
 
-  const diagnostics = validateDeployment({ config, compiled, env: options.env });
+/**
+ * `fromConfig` for one policy after another, as a reload serves them. The
+ * login is resolved once: discovery is not asked again, and the verifier keeps
+ * the signing keys it has fetched.
+ */
+export function deploymentFrom<P extends string>(
+  options: Omit<FromConfigOptions<P>, 'compiled'>,
+): (compiled: CompiledPolicy<P>) => Promise<(request: Request) => Promise<Response>> {
+  const { config } = options;
+  // Shared by every build, so a running task still answers to the person who started it.
+  const tasks = options.tasks ?? memoryTaskStore();
+  let signedIn: Promise<SignIn> | undefined;
+
+  return async (compiled) => {
+    checkDeployment(options, compiled);
+
+    const read = resolver(options.env);
+    const resourceServerUrl = new URL(read(config.url));
+    signedIn ??= signIn(config.login, read, resourceServerUrl).catch((error: unknown) => {
+      signedIn = undefined;
+      throw error;
+    });
+
+    return handlerFor({ ...options, tasks, compiled }, { resourceServerUrl, ...(await signedIn) }, read);
+  };
+}
+
+/** Refuses a deployment with errors, after telling `onWarnings` the rest. */
+function checkDeployment<P extends string>(
+  options: Omit<FromConfigOptions<P>, 'compiled'>,
+  compiled: CompiledPolicy<P>,
+): void {
+  const diagnostics = validateDeployment({ config: options.config, compiled, env: options.env });
   const problems = diagnostics.filter((diagnostic) => diagnostic.severity === 'error');
 
   options.onWarnings?.(diagnostics.filter((diagnostic) => diagnostic.severity !== 'error'));
@@ -360,11 +395,45 @@ export async function fromConfig<P extends string>(
   if (problems.length > 0) {
     throw new Error(`The deployment is not valid:\n  ${problems.map((p) => p.message).join('\n  ')}`);
   }
+}
 
-  const read = resolver(options.env);
-  const resourceServerUrl = new URL(read(config.url));
-  const login = await loginOf(config.login, read, resourceServerUrl);
-  const shared = sharedOptions(options, { resourceServerUrl, ...login, compiled }, read);
+type SignIn = Omit<Login, 'verifier'> & Pick<McpProxyOptions, 'tokenVerifier' | 'identityFromAuth'>;
+
+/** The login, with its verifier built: built once, it keeps the keys it fetched. */
+async function signIn(
+  login: LoginConfig,
+  read: (setting: Setting) => string,
+  resourceServerUrl: URL,
+): Promise<SignIn> {
+  const resolvedLogin = await loginOf(login, read, resourceServerUrl);
+  const resolved = verifierFor({ ...resolvedLogin, resourceServerUrl });
+  const { oauthMetadata, requiredScopes, dpop } = resolvedLogin;
+
+  const signedIn: SignIn = {
+    oauthMetadata,
+    tokenVerifier: resolved.tokenVerifier,
+    identityFromAuth: resolved.mapIdentity,
+  };
+
+  if (requiredScopes !== undefined) {
+    signedIn.requiredScopes = requiredScopes;
+  }
+
+  if (dpop !== undefined) {
+    signedIn.dpop = dpop;
+  }
+
+  return signedIn;
+}
+
+function handlerFor<P extends string>(
+  options: FromConfigOptions<P>,
+  login: SignIn & { resourceServerUrl: URL },
+  read: (setting: Setting) => string,
+): (request: Request) => Promise<Response> {
+  const { config, compiled } = options;
+
+  const shared = sharedOptions(options, { ...login, compiled }, read);
 
   // Each server behind its own proxy, with its own credential: one upstream's key never reaches another.
   const proxies = Object.fromEntries(

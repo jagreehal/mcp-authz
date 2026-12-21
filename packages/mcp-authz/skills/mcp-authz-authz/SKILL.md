@@ -140,8 +140,12 @@ tool(
 `audit` names what the call touched. `approval` is `true` or a predicate on the
 arguments; it asks a second person after the permission check passed. Pass
 `onApproval` to `server()` (it receives `{ issuer, sub, email, kind, name,
-permission, arguments, resource, at }` and returns `{ approved: true, by }` or
-`{ approved: false, by?, reason? }`). Silence past `approvalTimeoutMs` (default 45000) is a refusal. Wire `onAudit` as in the mcp-authz-audit skill.
+permission, arguments, inputResponses?, resource, at }` and returns
+`{ approved: true, by }` or `{ approved: false, by?, reason? }`). Silence past
+`approvalTimeoutMs` (default 45000) is a refusal. A refusal throws
+`ApprovalRefusedError`, whose `refusal` is `approval_refused`,
+`approval_timeout` or `approval_unavailable`. Wire `onAudit` as in the
+mcp-authz-audit skill.
 
 ## Callers without a person
 

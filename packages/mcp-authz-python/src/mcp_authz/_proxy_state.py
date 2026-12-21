@@ -3,10 +3,10 @@
 A request that needs more input (an elicitation, a file upload) comes back as an
 ``input_required`` or ``upload_required`` result carrying ``requestState``, and the
 client sends the same request again with it. The client can write anything
-there, so the proxy seals what the upstream sent to the caller, the exact call
-and the approval already given, and opens the seal on the retry. The upstream
-only ever sees state it issued, for the call it issued it for, from the person
-it issued it to, and the person who approved the call is not asked again.
+there, so the proxy seals what the upstream sent to the caller and the exact
+call, and opens the seal on the retry. The upstream only ever sees state it
+issued, for the call it issued it for, from the person it issued it to. An
+approval is not carried: a retry brings answers its approver never saw.
 """
 
 from __future__ import annotations
@@ -35,10 +35,9 @@ ASKS_FOR_INPUT = frozenset({"input_required", "upload_required"})
 
 @dataclass(frozen=True, slots=True)
 class Resumed:
-    """What a sealed state carries: the upstream's own state, and who approved the call on an earlier round."""
+    """What a sealed state carries: the upstream's own state, if it sent any."""
 
     state: str | None = None
-    approved_by: str | None = None
 
 
 class StateSeal:
@@ -54,8 +53,6 @@ class StateSeal:
         claims: dict[str, Json] = {"call": _call_digest(principal, params)}
         if resumed.state is not None:
             claims["st"] = resumed.state
-        if resumed.approved_by is not None:
-            claims["by"] = resumed.approved_by
         expires = datetime.now(tz=timezone.utc) + STATE_TTL
         return jwt.encode({**claims, "aud": self._audience, "exp": expires}, self._secret, algorithm="HS256")
 
@@ -66,14 +63,10 @@ class StateSeal:
             claims = jwt.decode(token, self._secret, algorithms=["HS256"], audience=self._audience)
         except jwt.PyJWTError:
             return "its requestState was not issued here, or has expired"
-        state, by = claims.get("st"), claims.get("by")
-        if claims.get("call") != _call_digest(principal, params) or not _optional_strings(state, by):
+        state = claims.get("st")
+        if claims.get("call") != _call_digest(principal, params) or not isinstance(state, (str, type(None))):
             return "its requestState was issued for another caller or another request"
-        return Resumed(state, by)
-
-
-def _optional_strings(*values: Json) -> bool:
-    return all(value is None or isinstance(value, str) for value in values)
+        return Resumed(state)
 
 
 def retried_state(method: str, params: Mapping[str, Json]) -> str | None:

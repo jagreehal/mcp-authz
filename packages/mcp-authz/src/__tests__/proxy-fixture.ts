@@ -273,7 +273,7 @@ function withUris(definitions: Recorded, uris: Record<string, string> | undefine
 
 type PassedThrough = Pick<
   McpProxyOptions,
-  'maxRequestBytes' | 'capabilityScopes' | 'onApproval' | 'onAudit' | 'dpop'
+  'maxRequestBytes' | 'capabilityScopes' | 'onApproval' | 'approvalTimeoutMs' | 'onAudit' | 'dpop'
 >;
 
 /** The proxy options a fixture sets only when a test gives them. */
@@ -286,6 +286,10 @@ function passedThrough(options: PassedThrough): PassedThrough {
 
   if (options.capabilityScopes !== undefined) {
     passed.capabilityScopes = options.capabilityScopes;
+  }
+
+  if (options.approvalTimeoutMs !== undefined) {
+    passed.approvalTimeoutMs = options.approvalTimeoutMs;
   }
 
   if (options.onApproval !== undefined) {
@@ -308,6 +312,7 @@ export async function proxyFixture(options: {
   capabilityScopes?: Record<string, string>;
   permissions?: Record<string, CapabilityEntry<'cases:read' | 'cases:write'>>;
   onApproval?: ApprovalSink;
+  approvalTimeoutMs?: number;
   maxRequestBytes?: number;
   resourceUris?: Record<string, string>;
   rugPull?: boolean;

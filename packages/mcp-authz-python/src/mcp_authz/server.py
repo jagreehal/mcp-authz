@@ -11,7 +11,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 
 from mcp import UriTemplate
 from mcp.server import MCPServer
@@ -32,13 +32,26 @@ from .audit import (
     new_call_id,
     now,
 )
+from .canonical_json import Json
 from .identity import Identity
 from .policy import Policy, Principal
 
 _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
 _PERMISSION_DENIED = -32003
 _principal_context = contextvars.ContextVar[Principal | None]("mcp_authz_principal", default=None)
-_capability_context = contextvars.ContextVar[tuple[str, str] | None]("mcp_authz_capability", default=None)
+
+
+@dataclass(slots=True)
+class _ActiveCall:
+    """The invocation being served, shared by reference: an approval given inside the handler reaches its audit."""
+
+    method: str
+    capability: str
+    approved_by: str | None = None
+    input_responses: Json = None
+
+
+_active_call = contextvars.ContextVar[_ActiveCall | None]("mcp_authz_active_call", default=None)
 _KINDS = {"tools/call": "tool", "prompts/get": "prompt", "resources/read": "resource"}
 
 
@@ -59,6 +72,9 @@ class ApprovalRequest:
     permission: str
     arguments: Mapping[str, Any]
     at: str
+    #: The answers the client sends with this round when the server asked for more input, as sent.
+    #: ``None`` on a first call. Each round is asked about on its own.
+    input_responses: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,11 +86,29 @@ class ApprovalDecision:
     reason: str | None = None
 
     def __post_init__(self) -> None:
-        if self.approved and not self.by:
+        if self.approved and not (self.by or "").strip():
             raise ValueError("An approval must name who gave it.")
 
 
 ApprovalSink = Callable[[ApprovalRequest], Awaitable[ApprovalDecision]]
+
+#: Why a call that needed a person did not run, for a client to act on: someone said no, nobody
+#: answered in time, or the approver could not be asked or gave no usable answer.
+ApprovalRefusal = Literal["approval_refused", "approval_timeout", "approval_unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalAnswer:
+    """What asking a person came to: their decision, and why it is a no when it is one."""
+
+    decision: ApprovalDecision
+    refusal: ApprovalRefusal | None = None
+
+
+def input_responses_of(params: Mapping[str, Json] | None) -> Json:
+    """The answers a call sends back when the server asked for more input, as sent; ``None`` on a first call."""
+
+    return None if params is None else params.get("inputResponses")
 
 
 def without_context(arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -89,20 +123,43 @@ def without_context(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in arguments.items() if not isinstance(value, Context)}
 
 
-async def ask_approval(
-    on_approval: ApprovalSink, request: ApprovalRequest, approval_timeout: float
-) -> ApprovalDecision:
+async def ask_approval(on_approval: ApprovalSink, request: ApprovalRequest, approval_timeout: float) -> ApprovalAnswer:
     """A person's answer, a refusal once the deadline passes, and a refusal when the approver breaks."""
 
+    async def ask() -> ApprovalDecision:
+        return await on_approval(request)
+
+    asking = asyncio.create_task(ask())
     try:
-        return await asyncio.wait_for(on_approval(request), approval_timeout)
-    except asyncio.TimeoutError:
-        # Not the builtin: before 3.11 `asyncio.TimeoutError` is its own class,
-        # so catching `TimeoutError` there loses the deadline and reports the
-        # silence as an unnamed error instead.
-        return ApprovalDecision(False, reason=f"no answer within {approval_timeout}s")
+        # Not `wait_for`: it raises the same TimeoutError an approver's own client does when Slack hangs.
+        if not (await asyncio.wait({asking}, timeout=approval_timeout))[0]:
+            silence = ApprovalDecision(False, reason=f"no answer within {approval_timeout}s")
+            return ApprovalAnswer(silence, "approval_timeout")
+        decision = asking.result()
+        return ApprovalAnswer(decision, None if decision.approved else "approval_refused")
     except Exception as error:  # noqa: BLE001 - a broken approver refuses, it does not admit
-        return ApprovalDecision(False, reason=str(error))
+        return ApprovalAnswer(ApprovalDecision(False, reason=str(error)), "approval_unavailable")
+    finally:
+        asking.cancel()
+
+
+class _ApprovalRefusedError(MCPError):
+    """A refusal by its type, so a tool's own error cannot be recorded as one."""
+
+    def __init__(self, capability: str, refusal: ApprovalRefusal, decision: ApprovalDecision) -> None:
+        self.by = decision.by
+        self.detail = decision.reason or "refused"
+        super().__init__(
+            _PERMISSION_DENIED,
+            "Not approved",
+            {
+                "error": "forbidden",
+                "reason": refusal,
+                "capability": capability,
+                "by": self.by,
+                "detail": self.detail,
+            },
+        )
 
 
 async def request_approval(
@@ -114,8 +171,9 @@ async def request_approval(
     permission: str,
     arguments: Mapping[str, Any],
     principal: Principal,
-) -> None:
-    """Ask a person, but not forever.
+    input_responses: Json = None,
+) -> str | None:
+    """Ask a person, but not forever, and return who said yes.
 
     The deadline is what keeps this a library rather than a service. The caller
     is still on the other end of an open request, so nothing has to survive a
@@ -138,20 +196,30 @@ async def request_approval(
         permission=permission,
         arguments=arguments,
         at=datetime.now(timezone.utc).isoformat(),
+        input_responses=input_responses,
     )
-    decision = await ask_approval(on_approval, request, approval_timeout)
-    if not decision.approved:
-        raise MCPError(
-            _PERMISSION_DENIED,
-            "Not approved",
-            {
-                "error": "forbidden",
-                "reason": "approval_refused",
-                "capability": name,
-                "by": decision.by,
-                "detail": decision.reason or "refused",
-            },
-        )
+    answer = await ask_approval(on_approval, request, approval_timeout)
+    if answer.refusal is not None:
+        raise _ApprovalRefusedError(name, answer.refusal, answer.decision)
+    return answer.decision.by
+
+
+@dataclass(frozen=True, slots=True)
+class CallEnding:
+    """How the audit log records a call that raised."""
+
+    phase: str
+    decision: str
+    approved_by: str | None
+    error: str
+
+
+def ending_of(error: Exception, approved_by: str | None) -> CallEnding:
+    """A refusal, naming who said no; or a failure, naming who approved the call that then failed."""
+
+    if isinstance(error, _ApprovalRefusedError):
+        return CallEnding("refused", "deny", error.by, error.detail)
+    return CallEnding("failure", "allow", approved_by, str(error))
 
 
 ApprovalPredicate = bool | Callable[[Mapping[str, Any]], bool]
@@ -218,24 +286,29 @@ class AuthorizationMiddleware:
                 )
         await emit_decision(self.on_decision, principal, "allow", None, self.emitter)
         reset_principal = _principal_context.set(principal)
-        reset_capability = _capability_context.set((ctx.method, capability) if capability is not None else None)
+        active = (
+            _ActiveCall(ctx.method, capability, input_responses=input_responses_of(ctx.params))
+            if capability is not None
+            else None
+        )
+        reset_active = _active_call.set(active)
         try:
-            if capability is None:
+            if active is None:
                 result = await call_next(ctx)
             else:
                 assert permission is not None
-                result = await self._audited(ctx, capability, permission, principal, call_next)
+                result = await self._audited(ctx, active, permission, principal, call_next)
             if isinstance(result, dict):
                 return self._filter_listing(ctx.method, result, principal)
             return result
         finally:
-            _capability_context.reset(reset_capability)
+            _active_call.reset(reset_active)
             _principal_context.reset(reset_principal)
 
     async def _audited(
         self,
         ctx: ServerRequestContext[Any, Any],
-        capability: str,
+        active: _ActiveCall,
         permission: str,
         principal: Principal,
         call_next: CallNext,
@@ -248,6 +321,7 @@ class AuthorizationMiddleware:
         cannot change that result.
         """
 
+        capability = active.capability
         if self.on_audit is None:
             await self._approve(ctx, capability, permission, principal)
             return await call_next(ctx)
@@ -285,25 +359,14 @@ class AuthorizationMiddleware:
         try:
             await self._approve(ctx, capability, permission, principal)
             result = await call_next(ctx)
-        except MCPError as mcp_error:
-            data = mcp_error.data if isinstance(mcp_error.data, Mapping) else {}
-            refused = data.get("reason") == "approval_refused"
-            by = data.get("by")
-            await deliver_terminal_audit(
-                self.on_audit,
-                self.on_audit_error,
-                event(
-                    "refused" if refused else "failure",
-                    decision="deny" if refused else "allow",
-                    approved_by=by if isinstance(by, str) else None,
-                    error=str(data.get("detail") or mcp_error.message),
-                ),
-            )
-            raise
         except Exception as error:
-            await deliver_terminal_audit(self.on_audit, self.on_audit_error, event("failure", error=str(error)))
+            end = ending_of(error, active.approved_by)
+            ended = event(end.phase, decision=end.decision, approved_by=end.approved_by, error=end.error)
+            await deliver_terminal_audit(self.on_audit, self.on_audit_error, ended)
             raise
-        await deliver_terminal_audit(self.on_audit, self.on_audit_error, event("success"))
+        await deliver_terminal_audit(
+            self.on_audit, self.on_audit_error, event("success", approved_by=active.approved_by)
+        )
         return result
 
     async def _principal(self) -> Principal:
@@ -354,7 +417,8 @@ class AuthorizationMiddleware:
         arguments: Mapping[str, Any],
         principal: Principal,
     ) -> None:
-        await request_approval(
+        active = _active_call.get()
+        approved_by = await request_approval(
             on_approval=self.on_approval,
             approval_timeout=self.approval_timeout,
             kind=_KINDS.get(method, method),
@@ -362,7 +426,10 @@ class AuthorizationMiddleware:
             permission=permission,
             arguments=arguments,
             principal=principal,
+            input_responses=active.input_responses if active is not None else None,
         )
+        if active is not None:
+            active.approved_by = approved_by
 
     def _approval(self, method: str, capability: str) -> bool | None:
         exact = self.approvals.get((method, capability))
@@ -532,8 +599,8 @@ class AuthorizedMCPServer:
             arguments = without_context(bound.arguments)
             if approval(arguments):
                 principal = current_principal()
-                active = _capability_context.get()
-                capability = active[1] if active is not None and active[0] == method else name
+                active = _active_call.get()
+                capability = active.capability if active is not None and active.method == method else name
                 await self._authorization._request_approval(
                     method,
                     capability,
