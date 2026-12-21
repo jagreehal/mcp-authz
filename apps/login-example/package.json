@@ -22,7 +22,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@ai-sdk/mcp": "^2.0.115",
+    "@ai-sdk/mcp": "^2.0.119",
     "@modelcontextprotocol/client": "^2.5.0",
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@^7.0.2",
@@ -30,7 +30,7 @@
     "guarded-fetch": "^0.3.0",
     "mcp-authz-test-server": "workspace:*",
     "tsdown": "^0.23.10",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^5.1.2"
   },
