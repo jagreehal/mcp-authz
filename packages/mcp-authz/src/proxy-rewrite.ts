@@ -24,12 +24,11 @@ import { STARTED_TASK } from './proxy-tasks';
 import { coveringResources } from './resource-uris';
 import { ASKS_AGAIN } from './proxy-state';
 
-/** The request an answer is for, the person who made it, the upstream credential it went on, and who approved it. */
+/** The request an answer is for, the person who made it, and the upstream credential it went on. */
 export type Answered<P extends string> = {
   route: TrustedMcpRoute;
   principal: Principal<P>;
   credential: UpstreamCredential;
-  approvedBy?: string | undefined;
 };
 
 /**
@@ -245,7 +244,7 @@ function taskRecorder<P extends string>(
     });
 }
 
-/** Seals the state an answer asks the client to come back with, to this caller, this call and its approval. */
+/** Seals the state an answer asks the client to come back with, to this caller and this call. */
 function stateSealer<P extends string>(answered: Answered<P>, context: ProxyContext<P>): Transform {
   return (message) =>
     rewriteResult(message, async (result) => {
@@ -255,9 +254,7 @@ function stateSealer<P extends string>(answered: Answered<P>, context: ProxyCont
         return message;
       }
 
-      const resumed = answered.approvedBy === undefined ? asks : { ...asks, approvedBy: answered.approvedBy };
-
-      return { ...message, result: { ...result, requestState: await context.seal.seal(resumed, answered) } };
+      return { ...message, result: { ...result, requestState: await context.seal.seal(asks, answered) } };
     });
 }
 

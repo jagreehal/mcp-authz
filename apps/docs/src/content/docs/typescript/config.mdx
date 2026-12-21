@@ -148,6 +148,65 @@ const handler = await fromConfig({
 await listenMcp(handler, { port: config.port ?? 8000 });
 ```
 
+## Changing the policy without a restart
+
+```bash
+kill -USR2 <pid>
+```
+
+On `SIGUSR2`, `serve` reads the policy and contracts again, compiles them and
+serves the result. It prints `Reloaded: bundle sha256:…`, the same digest audit
+events carry. If anything fails, it prints `Reload failed, still serving bundle
+sha256:…` with the reason, and what was running keeps running.
+
+<Aside type="caution" title="A failed reload keeps the old access">
+  Someone you just removed still gets in until a reload succeeds. Watch for `Reload failed`, or compare the
+  `bundle` in the audit log with the one `mcp-authz check` prints.
+</Aside>
+
+- The policy must be `.json` or `.jsonc`. Node loads a `.ts` or `.js` policy
+  once, so with one of those a reload is refused and you restart instead.
+- The deployment config and environment are not read again. Restart to change
+  the login, a server's URL or a credential.
+- Requests already running, and open `subscriptions/listen` streams, finish
+  under the policy they started with. Tasks keep their owners.
+- Without `requestStateKey`, a call waiting for input has to start over, as
+  after a restart. With `dpop: 'required'`, the memory of proofs already used
+  starts empty, as after a restart too.
+- Signal the `mcp-authz` process itself, not the `npx` that started it. With
+  several instances, signal each one.
+
+In your own entry point, `deploymentFrom` does what `serve` does. It takes the
+options `fromConfig` takes, without `compiled`, and builds a handler for each
+compiled policy. It resolves the login once, so a reload neither asks discovery
+again nor drops the signing keys it fetched, and every build shares one `tasks`
+store.
+
+```ts
+import { deploymentFrom } from 'mcp-authz/config';
+
+const deploy = deploymentFrom({ config, env: process.env, onApproval });
+
+const build = async () => {
+  const document = JSON.parse(await readFile('mcp-authz.policy.json', 'utf8'));
+  const cases = JSON.parse(await readFile('contracts/cases.schema.json', 'utf8'));
+
+  return deploy(await compileOrThrow({ policy: parsePolicy(document), contracts: { cases } }));
+};
+
+let handler = await build();
+await listenMcp((request) => handler(request), { port: config.port ?? 8000 });
+
+process.on('SIGUSR2', () => {
+  build().then(
+    (next) => {
+      handler = next;
+    },
+    (error) => console.error('Reload failed, still serving the last policy:', error),
+  );
+});
+```
+
 `fromConfig` returns a `fetch` handler, so it runs on Node, Workers or
 Vercel. It reads no files: a bundle passes the policy and contracts it
 imported. It also takes `upstreamFetch`, to trace upstream requests or test

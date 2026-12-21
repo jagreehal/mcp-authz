@@ -19,7 +19,7 @@ import type { VerifierOptions } from './verifier';
 import type { ApprovalSink, AuditErrorSink, AuditEvent, AuditSink } from './tools';
 import type { UriEntry } from './resource-uris';
 import type { TaskStore } from './proxy-tasks';
-import type { Resumed, StateSeal } from './proxy-state';
+import type { StateSeal } from './proxy-state';
 
 const OAUTH_SCOPE_TOKEN = /^[\u0021\u0023-\u005B\u005D-\u007E]+$/;
 
@@ -146,8 +146,6 @@ export type Call = {
   request: Request;
   id: string | number | null;
   deadline: AbortSignal | undefined;
-  /** What a retry's sealed `requestState` carried over from the round before. */
-  resumed?: Resumed;
   /** Writes the terminal audit event, once: `success` with no argument, `failure` with the reason, `refused` when a person said no. */
   finish?: (failure?: string, how?: { refused: boolean }) => Promise<void>;
 };
@@ -297,17 +295,27 @@ function routeFromScopeKey(key: string) {
   return { kind: 'tool' as const, name: key };
 }
 
-const ARGUMENTS = z.object({ params: z.object({ arguments: PARSED_JSON.optional() }) });
+const ARGUMENTS = z.object({
+  method: z.enum(['tools/call', 'prompts/get']),
+  params: z.object({ arguments: PARSED_JSON.optional() }),
+});
 
-/** The arguments an invocation carries, as sent. */
+/** The arguments a call carries, as sent. Only a call has any: those a `tasks/update` names are not its task's. */
 export function argumentsOf(route: TrustedMcpRoute): ParsedJson | undefined {
   return ARGUMENTS.safeParse(route.body).data?.params.arguments;
+}
+
+const INPUT_RESPONSES = z.object({ params: z.object({ inputResponses: PARSED_JSON.optional() }) });
+
+/** The answers a message gives to what the upstream asked for, as sent. */
+export function inputResponsesOf(route: TrustedMcpRoute): ParsedJson | undefined {
+  return INPUT_RESPONSES.safeParse(route.body).data?.params.inputResponses;
 }
 
 /** A JSON-RPC error the client can match to its request. */
 export function jsonRpcError(
   status: number,
-  error: { code: number; message: string },
+  error: { code: number; message: string; data?: { reason: string } },
   id: string | number | null,
 ): Response {
   return Response.json({ jsonrpc: '2.0', id, error }, { status });

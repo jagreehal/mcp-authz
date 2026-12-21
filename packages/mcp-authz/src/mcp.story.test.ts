@@ -894,8 +894,8 @@ describe('Asking a person before a permitted action runs', () => {
 
     story.when('the call is made');
     story.then('the handler never runs, and the reason reaches the caller');
-    expect(errorText(await callTool(declined, 'delete_case', { id: 'C1234', force: true }))).toMatch(
-      'not during the freeze',
+    expect(errorText(await callTool(declined, 'delete_case', { id: 'C1234', force: true }))).toBe(
+      'delete_case was not approved (approval_refused): not during the freeze',
     );
     expect(audit.map((event) => event.phase)).toEqual(['attempt', 'refused']);
     expect(audit.at(-1)).toMatchObject({ decision: 'deny', approvedBy: 'sam@acme.com' });
@@ -907,8 +907,8 @@ describe('Asking a person before a permitted action runs', () => {
         'correctly did not happen.',
     );
     const stalled = build(() => new Promise<never>(() => {}), { approvalTimeoutMs: 20 });
-    expect(errorText(await callTool(stalled, 'delete_case', { id: 'C1234', force: true }))).toMatch(
-      'no answer within',
+    expect(errorText(await callTool(stalled, 'delete_case', { id: 'C1234', force: true }))).toBe(
+      'delete_case was not approved (approval_timeout): no answer within 20ms',
     );
 
     story.and('a sink that throws refuses rather than letting the action through');
@@ -917,9 +917,30 @@ describe('Asking a person before a permitted action runs', () => {
       throw new Error('slack is down');
     });
 
-    expect(errorText(await callTool(broken, 'delete_case', { id: 'C1234', force: true }))).toMatch(
-      'slack is down',
+    expect(errorText(await callTool(broken, 'delete_case', { id: 'C1234', force: true }))).toBe(
+      'delete_case was not approved (approval_unavailable): slack is down',
     );
+  });
+
+  it('shows the approver the answers a retry brings to a server that asked for input', async ({ task }) => {
+    story.init(task, { tags: ['approval', 'security'], covers: ['src/tools.ts', 'src/gate.ts'] });
+    const asked: Array<ApprovalRequest> = [];
+
+    const factory = build((request) => {
+      asked.push(request);
+
+      return { approved: true, by: 'sam@acme.com' };
+    });
+
+    story.when('a client calls again with what the person typed');
+    const inputResponses = { confirm: { action: 'accept', content: { scope: 'all' } } };
+    const params = { name: 'delete_case', arguments: { id: 'C1234', force: true }, inputResponses };
+    await factory(
+      call(`Bearer ${await token({ email: 'alice@acme.com' })}`, {}, { method: 'tools/call', params }),
+    );
+
+    story.then('the approver sees the arguments and the answers');
+    expect(asked).toEqual([expect.objectContaining({ arguments: params.arguments, inputResponses })]);
   });
 
   it('measures the wait for a person, so the log shows what a call really cost', async ({ task }) => {

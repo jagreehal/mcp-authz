@@ -2,13 +2,17 @@ import { PARSED_OBJECT } from 'mcp-contract';
 import { approvalApplies } from './conditions';
 import type { TrustedMcpRoute } from './routing';
 import { askApproval } from './tools';
+import type { ApprovalRefusal } from './tools';
 import { coveringResources } from './resource-uris';
-import { argumentsOf, now } from './proxy-context';
+import { argumentsOf, inputResponsesOf, now } from './proxy-context';
 import type { Approvals, Audited, ProxyContext, ProxyResourceIndex } from './proxy-context';
 import { isAuditedMethod } from './proxy-audit';
 
+/** A call that needed a person and did not get a yes: the code a client acts on, and the text it shows. */
+type Refused = { refusal: ApprovalRefusal; message: string };
+
 /**
- * Why a person said no to this call, or `undefined` when it needs no one or
+ * Why no person said yes to this call, or `undefined` when it needs no one or
  * someone said yes. `audited` names the call for the person, and carries who
  * answered into its audit record.
  */
@@ -16,7 +20,7 @@ export async function approval<P extends string>(
   route: TrustedMcpRoute,
   audited: Audited | undefined,
   context: ProxyContext<P>,
-): Promise<string | undefined> {
+): Promise<Refused | undefined> {
   const { approvals } = context;
 
   if (
@@ -68,7 +72,7 @@ function waitsForPerson(label: string, route: TrustedMcpRoute, approvals: Approv
 }
 
 /**
- * Ask a person about this one call, with its own arguments, inside the request:
+ * Ask a person about this one call, with its own arguments and answers, inside the request:
  * the yes can only ever apply to the call it was asked about. Returns why it is
  * a no, or nothing once someone has said yes.
  */
@@ -76,7 +80,7 @@ async function approve(
   audited: Audited,
   route: TrustedMcpRoute,
   approvals: Approvals,
-): Promise<string | undefined> {
+): Promise<Refused | undefined> {
   const answer = await askApproval(
     () =>
       approvals.ask({
@@ -87,6 +91,7 @@ async function approve(
         name: audited.name,
         permission: audited.permission,
         arguments: argumentsOf(route),
+        inputResponses: inputResponsesOf(route),
         resource: audited.resource,
         at: now(),
       }),
@@ -98,7 +103,7 @@ async function approve(
       audited.approvedBy = answer.by;
     }
 
-    return `${audited.name} was not approved: ${answer.reason}`;
+    return { refusal: answer.refusal, message: `${audited.name} was not approved: ${answer.reason}` };
   }
 
   audited.approvedBy = answer.by;

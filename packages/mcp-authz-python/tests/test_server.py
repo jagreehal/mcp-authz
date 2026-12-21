@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -7,18 +8,20 @@ from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.context import ServerRequestContext
+from mcp.server.context import HandlerResult, ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from pydantic import AnyHttpUrl
 
 from mcp_authz import (
     ApprovalDecision,
     ApprovalRequest,
+    AuditEvent,
     AuthorizationMiddleware,
     AuthorizedMCPServer,
     current_principal,
     define_policy,
 )
+from mcp_authz.server import ApprovalPredicate
 
 
 @pytest.fixture
@@ -248,10 +251,12 @@ async def test_silence_and_a_broken_approver_both_refuse() -> None:
     ctx = cast(ServerRequestContext[Any, Any], context)
     with pytest.raises(MCPError) as timed_out:
         await _approving_middleware(never, timeout=0.02)(ctx, next_handler)
+    assert timed_out.value.data["reason"] == "approval_timeout"
     assert "no answer within" in timed_out.value.data["detail"]
 
     with pytest.raises(MCPError) as failed:
         await _approving_middleware(broken)(ctx, next_handler)
+    assert failed.value.data["reason"] == "approval_unavailable"
     assert failed.value.data["detail"] == "slack is down"
 
 
@@ -300,6 +305,58 @@ async def test_a_predicate_uses_the_validated_arguments() -> None:
     assert len(asked) == 1
     assert asked[0].arguments["force"] is True
     assert ran is False
+
+
+@pytest.mark.parametrize("approval", [True, lambda args: args.get("force") is True])
+@pytest.mark.parametrize(
+    ("raised", "phase"),
+    [
+        (None, "success"),
+        (RuntimeError("api down"), "failure"),
+        (MCPError(-32003, "no", {"reason": "approval_refused", "by": "eve@acme.com"}), "failure"),
+    ],
+)
+async def test_the_audit_log_names_who_approved(
+    approval: ApprovalPredicate, raised: Exception | None, phase: str
+) -> None:
+    events: list[AuditEvent] = []
+
+    async def approver(_: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision(True, by="sam@acme.com")
+
+    class StubVerifier:
+        async def verify_token(self, token: str) -> AccessToken | None:
+            return None
+
+    server = AuthorizedMCPServer(
+        "test",
+        policy=define_policy(
+            {"roles": {"editor": ["cases:delete"]}, "rules": [{"match": {"domain": "acme.com"}, "role": "editor"}]}
+        ),
+        token_verifier=StubVerifier(),
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl("https://auth.example.com"),
+            resource_server_url=AnyHttpUrl("https://mcp.example.com/mcp"),
+        ),
+        on_approval=approver,
+        on_audit=events.append,
+    )
+
+    @server.tool(permission="cases:delete", approval=approval)
+    def delete_case(force: bool = True) -> None:
+        if raised is not None:
+            raise raised
+
+    async def next_handler(_: ServerRequestContext[Any, Any]) -> HandlerResult:
+        # A task of its own, as a server may run a handler: what it learns must still reach the audit event.
+        await asyncio.create_task(server.mcp.call_tool("delete_case", {}))
+        return {"content": []}
+
+    context = SimpleNamespace(method="tools/call", params={"name": "delete_case", "arguments": {}})
+    with contextlib.suppress(Exception):
+        # SAFETY: the middleware reads only the method and params, which this has.
+        await server._authorization(cast(ServerRequestContext[Any, Any], context), next_handler)
+    assert [(event.phase, event.approved_by) for event in events] == [("attempt", None), (phase, "sam@acme.com")]
 
 
 def test_an_approval_must_name_who_gave_it() -> None:
@@ -351,3 +408,34 @@ def test_rejects_unreachable_capability_permission() -> None:
         @server.tool(permission="cases:write")
         def unreachable() -> None:
             pass
+
+
+async def test_an_approver_sees_the_answers_a_retry_brings() -> None:
+    asked: list[ApprovalRequest] = []
+
+    async def approver(request: ApprovalRequest) -> ApprovalDecision:
+        asked.append(request)
+        return ApprovalDecision(True, by="sam@acme.com")
+
+    middleware = AuthorizationMiddleware(
+        define_policy({"roles": {"e": ["cases:refund"]}, "rules": [{"match": {"domain": "acme.com"}, "role": "e"}]}),
+        {("tools/call", "refund"): "cases:refund"},
+        approvals={("tools/call", "refund"): True},
+        on_approval=approver,
+    )
+    answers = {"amount": {"action": "accept", "content": {"amount": 2500}}}
+    params = {"name": "refund", "arguments": {"id": "C1"}, "inputResponses": answers}
+
+    async def next_handler(_: ServerRequestContext[Any, Any]) -> HandlerResult:
+        return {"content": []}
+
+    # SAFETY: the middleware reads only the method and params, which this has.
+    await middleware(
+        cast(ServerRequestContext[Any, Any], SimpleNamespace(method="tools/call", params=params)), next_handler
+    )
+    assert asked[0].input_responses == answers
+
+
+def test_an_approval_that_names_only_whitespace_names_nobody() -> None:
+    with pytest.raises(ValueError, match="must name who gave it"):
+        ApprovalDecision(True, by="   ")

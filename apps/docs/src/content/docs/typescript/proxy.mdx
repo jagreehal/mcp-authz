@@ -251,7 +251,8 @@ differ from the record or none were recorded.
 Re-recording is how a change is approved. Run
 `mcp-contract check contracts/cases.jsonc` to see the old and new text side by
 side, each change marked `dangerous`, `breaking` or `additive`, then
-`mcp-contract approve contracts/cases.jsonc` when it is expected, and redeploy so
+`mcp-contract approve contracts/cases.jsonc` when it is expected, and redeploy,
+or [reload](/mcp-authz/typescript/config/#changing-the-policy-without-a-restart), so
 the proxy compiles against the new record. See
 [Check servers in CI](/mcp-authz/contract/ci/).
 
@@ -440,7 +441,7 @@ A price can ask for a person as well as a permission:
 The proxy then asks `onApproval` before forwarding each call to that
 capability, after the permission check. It is the same `ApprovalSink` as embed
 mode: it receives `{ issuer, sub, email, kind, name, permission, arguments,
-resource, at }` and answers `{ approved: true, by }` or
+inputResponses, resource, at }` and answers `{ approved: true, by }` or
 `{ approved: false, by?, reason? }`.
 
 ```ts
@@ -455,7 +456,9 @@ A refused call is not forwarded. The client gets JSON-RPC error `-32003`,
 `delete_case was not approved: <reason>`, and the audit event records
 `decision: 'deny'` with `phase: 'refused'`, and `approvedBy` when the answer
 named someone. No answer within `approvalTimeoutMs` (default 45000) is a
-refusal too.
+refusal too. `error.data.reason` says which it was: `approval_refused`,
+`approval_timeout` or `approval_unavailable`. See
+[Why a call was refused](/mcp-authz/concepts/approval/#why-a-call-was-refused).
 
 A price can also ask only for some calls, judged on their arguments, such as
 a refund above 20. See
@@ -559,6 +562,9 @@ they still hold the permission for the tool that started it. Anyone else gets
 `Invalid params: no task '<id>'.`, the same answer as for an id that never existed, and the upstream is
 never asked. A finished task's `result` is screened against the tool's record, as a direct answer is.
 
+Input for a running task goes to the tool that started it, so a `tasks/update` is audited as a call of that
+tool, and asks `onApproval` first when the tool's price wants a person.
+
 The record lasts as long as the task's `ttlMs`, an hour when the upstream gives none, and never more than
 a day. It lives in memory by default. Give every instance the same `tasks` store, any object with
 `get(taskId)` and `set(taskId, owner, ttlMs)`, so a poll can land on any of them.
@@ -569,10 +575,10 @@ A tool call can answer `resultType: "input_required"` to ask the person somethin
 [elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)), or
 `"upload_required"` to ask for a file, and the client sends the same call again with `requestState`.
 The client can write anything there, so the proxy hands it a sealed copy instead: the upstream's own state,
-bound to the caller, the method, the call's arguments and the approval already given, signed and valid for
-30 minutes. On the retry the proxy opens the seal, refuses one from another caller or for other arguments
-with `-32602`, and forwards the upstream's own state. A call priced with approval asks once, not once per
-round.
+bound to the caller, the method and the call's arguments, signed and valid for 30 minutes. On the retry
+the proxy opens the seal, refuses one from another caller or for other arguments with `-32602`, and
+forwards the upstream's own state. A call priced with approval asks each round, and `onApproval` gets
+the answers that round carries as `inputResponses`.
 
 The key is made at start-up unless you pass `requestStateKey`. Pass one when more than one instance serves
 the proxy, so a retry can land on any of them.

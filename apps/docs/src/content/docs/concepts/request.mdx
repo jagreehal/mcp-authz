@@ -90,7 +90,7 @@ exposes only global HTTP scope requirements today. See
     Can -->|no| E403
     Can -->|yes| Ask{"Does this call<br/>ask for a person?"}
     Ask -->|no| Run
-    Ask -->|"declined, unanswered,<br/>or approved by nobody"| E403A["MCPError carrying<br/>forbidden / approval_refused"]
+    Ask -->|"declined, unanswered,<br/>or approved by nobody"| E403A["MCPError carrying<br/>forbidden / approval_refused,<br/>approval_timeout or<br/>approval_unavailable"]
     Ask -->|approved| Run["Handler runs,<br/>current_principal() available"]
     Run --> F["Listings come back filtered<br/>to what this caller may use"]`}
   title="The Python ladder, run as SDK middleware."

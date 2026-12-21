@@ -7,7 +7,9 @@ import type { Definition } from 'mcp-contract';
 import { createMcpProxy } from './proxy';
 import { answerOf } from './portal-wire';
 import { compileFlat, recordCapabilities } from './testing';
-import type { ApprovalSink } from './tools';
+import type { ApprovalRequest, ApprovalSink, AuditEvent, AuditSink } from './tools';
+import type { CapabilityEntry } from './prices';
+import type { TaskStore } from './proxy-tasks';
 import { ISSUER, POLICY, PROXY, rpc, stubJwks, UPSTREAM, useProxyFixture } from './__tests__/proxy-fixture';
 import type { Json } from './__tests__/proxy-fixture';
 
@@ -148,7 +150,18 @@ type Scripted = { seen: Array<z.infer<typeof BODY>>; altered?: string };
  * The payments server behind a proxy. Tasks, input requests and uploads are
  * answered here, as a server that supports them would; everything else by the SDK.
  */
-async function payments(options: Rewrites & { onApproval?: ApprovalSink } = {}) {
+/** What a client sends when the person confirms a refund of this much. */
+const confirmed = (amount: number) => ({ confirm: { action: 'accept', content: { amount } } });
+
+type PaymentsOptions = Rewrites & {
+  onApproval?: ApprovalSink;
+  onAudit?: AuditSink;
+  tasks?: TaskStore;
+  /** What the tool that runs as a task costs; cases:read unless given. */
+  exportReport?: CapabilityEntry;
+};
+
+async function payments(options: PaymentsOptions = {}) {
   const handler = createMcpHandler(paymentsServer, { legacy: 'stateless' });
   const scripted: Scripted = { seen: [] };
 
@@ -178,7 +191,7 @@ async function payments(options: Rewrites & { onApproval?: ApprovalSink } = {}) 
     compiled: await compileFlat({
       policy: POLICY,
       permissions: {
-        export_report: 'cases:read',
+        export_report: options.exportReport ?? 'cases:read',
         refund: { permission: 'cases:write', approval: 'always' },
         attach_receipt: 'cases:write',
         'skill:refunds': 'cases:read',
@@ -189,6 +202,8 @@ async function payments(options: Rewrites & { onApproval?: ApprovalSink } = {}) 
     server: 'upstream',
     upstream: { url: UPSTREAM.href, bearer: 'service-token', fetch },
     onApproval: options.onApproval ?? (async () => ({ approved: true, by: 'manager@acme.com' })),
+    onAudit: options.onAudit,
+    tasks: options.tasks,
   });
 
   return { proxy, scripted };
@@ -343,7 +358,7 @@ describe('tasks through the proxy', () => {
 });
 
 describe('requests that need more input', () => {
-  it('seals the upstream requestState to the caller and the call, and asks for approval once', async ({
+  it('seals the upstream requestState to the caller and the call, and asks for approval each round', async ({
     task,
   }) => {
     story.init(task, {
@@ -351,11 +366,11 @@ describe('requests that need more input', () => {
       covers: ['src/proxy.ts', 'src/proxy-state.ts'],
     });
     stubJwks();
-    let asked = 0;
+    const asked: Array<ApprovalRequest> = [];
 
     const { proxy, scripted } = await payments({
-      onApproval: async () => {
-        asked += 1;
+      onApproval: async (request) => {
+        asked.push(request);
 
         return { approved: true, by: 'manager@acme.com' };
       },
@@ -383,10 +398,96 @@ describe('requests that need more input', () => {
       ),
     );
 
-    story.then('the upstream receives its own state, and the approver was asked once');
+    story.then('the upstream receives its own state, and the approver saw the answers before it did');
     expect(retry.result?.content?.[0]?.text).toBe('done with refund-state');
     expect(scripted.seen.at(-1)?.params.requestState).toBe('refund-state');
-    expect(asked).toBe(1);
+    expect(asked.map((request) => request.inputResponses)).toEqual([
+      undefined,
+      { confirm: { action: 'accept' } },
+    ]);
+  });
+
+  it('never lets an approval cover answers given after it, or a second use of its requestState', async ({
+    task,
+  }) => {
+    story.init(task, { tags: ['proxy', 'elicitation', 'security'], covers: ['src/proxy.ts'] });
+    stubJwks();
+    story.given('an approver who agrees to the call and to 25, and to nothing else');
+    const agreed = [undefined, confirmed(25)].map((responses) => JSON.stringify(responses));
+
+    const { proxy, scripted } = await payments({
+      onApproval: async ({ inputResponses }) => {
+        const at = agreed.indexOf(JSON.stringify(inputResponses));
+
+        return at === -1 || agreed.splice(at, 1).length === 0
+          ? { approved: false, by: 'manager@acme.com', reason: 'not that' }
+          : { approved: true, by: 'manager@acme.com' };
+      },
+    });
+
+    const args = { name: 'refund', arguments: { payment: 'pay_1' } };
+    const as = { name: 'refund', who: 'alice@acme.com' };
+    const first = await send(proxy, rpc('tools/call', args, as));
+    const requestState = first.result?.requestState ?? '';
+
+    story.when('alice resumes with 25, then uses the same requestState for 2500, then for 25 again');
+    const statuses = [];
+
+    for (const amount of [25, 2500, 25]) {
+      const params = { ...args, requestState, inputResponses: confirmed(amount) };
+      statuses.push((await send(proxy, rpc('tools/call', params, as))).status);
+    }
+
+    story.then('only the answers the approver agreed to reach the upstream, once');
+    expect(statuses).toEqual([200, 403, 403]);
+    expect(scripted.seen).toHaveLength(2);
+  });
+
+  it('asks a person before input reaches a running task whose tool needs approval', async ({ task }) => {
+    story.init(task, {
+      tags: ['proxy', 'tasks', 'security'],
+      covers: ['src/proxy.ts', 'src/proxy-audit.ts'],
+    });
+    stubJwks();
+    const asked: Array<ApprovalRequest> = [];
+    const events: Array<AuditEvent> = [];
+
+    const { proxy, scripted } = await payments({
+      exportReport: { permission: 'cases:read', approval: { when: [{ argument: 'rows', above: 100 }] } },
+      onApproval: (request) => {
+        asked.push(request);
+
+        return request.inputResponses === undefined
+          ? { approved: true, by: 'manager@acme.com' }
+          : { approved: false, by: 'manager@acme.com', reason: 'not every account' };
+      },
+      onAudit: (event) => void events.push(event),
+    });
+
+    story.given('export_report was approved, and runs as a task');
+    const large = { name: 'export_report', arguments: { rows: 500 } };
+    await send(proxy, rpc('tools/call', large, { name: 'export_report' }));
+
+    story.when('dana answers what the task asks, with arguments of their own that would need nobody');
+    const inputResponses = { scope: { action: 'accept', content: { accounts: 'all' } } };
+    const update = { taskId: 'task-7f3a', inputResponses, arguments: { rows: 1 } };
+    const answered = await send(proxy, rpc('tasks/update', update, { name: 'task-7f3a' }));
+
+    story.then('the approver sees the answers, and a no keeps them from the upstream');
+    expect(asked.at(-1)).toMatchObject({ name: 'export_report', inputResponses });
+    expect(asked.at(-1)?.arguments).toBeUndefined();
+    expect(answered.status).toBe(403);
+    expect(scripted.seen.map((body) => body.method)).toEqual(['tools/call']);
+    expect(events.at(-1)).toMatchObject({
+      name: 'export_report',
+      phase: 'refused',
+      approvedBy: 'manager@acme.com',
+    });
+
+    story.and('reading the task still asks nobody');
+    const polled = await send(proxy, rpc('tasks/get', { taskId: 'task-7f3a' }, { name: 'task-7f3a' }));
+    expect(polled.status).toBe(200);
+    expect(asked).toHaveLength(2);
   });
 
   it('refuses a requestState from another caller, for other arguments, or written by the client', async ({

@@ -100,11 +100,28 @@ class _Authorized:
     #: What a retry's sealed ``requestState`` carried over from the round before.
     resumed: Resumed | None = None
 
-    @property
-    def approved_by(self) -> str | None:
-        """Who approved this call on an earlier round, so nobody is asked again."""
 
-        return self.resumed.approved_by if self.resumed else None
+@dataclass(frozen=True, slots=True)
+class _Invocation:
+    """What a request invokes, as a person is asked about it and the audit log records it."""
+
+    method: str
+    labels: Sequence[str]
+    arguments: Json = None
+    input_responses: Json = None
+
+
+def _invocation(method: str, params: Mapping[str, Json], labels: Sequence[str]) -> _Invocation:
+    """The call a request makes, or for ``tasks/update`` the call it continues.
+
+    Answers for a running task are input to the tool that started it. Any
+    arguments the client names beside them are not the task's, so none are read.
+    """
+
+    answers = params.get("inputResponses")
+    if method == "tasks/update":
+        return _Invocation("tools/call", labels, input_responses=answers)
+    return _Invocation(method, labels, params.get("arguments"), answers)
 
 
 class _EventOf(Protocol):
@@ -304,8 +321,11 @@ class McpProxy:
         if owners is None:
             return None
         if method in TASK_METHODS:
-            # A finished task's result is screened against the tool that started it.
-            return _Authorized((), self._tool_label(owners[0].tool) if method == "tasks/get" else None)
+            # A finished task's result is screened against the tool that started it, and input reaches that tool.
+            started_by = self._tool_label(owners[0].tool)
+            if method == "tasks/update":
+                return _Authorized((started_by,))
+            return _Authorized((), started_by if method == "tasks/get" else None)
         labels = await self._price(send, principal, targets(method, params))
         if labels is None or not await self._verify(send, principal, labels):
             return None
@@ -375,16 +395,14 @@ class McpProxy:
         """Forward within the deadline, stop when the client leaves, and record the call."""
 
         request_id = request_id_from(body)
-        labels = authorized.labels
-        event = self._audited_call(principal, method, params, labels)
+        invocation = _invocation(method, params, authorized.labels)
+        event = self._audited_call(principal, invocation, params)
         if not await self._attempted(send, event, request_id):
             return
-        approved, approved_by = await self._approve(
-            send, principal, method, params.get("arguments"), authorized, event, request_id
-        )
+        approved, approved_by = await self._approve(send, principal, invocation, event, request_id)
         if not approved:
             return
-        rewrite = self._rewrite_for(method, params, principal, authorized.tool, approved_by)
+        rewrite = self._rewrite_for(method, params, principal, authorized.tool)
 
         status: int | None = None
 
@@ -440,20 +458,14 @@ class McpProxy:
         self,
         send: Send,
         principal: Principal,
-        method: str,
-        arguments: Json,
-        authorized: _Authorized,
+        invocation: _Invocation,
         event: _EventOf | None,
         request_id: RequestId,
     ) -> tuple[bool, str | None]:
-        """Ask a person when the call's price says one must agree, and who said yes. A no ends the call here.
+        """Ask a person when the call's price says one must agree, and who said yes. A no ends the call here."""
 
-        Approved on an earlier round of this same call, by the same caller, it is not asked again.
-        """
-
-        if authorized.approved_by is not None:
-            return True, authorized.approved_by
-        label = self._prices.approval_needed(method, authorized.labels, arguments)
+        arguments = invocation.arguments
+        label = self._prices.approval_needed(invocation.method, invocation.labels, arguments)
         if label is None:
             return True, None
         name = _name_of(label)
@@ -461,21 +473,23 @@ class McpProxy:
             issuer=principal.issuer,
             sub=principal.sub,
             email=principal.email,
-            kind=KINDS[method],
+            kind=KINDS[invocation.method],
             name=name,
             permission=self.permissions[label],
             arguments=arguments if isinstance(arguments, Mapping) else {},
             at=now(),
+            input_responses=invocation.input_responses,
         )
         # SAFETY: __init__ refuses to start when a price asks for a person and on_approval is None.
         answer = await ask_approval(cast(ApprovalSink, self.on_approval), request, self.approval_timeout)
-        if answer.approved:
-            return True, answer.by
-        refused = f"{name} was not approved: {answer.reason or 'refused'}"
+        decision = answer.decision
+        if answer.refusal is None:
+            return True, decision.by
+        refused = f"{name} was not approved: {decision.reason or 'refused'}"
         if event is not None:
-            outcome = event("refused", None, refused, decision="deny", approved_by=answer.by)
+            outcome = event("refused", None, refused, decision="deny", approved_by=decision.by)
             await deliver_terminal_audit(self.on_audit, self.on_audit_error, outcome)
-        await protocol_error(send, 403, -32003, refused, request_id)
+        await protocol_error(send, 403, -32003, refused, request_id, answer.refusal)
         return False, None
 
     async def _within_deadline(self, receive: Receive, forward: Awaitable[None]) -> str:
@@ -497,7 +511,7 @@ class McpProxy:
         return "disconnected" if hangup in done else "timeout"
 
     def _audited_call(
-        self, principal: Principal, method: str, params: Mapping[str, Any], labels: Sequence[str]
+        self, principal: Principal, invocation: _Invocation, params: Mapping[str, Any]
     ) -> _EventOf | None:
         """How to record this call, or ``None`` when nothing listens or the method invokes nothing.
 
@@ -505,9 +519,10 @@ class McpProxy:
         carries the URI itself as ``resource``.
         """
 
-        if self.on_audit is None or method not in KINDS or not labels:
+        method = invocation.method
+        if self.on_audit is None or method not in KINDS or not invocation.labels:
             return None
-        label = labels[0]
+        label = invocation.labels[0]
         named = params.get("uri" if method == "resources/read" else "name")
         call_id = new_call_id()
 
@@ -741,9 +756,7 @@ class McpProxy:
         limit = self.max_request_bytes if catalogue else max(self.max_request_bytes, SCREENED_RESULT_BYTES)
         await send_rewritten(send, response, rewrite, limit, method, request_id, headers)
 
-    def _rewrite_for(
-        self, method: str, params: Result, principal: Principal, tool: str | None, approved_by: str | None
-    ) -> Rewrite | None:
+    def _rewrite_for(self, method: str, params: Result, principal: Principal, tool: str | None) -> Rewrite | None:
         """How the upstream's answer is rewritten for this caller, or ``None`` when it streams through unread."""
 
         field = LISTING_FIELDS.get(method)
@@ -752,7 +765,7 @@ class McpProxy:
         if method == "server/discover":
             return self._record.hold_instructions
         if method == "tools/call" and tool is not None:
-            return self._call_rewrite(tool, params, principal, approved_by)
+            return self._call_rewrite(tool, params, principal)
         if method == "tasks/get" and tool is not None:
             return self._record.checked_task(tool)
         uri = params.get("uri")
@@ -760,7 +773,7 @@ class McpProxy:
         skill = self._prices.skill_of(uri) if method == "resources/read" and isinstance(uri, str) else None
         return self._record.checked_skill_file(skill) if skill is not None else None
 
-    def _call_rewrite(self, tool: str, params: Result, principal: Principal, approved_by: str | None) -> Rewrite:
+    def _call_rewrite(self, tool: str, params: Result, principal: Principal) -> Rewrite:
         """A tool's answer screened; a task it starts noted as this caller's; a state it asks back with sealed."""
 
         screen = self._record.checked_output(tool)
@@ -774,7 +787,7 @@ class McpProxy:
             asks = asks_again(result)
             if asks is None:
                 return screened
-            sealed = self._seal.seal(Resumed(asks.state, approved_by), principal, params)
+            sealed = self._seal.seal(asks, principal, params)
             return {**screened, "requestState": sealed}
 
         return rewrite

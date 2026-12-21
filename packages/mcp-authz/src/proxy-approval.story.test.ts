@@ -1,6 +1,6 @@
 import { story } from 'executable-stories-vitest';
 import { describe, expect, it } from 'vitest';
-import type { ApprovalRequest, AuditEvent } from './tools';
+import type { ApprovalRequest, ApprovalSink, AuditEvent } from './tools';
 import {
   connect,
   PERMISSIONS,
@@ -69,6 +69,36 @@ describe('createMcpProxy approvals', () => {
     expect(forwarded.some((body) => body.includes('"update_case"'))).toBe(false);
     expect(events.at(-1)).toMatchObject({ decision: 'deny', phase: 'refused', approvedBy: 'lead@acme.com' });
     await client.close();
+  });
+
+  it('tells the client whether a person said no, nobody answered, or the approver broke', async ({
+    task,
+  }) => {
+    story.init(task, { tags: ['proxy', 'approval'], covers: ['src/tools.ts', 'src/proxy-approval.ts'] });
+    stubJwks();
+
+    const approvers = {
+      approval_refused: () => ({ approved: false, by: 'lead@acme.com' }),
+      approval_timeout: async () => new Promise<never>(() => {}),
+      approval_unavailable: () => {
+        throw new Error('slack is down');
+      },
+    };
+
+    for (const [reason, onApproval] of Object.entries<ApprovalSink>(approvers)) {
+      const { proxy } = await proxyFixture({
+        permissions: { ...PERMISSIONS, update_case: { permission: 'cases:write', approval: 'always' } },
+        onApproval,
+        approvalTimeoutMs: 20,
+      });
+
+      const client = await connect(proxy, await token('alice@acme.com'));
+      await expect(
+        client.callTool({ name: 'update_case', arguments: { id: 'C1' } }),
+        reason,
+      ).rejects.toMatchObject({ data: { text: expect.stringContaining(`"data":{"reason":"${reason}"}`) } });
+      await client.close();
+    }
   });
 
   it('refuses to boot when a capability needs a person and nobody can be asked', async () => {

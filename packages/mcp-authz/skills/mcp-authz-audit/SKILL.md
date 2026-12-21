@@ -46,7 +46,8 @@ Set the same `emitter` in every entry point of one deployment.
   `createOpenApiFetch`.
 - `resource`: what the capability's `audit` callback returned, such as
   `case:C1234`.
-- `approvedBy`: who approved, when the capability asked a person.
+- `approvedBy`: who approved, on the outcome event of a call that asked a
+  person, or who said no on `refused`.
 - `bundle`: the compiled policy's `bundleDigest` (proxy only).
 - `error`: on `failure`. The proxy uses it for a non-2xx answer, the deadline,
   a client that hung up, or a network error. The OpenAPI entry writes

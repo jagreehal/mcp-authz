@@ -52,8 +52,9 @@ the capability's own `audit` callback said the call touched, and the only
 per-call detail recorded: arguments never appear.
 
 `approvedBy` is set when a capability asked for [a second
-person](/mcp-authz/concepts/approval/). The `success` event is the only place
-both the caller and the approver appear.
+person](/mcp-authz/concepts/approval/). It is on the `success` or `failure`
+event of an approved call, and on `refused` when the person who said no gave
+their name.
 
 ## Three fields for the reader
 

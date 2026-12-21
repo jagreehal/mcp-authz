@@ -44,6 +44,7 @@ export {
   authz,
   ApprovalRefusedError,
   type ApprovalDecision,
+  type ApprovalRefusal,
   type ApprovalRequest,
   type ApprovalSink,
   type AuditEvent,

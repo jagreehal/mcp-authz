@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.shared.exceptions import MCPError
 
-from mcp_authz import Principal, gate
+from mcp_authz import ApprovalDecision, ApprovalRequest, AuditEvent, Principal, gate
 
 
 def _reader() -> Principal:
@@ -74,11 +77,41 @@ def test_approval_without_sink_fails_at_registration() -> None:
         ).add_tool(lambda: "gone", name="delete_run")
 
 
+@pytest.mark.parametrize(
+    ("raised", "phase"),
+    [
+        (None, "success"),
+        (RuntimeError("api down"), "failure"),
+        (MCPError(-32003, "no", {"reason": "approval_refused", "by": "eve@acme.com"}), "failure"),
+    ],
+)
+async def test_the_audit_log_names_who_approved(raised: Exception | None, phase: str) -> None:
+    events: list[AuditEvent] = []
+
+    async def approve(_: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision(True, by="sam@acme.com")
+
+    def delete_run() -> str:
+        if raised is not None:
+            raise raised
+        return "gone"
+
+    server = gate(
+        MCPServer("theirs"),
+        _lead(),
+        PERMISSIONS,
+        approval={"delete_run": True},
+        on_approval=approve,
+        on_audit=events.append,
+    )
+    server.add_tool(delete_run, name="delete_run")
+
+    with contextlib.suppress(Exception):
+        await server.call_tool("delete_run", {})
+    assert [(event.phase, event.approved_by) for event in events] == [("attempt", None), (phase, "sam@acme.com")]
+
+
 async def test_approval_refused_stops_the_handler() -> None:
-    from mcp.shared.exceptions import MCPError
-
-    from mcp_authz import ApprovalDecision, ApprovalRequest
-
     ran = False
 
     async def refuse(_: ApprovalRequest) -> ApprovalDecision:
@@ -182,8 +215,6 @@ async def test_permitted_resource_is_readable() -> None:
 
 
 async def test_approval_allows_an_async_tool() -> None:
-    from mcp_authz import ApprovalDecision, ApprovalRequest
-
     async def allow(_: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(True, by="sam@acme.com")
 
@@ -213,10 +244,6 @@ async def test_imperative_add_resource_skips_unpermitted() -> None:
 
 
 async def test_broken_approver_refuses() -> None:
-    from mcp.shared.exceptions import MCPError
-
-    from mcp_authz import ApprovalRequest
-
     async def broken(_: ApprovalRequest) -> None:
         raise RuntimeError("slack is down")
 
@@ -231,16 +258,14 @@ async def test_broken_approver_refuses() -> None:
 
     with pytest.raises(MCPError) as error:
         await server.call_tool("delete_run", {})
-    assert error.value.data["reason"] == "approval_refused"
+    assert error.value.data["reason"] == "approval_unavailable"
     assert error.value.data["detail"] == "slack is down"
 
 
 async def test_silent_approver_times_out() -> None:
     import asyncio
 
-    from mcp.shared.exceptions import MCPError
-
-    from mcp_authz import ApprovalDecision, ApprovalRequest
+    events: list[AuditEvent] = []
 
     async def never(_: ApprovalRequest) -> ApprovalDecision:
         await asyncio.sleep(10)
@@ -253,20 +278,18 @@ async def test_silent_approver_times_out() -> None:
         approval={"delete_run": True},
         on_approval=never,
         approval_timeout=0.05,
+        on_audit=events.append,
     )
     server.add_tool(lambda: "gone", name="delete_run")
 
     with pytest.raises(MCPError) as error:
         await server.call_tool("delete_run", {})
-    assert error.value.data["reason"] == "approval_refused"
+    assert error.value.data["reason"] == "approval_timeout"
     assert "no answer within" in error.value.data["detail"]
+    assert [event.phase for event in events] == ["attempt", "refused"]
 
 
 async def test_prompt_approval_wraps_via_add_prompt() -> None:
-    from mcp.shared.exceptions import MCPError
-
-    from mcp_authz import ApprovalDecision, ApprovalRequest
-
     async def refuse(_: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(False, by="sam@acme.com", reason="hold")
 
@@ -289,9 +312,6 @@ async def test_prompt_approval_wraps_via_add_prompt() -> None:
 
 async def test_imperative_resource_approval() -> None:
     from mcp.server.mcpserver.resources import FunctionResource
-    from mcp.shared.exceptions import MCPError
-
-    from mcp_authz import ApprovalDecision, ApprovalRequest
 
     async def refuse(_: ApprovalRequest) -> ApprovalDecision:
         return ApprovalDecision(False, by="sam@acme.com", reason="hold")
@@ -339,8 +359,6 @@ async def test_unpermitted_resource_template_is_never_registered() -> None:
 async def test_the_approver_never_sees_the_sdk_context() -> None:
     """An approver renders the arguments; a live Context cannot be rendered."""
 
-    from mcp_authz import ApprovalDecision, ApprovalRequest
-
     seen: dict[str, object] = {}
 
     async def allow(request: ApprovalRequest) -> ApprovalDecision:
@@ -362,3 +380,93 @@ async def test_the_approver_never_sees_the_sdk_context() -> None:
     await server.call_tool("delete_run", {"case_id": "C1234"})
 
     assert seen["arguments"] == {"case_id": "C1234"}
+
+
+async def test_an_approver_sees_the_answers_a_retry_brings() -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from mcp.server.mcpserver import Context
+
+    asked: list[ApprovalRequest] = []
+
+    async def approve(request: ApprovalRequest) -> ApprovalDecision:
+        asked.append(request)
+        return ApprovalDecision(True, by="sam@acme.com")
+
+    server = gate(MCPServer("theirs"), _lead(), PERMISSIONS, approval={"delete_run": True}, on_approval=approve)
+
+    def delete_run(run: str) -> str:
+        return f"deleted {run}"
+
+    def reads_its_own(run: str, ctx: Context) -> str:
+        return f"{run} on round {'two' if ctx.input_responses else 'one'}"
+
+    server.add_tool(delete_run, name="delete_run")
+    answers = {"confirm": {"action": "accept", "content": {"sure": True}}}
+    # SAFETY: the gate reads only the request's params, which this carries.
+    request = cast(Any, SimpleNamespace(params={"name": "delete_run", "inputResponses": answers}))
+    await server.call_tool("delete_run", {"run": "r1"}, Context(request_context=request, mcp_server=server))
+    assert asked[0].input_responses == answers
+    tools = {tool.name: tool for tool in await server.list_tools()}
+    assert list(tools["delete_run"].input_schema["properties"]) == ["run"]
+
+    server = gate(
+        MCPServer("theirs"),
+        _lead(),
+        {"reads_its_own": "testrail:delete"},
+        approval={"reads_its_own": True},
+        on_approval=approve,
+    )
+    server.add_tool(reads_its_own, name="reads_its_own")
+    await server.call_tool("reads_its_own", {"run": "r2"}, Context(request_context=request, mcp_server=server))
+    assert asked[1].input_responses == answers
+
+
+async def test_an_approver_sees_the_answers_a_retry_brings_to_a_prompt_or_a_resource() -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from mcp.server.mcpserver import Context
+
+    asked: list[ApprovalRequest] = []
+
+    async def approve(request: ApprovalRequest) -> ApprovalDecision:
+        asked.append(request)
+        return ApprovalDecision(True, by="sam@acme.com")
+
+    server = gate(
+        MCPServer("theirs"),
+        _lead(),
+        {"prompt:close_run": "testrail:delete", "resource:run://{run}": "testrail:delete"},
+        approval={"prompt:close_run": True, "resource:run://{run}": True},
+        on_approval=approve,
+    )
+
+    @server.prompt()
+    def close_run(run: str) -> str:
+        return f"close {run}"
+
+    @server.resource("run://{run}")
+    def read_run(run: str) -> str:
+        return f"run {run}"
+
+    answers = {"confirm": {"action": "accept", "content": {"sure": True}}}
+    # SAFETY: the gate reads only the request's params, which this carries.
+    request = cast(Any, SimpleNamespace(params={"inputResponses": answers}))
+    await server.get_prompt("close_run", {"run": "r1"}, Context(request_context=request, mcp_server=server))
+    await server.read_resource("run://r1", Context(request_context=request, mcp_server=server))
+    assert [(r.kind, r.input_responses) for r in asked] == [("prompt", answers), ("resource", answers)]
+
+
+async def test_an_audited_static_resource_still_registers_and_reads() -> None:
+    events: list[AuditEvent] = []
+    server = gate(MCPServer("theirs"), _lead(), {"resource:config://settings": "testrail:read"}, on_audit=events.append)
+
+    @server.resource("config://settings")
+    def settings() -> str:
+        return "{}"
+
+    contents = list(await server.read_resource("config://settings"))
+    assert getattr(contents[0], "content", None) == "{}"
+    assert [event.phase for event in events] == ["attempt", "success"]

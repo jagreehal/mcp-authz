@@ -456,6 +456,559 @@
         }
       },
       "errorIncludes": "Policy server 'payments' skills 'refunds' asks for approval, but a skill is read file by file"
+    },
+    {
+      "name": "a null match",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": null,
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'match' must be an object."
+    },
+    {
+      "name": "a match that is a list",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": [],
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'match' must be an object."
+    },
+    {
+      "name": "a null match issuer",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "issuer": null
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match 'issuer' must be a non-empty string."
+    },
+    {
+      "name": "a null match sub",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "sub": null
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match 'sub' must be a non-empty string."
+    },
+    {
+      "name": "a null match client",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "client": null
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match 'client' must be a non-empty string."
+    },
+    {
+      "name": "a null match email",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "email": null
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match 'email' must be a non-empty string."
+    },
+    {
+      "name": "a null match domain",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": null
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match 'domain' must be a non-empty string."
+    },
+    {
+      "name": "a null match claim",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "claim": null
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match 'claim' must be an object."
+    },
+    {
+      "name": "a null claim value",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "claim": {
+                "groups": null
+              }
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 match claim entries must have non-empty string names and values."
+    },
+    {
+      "name": "a null role",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": null
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'role' must be a non-empty role name or array of role names."
+    },
+    {
+      "name": "a null role on a deny",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": null,
+            "deny": true
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'role' must be a non-empty role name or array of role names."
+    },
+    {
+      "name": "a null deny",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader",
+            "deny": null
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'deny' must be a boolean."
+    },
+    {
+      "name": "a deny that is a string",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader",
+            "deny": "true"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'deny' must be a boolean."
+    },
+    {
+      "name": "a null rule id",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "id": null,
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy rule 0 'id' must be a non-empty string."
+    },
+    {
+      "name": "a null rule",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [null]
+      },
+      "errorIncludes": "Policy rule 0 must be an object."
+    },
+    {
+      "name": "null roles",
+      "policy": {
+        "roles": null,
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy 'roles' must be an object."
+    },
+    {
+      "name": "null role permissions",
+      "policy": {
+        "roles": {
+          "reader": null
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ]
+      },
+      "errorIncludes": "Policy role 'reader' must be an array of permission strings."
+    },
+    {
+      "name": "null rules",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": null
+      },
+      "errorIncludes": "Policy 'rules' must be an array."
+    },
+    {
+      "name": "a null version",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "version": null
+      },
+      "errorIncludes": "Policy 'version' must be 1"
+    },
+    {
+      "name": "a null permission catalogue",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "permissions": null
+      },
+      "errorIncludes": "Policy 'permissions' must be an array of permission strings."
+    },
+    {
+      "name": "null boundaries",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "boundaries": null
+      },
+      "errorIncludes": "Policy 'boundaries' must be an array."
+    },
+    {
+      "name": "a null boundary match",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "boundaries": [
+          {
+            "match": null,
+            "allow": ["cases:read"]
+          }
+        ]
+      },
+      "errorIncludes": "Policy boundary 0 'match' must be an object."
+    },
+    {
+      "name": "a null boundary allow",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "boundaries": [
+          {
+            "match": {
+              "client": "bot"
+            },
+            "allow": null
+          }
+        ]
+      },
+      "errorIncludes": "Policy boundary 0 'allow' must be an array of permission strings."
+    },
+    {
+      "name": "null servers",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": null
+      },
+      "errorIncludes": "Policy 'servers' must be an object."
+    },
+    {
+      "name": "a null server",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": null
+        }
+      },
+      "errorIncludes": "Policy server 'cases' must be an object."
+    },
+    {
+      "name": "null server tools",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": null
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools must be an object."
+    },
+    {
+      "name": "a null price",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": null
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or"
+    },
+    {
+      "name": "a null approval",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "approval": null
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or"
+    },
+    {
+      "name": "null approval conditions",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "approval": {
+                  "when": null
+                }
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or"
+    },
+    {
+      "name": "a null approval condition value",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "match": {
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "approval": {
+                  "when": [
+                    {
+                      "argument": "amount",
+                      "above": null
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or"
     }
   ]
 }

@@ -551,7 +551,8 @@ answer arriving after the deadline changes nothing: the caller has already been
 told no.
 
 A refusal reaches the handler's place as an `ApprovalRefusedError` carrying the
-capability and, when there was one, the person who declined. The audit event is
+capability, a `refusal` code and, when there was one, the person who declined.
+The audit event is
 `phase: 'refused'` with `decision: 'deny'`, and its `durationMs` covers the wait,
 so the log shows what a call actually cost rather than what the handler did.
 
@@ -752,7 +753,9 @@ template a read names comes from the contract.
 A price of `{ "permission": "cases:admin", "approval": "always" }` asks
 `onApproval` (the same `ApprovalSink` as embed mode, bounded by
 `approvalTimeoutMs`, default 45000) before each call is forwarded. A refusal is
-JSON-RPC `-32003` to the client and an audit event with `decision: 'deny'`,
+JSON-RPC `-32003` to the client, with `error.data.reason` telling a person's no
+(`approval_refused`) from silence (`approval_timeout`) and a broken approver
+(`approval_unavailable`), and an audit event with `decision: 'deny'`,
 `phase: 'refused'`. A policy that asks for approval with no `onApproval` refuses
 to boot. Every audit event carries `bundle`, the compiled policy's digest.
 `"approval": { "when": [{ "argument": "amount", "above": 20 }] }` asks only for
@@ -809,9 +812,9 @@ skill by name under `skills`, and that price covers every file in its folder;
 each file read is held to the digest `mcp-contract record` wrote. A task
 answers only to the person who started it. When a tool call answers
 `input_required` or `upload_required`, the client holds the upstream's
-`requestState` sealed to the caller and the call, and approval is asked once
-across the rounds. Pass `requestStateKey` and a shared `tasks` store when more
-than one instance serves the proxy.
+`requestState` sealed to the caller and the call, and a priced approval is asked
+for each round, with the answers it brings. Pass `requestStateKey` and a shared
+`tasks` store when more than one instance serves the proxy.
 
 See [proxy mode](https://jagreehal.github.io/mcp-authz/typescript/proxy/) and the
 [`proxy-example`](../../apps/proxy-example) app.

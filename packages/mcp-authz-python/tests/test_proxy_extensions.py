@@ -16,7 +16,7 @@ import httpx2
 import pytest
 from mcp.server.auth.provider import AccessToken
 
-from mcp_authz import ApprovalDecision, ApprovalRequest, compile_policy, define_policy
+from mcp_authz import ApprovalDecision, ApprovalRequest, AuditEvent, compile_policy, define_policy
 from mcp_authz import _proxy_tasks as tasks_module
 from mcp_authz.canonical_json import Json
 from mcp_authz.compile import CompiledPolicy
@@ -36,9 +36,7 @@ FILES = {
         "---\nname: refunds\ndescription: Refund a payment.\n---\n\nRead references/policy.md first.\n"
     ),
     "skill://refunds/references/policy.md": "# Refund policy\n\nRefund within 30 days.\n",
-    "skill://payouts/SKILL.md": (
-        "---\nname: payouts\ndescription: Pay a merchant.\n---\n\nCheck the balance first.\n"
-    ),
+    "skill://payouts/SKILL.md": ("---\nname: payouts\ndescription: Pay a merchant.\n---\n\nCheck the balance first.\n"),
 }
 
 
@@ -87,7 +85,7 @@ LISTINGS: dict[str, dict[str, Json]] = {
 TASK: dict[str, Json] = {"resultType": "task", "taskId": "task-7f3a", "status": "working", "ttlMs": 60_000}
 
 
-def _compiled() -> CompiledPolicy:
+def _compiled(export_report: Json = "cases:read") -> CompiledPolicy:
     policy = define_policy(
         {
             "roles": {"reader": ["cases:read"], "lead": ["cases:read", "cases:write"]},
@@ -99,7 +97,7 @@ def _compiled() -> CompiledPolicy:
             "servers": {
                 "payments": {
                     "tools": {
-                        "export_report": "cases:read",
+                        "export_report": export_report,
                         "refund": {"permission": "cases:write", "approval": "always"},
                         "attach_receipt": "cases:write",
                     },
@@ -175,20 +173,30 @@ class _Verifier:
 
 
 class _Approver:
-    def __init__(self) -> None:
-        self.asked = 0
+    """Agrees to everything, or only to each of these answers once; ``None`` is a call with no answers yet."""
+
+    def __init__(self, *agreed: Json) -> None:
+        self.asked: list[ApprovalRequest] = []
+        self._agreed = list(agreed) or None
 
     async def __call__(self, request: ApprovalRequest) -> ApprovalDecision:
-        self.asked += 1
+        self.asked.append(request)
+        if self._agreed is None:
+            return ApprovalDecision(approved=True, by="manager@acme.com")
+        if request.input_responses not in self._agreed:
+            return ApprovalDecision(approved=False, by="manager@acme.com", reason="not that")
+        self._agreed.remove(request.input_responses)
         return ApprovalDecision(approved=True, by="manager@acme.com")
 
 
-def _proxy(upstream: _Upstream, approver: _Approver | None = None, **options: Any) -> McpProxy:
+def _proxy(
+    upstream: _Upstream, approver: _Approver | None = None, compiled: CompiledPolicy | None = None, **options: Any
+) -> McpProxy:
     return McpProxy(
         resource_server_url=RESOURCE,
         upstream_url=UPSTREAM,
         upstream_bearer="service-token",
-        compiled=_compiled(),
+        compiled=compiled or _compiled(),
         server="payments",
         token_verifier=_Verifier(),
         on_approval=approver or _Approver(),
@@ -230,7 +238,9 @@ class TestSkills:
         assert (await _rpc(proxy, "resources/directory/read", {"uri": "skill://payouts"})).status_code == 403
         assert (await _read(proxy, "skill://payouts/SKILL.md")).status_code == 403
 
-    @pytest.mark.parametrize("climb", ["skill://refunds/../payouts/SKILL.md", "skill://refunds/%2E%2e/payouts/SKILL.md"])
+    @pytest.mark.parametrize(
+        "climb", ["skill://refunds/../payouts/SKILL.md", "skill://refunds/%2E%2e/payouts/SKILL.md"]
+    )
     async def test_refuses_a_path_that_climbs_out_of_a_skill(self, climb: str) -> None:
         upstream = _Upstream()
         assert (await _read(_proxy(upstream), climb)).status_code == 403
@@ -318,7 +328,7 @@ ARGS: dict[str, Json] = {"name": "refund", "arguments": {"payment": "pay_1"}}
 
 
 class TestRequestsThatNeedMoreInput:
-    async def test_seals_the_upstream_state_to_the_caller_and_the_call_and_asks_for_approval_once(self) -> None:
+    async def test_seals_the_upstream_state_to_the_caller_and_the_call_and_asks_for_approval_each_round(self) -> None:
         upstream, approver = _Upstream(), _Approver()
         proxy = _proxy(upstream, approver)
 
@@ -331,7 +341,47 @@ class TestRequestsThatNeedMoreInput:
         answer = await _rpc(proxy, "tools/call", retry, "alice@acme.com", "refund")
         assert answer.json()["result"]["content"][0]["text"] == "done with refund-state"
         assert _sent_state(upstream) == "refund-state"
-        assert approver.asked == 1
+        assert [request.input_responses for request in approver.asked] == [None, responses]
+
+    async def test_never_lets_an_approval_cover_later_answers_or_a_second_use_of_its_state(self) -> None:
+        def confirmed(amount: int) -> Json:
+            return {"confirm": {"action": "accept", "content": {"amount": amount}}}
+
+        upstream = _Upstream()
+        proxy = _proxy(upstream, _Approver(None, confirmed(25)))
+        first = (await _rpc(proxy, "tools/call", ARGS, "alice@acme.com", "refund")).json()["result"]
+
+        statuses = []
+        for amount in (25, 2500, 25):
+            retry = {**ARGS, "requestState": first["requestState"], "inputResponses": confirmed(amount)}
+            statuses.append((await _rpc(proxy, "tools/call", retry, "alice@acme.com", "refund")).status_code)
+        assert statuses == [200, 403, 403]
+        assert len(upstream.seen) == 2
+
+    async def test_asks_before_input_reaches_a_running_task_whose_tool_needs_approval(self) -> None:
+        upstream, approver, events = _Upstream(), _Approver(None), list[AuditEvent]()
+        compiled = _compiled(
+            export_report={"permission": "cases:read", "approval": {"when": [{"argument": "rows", "above": 100}]}}
+        )
+        proxy = _proxy(upstream, approver, compiled, on_audit=events.append)
+        large: dict[str, Json] = {"name": "export_report", "arguments": {"rows": 500}}
+        await _rpc(proxy, "tools/call", large, name="export_report")
+
+        responses: Json = {"scope": {"action": "accept", "content": {"accounts": "all"}}}
+        update: dict[str, Json] = {"taskId": "task-7f3a", "inputResponses": responses, "arguments": {"rows": 1}}
+        answered = await _rpc(proxy, "tasks/update", update, name="task-7f3a")
+        assert (approver.asked[-1].name, approver.asked[-1].input_responses) == ("export_report", responses)
+        assert approver.asked[-1].arguments == {}
+        assert answered.status_code == 403
+        assert [body["method"] for body in upstream.seen] == ["tools/call"]
+        assert (events[-1].name, events[-1].phase, events[-1].approved_by) == (
+            "export_report",
+            "refused",
+            "manager@acme.com",
+        )
+
+        assert (await _rpc(proxy, "tasks/get", {"taskId": "task-7f3a"}, name="task-7f3a")).status_code == 200
+        assert len(approver.asked) == 2
 
     async def test_refuses_a_state_from_another_caller_for_other_arguments_or_written_by_the_client(self) -> None:
         upstream = _Upstream()

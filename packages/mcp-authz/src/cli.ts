@@ -11,24 +11,22 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { parseJsonc, recordAt } from 'mcp-contract';
-import type { Definition, Json } from 'mcp-contract';
+import type { Definition } from 'mcp-contract';
 import { z } from 'zod';
-import { compile } from './compile';
-import type { CompiledPolicy, CompileResult, Contract, Contracts, Diagnostic } from './compile';
-import { DEPLOYMENT_CONFIG, diffDeployment, fromConfig } from './config';
-import type { DeploymentChange, DeploymentConfig } from './config';
+import type { CompiledPolicy, CompileResult } from './compile';
+import { diffDeployment } from './config';
+import type { DeploymentChange } from './config';
+import { printDiagnostics } from './diagnostics-report';
 import { diffPolicy, introducesAccess } from './diff';
 import type { AccessDiff } from './diff';
 import { formatDiff } from './diff-report';
 import { runPolicyTests } from './policy-tests';
 import type { PolicyTestResult } from './policy-tests';
-import { parsePolicy } from './policy';
-import type { Identity, MatchedRule, Policy } from './policy';
+import { compileAt, loadConfig, loadPolicy, POLICY_FILE } from './project-files';
+import { serveCommand } from './serve';
+import type { Identity, MatchedRule } from './policy';
 import { VERIFIED_CLAIMS } from './identity';
-import { anObject } from './shapes';
 
 /**
  * Questions a policy cannot answer by being read.
@@ -78,7 +76,8 @@ Files
                     fails on one.
   <config>          for serve: mcp-authz.config.{ts,mts,js,mjs,json} in the
                     current directory unless named. Its policy and contracts are
-                    read relative to it, and secrets from the environment.
+                    read relative to it, and secrets from the environment. Send
+                    SIGUSR2 to read the policy and contracts again.
 
 Recording a server is mcp-contract's job:
   npx -y mcp-contract record contracts/payments.jsonc --url <url>
@@ -179,12 +178,6 @@ function dispatch(
       return run(command, path, flags);
     }
   }
-}
-
-async function compileAt(path: string, contracts: string | undefined): Promise<CompileResult> {
-  const policy = await loadPolicy(path);
-
-  return compile({ policy, contracts: loadContracts(policy, path, contracts) });
 }
 
 async function run(command: 'check' | 'explain', path: string, flags: Flags): Promise<number> {
@@ -364,7 +357,7 @@ async function compileBase(base: string, path: string, flags: Flags): Promise<Co
   const checkout = mkdtempSync(join(tmpdir(), 'mcp-authz-base-'));
 
   // A module imports mcp-authz from the project, so its copy sits beside it, under a name nothing else uses.
-  const policyFile = /\.jsonc?$/u.test(path)
+  const policyFile = POLICY_FILE.test(path)
     ? join(checkout, basename(path))
     : join(dirname(path), `.${basename(checkout)}-${basename(path)}`);
 
@@ -447,136 +440,13 @@ function existsAt(ref: string, file: string): boolean {
   }
 }
 
-const CONFIG_NAMES = ['ts', 'mts', 'js', 'mjs', 'json'].map((extension) => `mcp-authz.config.${extension}`);
-
-/** The config at `path`, or the first mcp-authz.config.* in the current directory. */
-export function findConfig(path: string | undefined): string {
-  const found = path ?? CONFIG_NAMES.find((name) => existsSync(name));
-
-  if (found === undefined) {
-    throw new Error(`No deployment config: name one, or add ${CONFIG_NAMES.join(', ')} here.`);
-  }
-
-  return found;
-}
-
-/** A JSON config, or a module whose default export is `defineConfig({...})`. A module runs: load only one you trust. */
-export async function loadConfig(path: string): Promise<DeploymentConfig> {
-  const parsed = DEPLOYMENT_CONFIG.safeParse(
-    path.endsWith('.json') ? JSON.parse(readFileSync(path, 'utf8')) : await configModule(path),
-  );
-
-  if (!parsed.success) {
-    throw new Error(`${path} is not a deployment config:\n${z.prettifyError(parsed.error)}`);
-  }
-
-  return parsed.data;
-}
-
-async function configModule(path: string) {
-  const loaded = POLICY_MODULE.safeParse(await import(pathToFileURL(resolve(path)).href));
-
-  if (!loaded.success) {
-    throw new Error(`${path} must default-export defineConfig({...}).`);
-  }
-
-  return loaded.data.default;
-}
-
-/** `mcp-authz.policy.ts` when there is one, else the JSON document. */
-function defaultPolicy(dir: string): string {
-  return existsSync(join(dir, 'mcp-authz.policy.ts')) ? 'mcp-authz.policy.ts' : 'mcp-authz.policy.json';
-}
-
-async function serveCommand(path: string | undefined): Promise<number> {
-  const at = findConfig(path);
-  const config = await loadConfig(at);
-  const base = dirname(at);
-
-  const result = await compileAt(
-    join(base, config.policy ?? defaultPolicy(base)),
-    join(base, config.contracts ?? 'contracts'),
-  );
-
-  printDiagnostics(result.diagnostics);
-
-  if (!result.ok) {
-    return 1;
-  }
-
-  const handler = await fromConfig({
-    config,
-    compiled: result.value,
-    env: process.env,
-    onWarnings: printDiagnostics,
-  });
-
-  // An optional peer: check, test and diff never need it, so only serve loads it.
-  const { listenMcp } = await import('./node').catch((error: unknown) => {
-    throw new Error('serve needs @modelcontextprotocol/node: npm install @modelcontextprotocol/node', {
-      cause: error,
-    });
-  });
-
-  await listenMcp(handler, {
-    port: config.port ?? 8000,
-    name: 'mcp-authz',
-    info: { bundle: result.value.provenance.bundleDigest, servers: Object.keys(config.servers).join(', ') },
-  });
-
-  return 0;
-}
-
 function refuse(message: string): number {
   process.stderr.write(`${message}\n`);
 
   return 1;
 }
 
-/** A definePolicy() result: a function carrying the document it was made from. */
-function isPolicy(value: unknown): value is Policy {
-  return typeof value === 'function' && 'document' in value && 'analysis' in value;
-}
-
-const POLICY_MODULE = z.object({ default: z.unknown() });
-
-/** An object, which parsePolicy checks field by field: a module's document may leave a field undefined. */
-const DOCUMENT_EXPORT = z.custom<Json>(
-  (value) => anObject.safeParse(value).success,
-  'The default export must be a policy document.',
-);
-
-/** A JSON or JSONC document, or a module whose default export is one, or a definePolicy() result. */
-export async function loadPolicy(path: string): Promise<Policy> {
-  if (/\.jsonc?$/u.test(path)) {
-    return parsePolicy(parseJsonc(readFileSync(path, 'utf8')));
-  }
-
-  const loaded = POLICY_MODULE.safeParse(await import(pathToFileURL(resolve(path)).href));
-
-  if (!loaded.success) {
-    throw new Error(`${path} must default-export a policy document or a definePolicy() result.`);
-  }
-
-  const exported = loaded.data.default;
-
-  return isPolicy(exported) ? exported : parsePolicy(DOCUMENT_EXPORT.parse(exported));
-}
-
-/** Each priced server's record, from `<dir>/<server>.schema.json`. A missing one is the compiler's to report. */
-export function loadContracts(policy: Policy, policyPath: string, dir: string | undefined): Contracts {
-  const base = dir ?? join(dirname(policyPath), 'contracts');
-
-  return Object.fromEntries(
-    [...policy.servers.keys()].flatMap((server): Array<[string, Contract]> => {
-      const file = join(base, `${server}.schema.json`);
-
-      return existsSync(file) ? [[server, recordAt(file)]] : [];
-    }),
-  );
-}
-
-function check(result: Awaited<ReturnType<typeof compile>>, json: boolean): number {
+function check(result: CompileResult, json: boolean): number {
   if (json) {
     process.stdout.write(
       `${JSON.stringify(
@@ -646,26 +516,6 @@ function check(result: Awaited<ReturnType<typeof compile>>, json: boolean): numb
   printDiagnostics(result.diagnostics);
 
   return 0;
-}
-
-const HEADINGS = { error: 'Errors', warning: 'Warnings', note: 'Notes' } as const;
-
-function printDiagnostics(diagnostics: ReadonlyArray<Diagnostic>): void {
-  for (const severity of ['error', 'warning', 'note'] as const) {
-    const found = diagnostics.filter((diagnostic) => diagnostic.severity === severity);
-
-    if (found.length === 0) {
-      continue;
-    }
-
-    const stream = severity === 'error' ? process.stderr : process.stdout;
-
-    stream.write(`\n${HEADINGS[severity]}\n`);
-
-    for (const diagnostic of found) {
-      stream.write(`  ${diagnostic.code}  ${diagnostic.message}\n`);
-    }
-  }
 }
 
 function explainRole(compiled: CompiledPolicy, role: string): number {

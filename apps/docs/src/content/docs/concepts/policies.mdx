@@ -75,6 +75,18 @@ in a rule when one policy accepts identities from more than one issuer.
   No setting changes that. A default that can be widened eventually is, and the failure is silent.
 </Aside>
 
+## Taking access away
+
+The policy is checked on every request, so a `deny` on someone's `issuer` and
+`sub` stops their next call once the new policy is live, even while their token
+is still valid. It is live when you redeploy, or when `mcp-authz serve`
+[reloads](/mcp-authz/typescript/config/#changing-the-policy-without-a-restart).
+
+This is not a revocation system. Nothing here asks the identity provider whether
+a token was revoked, and a claim such as a group holds until the token carrying
+it expires. Pair it with short-lived tokens, or pass a `tokenVerifier` of your
+own (`token_verifier` in Python) that introspects each token.
+
 ## Boundaries
 
 A rule grants. A boundary only takes away: whoever it matches keeps only the

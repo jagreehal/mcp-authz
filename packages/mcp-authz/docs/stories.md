@@ -123,6 +123,16 @@ Tags: `config`, `security`
 - **Given** the upstream URL is env(UPSTREAM_URL), set to plain http on a remote host
 - **Then** validation names the variable and its value, and the deployment will not start
 
+### a deployment reloaded in your own entry point
+
+### ✅ keeps a running task with the person who started it, from one build to the next
+
+Tags: `config`, `tasks`
+
+- **Given** deploymentFrom with no tasks store of its own
+- **When** the policy is built again and the person polls their task
+- **Then** the new build still knows whose task it is
+
 ## src/dpop.story.test.ts
 
 ### a deployment that requires DPoP
@@ -612,6 +622,13 @@ Tags: `approval`, `security`
 - **And** silence is a refusal too, so an unanswered request cannot hold a connection open
   > The deadline is what keeps this a library. Nothing has to survive a restart, because a process that dies mid-question takes the open request with it and the action correctly did not happen.
 - **And** a sink that throws refuses rather than letting the action through
+
+### ✅ shows the approver the answers a retry brings to a server that asked for input
+
+Tags: `approval`, `security`
+
+- **When** a client calls again with what the person typed
+- **Then** the approver sees the arguments and the answers
 
 ### ✅ measures the wait for a person, so the log shows what a call really cost
 
@@ -1162,6 +1179,10 @@ Tags: `proxy`, `security`
 
 Tags: `proxy`, `security`
 
+### ✅ tells the client whether a person said no, nobody answered, or the approver broke
+
+Tags: `approval`, `proxy`
+
 ## src/proxy-extensions.story.test.ts
 
 ### skills through the proxy
@@ -1206,14 +1227,31 @@ Tags: `proxy`, `tasks`
 
 ### requests that need more input
 
-### ✅ seals the upstream requestState to the caller and the call, and asks for approval once
+### ✅ seals the upstream requestState to the caller and the call, and asks for approval each round
 
 Tags: `elicitation`, `proxy`, `security`
 
 - **Given** refund needs approval, and the upstream asks the person to confirm before it runs
 - **Then** the client holds a sealed state, not the upstream's own
 - **When** alice sends the same call again with it
-- **And** the upstream receives its own state, and the approver was asked once
+- **And** the upstream receives its own state, and the approver saw the answers before it did
+
+### ✅ never lets an approval cover answers given after it, or a second use of its requestState
+
+Tags: `elicitation`, `proxy`, `security`
+
+- **Given** an approver who agrees to the call and to 25, and to nothing else
+- **When** alice resumes with 25, then uses the same requestState for 2500, then for 25 again
+- **Then** only the answers the approver agreed to reach the upstream, once
+
+### ✅ asks a person before input reaches a running task whose tool needs approval
+
+Tags: `proxy`, `security`, `tasks`
+
+- **Given** export_report was approved, and runs as a task
+- **When** dana answers what the task asks, with arguments of their own that would need nobody
+- **Then** the approver sees the answers, and a no keeps them from the upstream
+- **And** reading the task still asks nobody
 
 ### ✅ refuses a requestState from another caller, for other arguments, or written by the client
 

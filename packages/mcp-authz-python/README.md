@@ -184,7 +184,9 @@ Unlike the TypeScript package, nothing here discovers AS metadata for you. Give
 | `forbidden/policy_denied` on a direct call             | Same cause, reached by name instead of by listing                   |
 | `forbidden/policy_denied` on every call, listings too  | The caller matched no rule, so they hold nothing. By design         |
 | `forbidden/undeclared_capability`                      | Registered on `.mcp` directly, so no permission prices it           |
-| `forbidden/approval_refused`                           | A person declined, said nothing in time, or approved without a name |
+| `forbidden/approval_refused`                           | A person declined                                                   |
+| `forbidden/approval_timeout`                           | Nobody answered within `approval_timeout`                           |
+| `forbidden/approval_unavailable`                       | `on_approval` raised, or approved without a name                    |
 
 ## `define_policy(spec)`
 
@@ -296,7 +298,7 @@ flowchart TD
     Can -->|no| E403
     Can -->|yes| Ask{"Does this call<br/>ask for a person?"}
     Ask -->|no| Run
-    Ask -->|"declined, unanswered,<br/>or approved by nobody"| E403A["MCPError carrying<br/>forbidden / approval_refused"]
+    Ask -->|"declined, unanswered,<br/>or approved by nobody"| E403A["MCPError carrying<br/>forbidden / approval_refused,<br/>approval_timeout or<br/>approval_unavailable"]
     Ask -->|approved| Run["Handler runs,<br/>current_principal() available"]
     Run --> F["Listings come back filtered<br/>to what this caller may use"]
 ```
@@ -329,7 +331,9 @@ This is not the permission check repeated. The caller already holds
 `cases:delete`. It is also the one check that cannot be a decision about
 visibility, because it turns on arguments that do not exist until the call, so
 an approval-gated capability stays listed and is refused on invocation with
-`{"error": "forbidden", "reason": "approval_refused"}`.
+`{"error": "forbidden", "reason": "approval_refused"}`. The reason is
+`approval_timeout` when nobody answered, and `approval_unavailable` when the
+approver raised.
 
 **Silence is a refusal**, after `approval_timeout` seconds. Keep it under the
 idle timeout of whatever proxy sits in front. An approver that raises refuses
@@ -608,17 +612,19 @@ A `tools/call` that starts a task notes who started it, for the task's `ttlMs`
 for that person, on this server, while they may still call the tool that started
 it; anyone else's task is answered `-32602` `no task` without asking the
 upstream. A finished task's result is screened as the tool's own answer would
-be. The record lives in this process unless you pass `tasks=`, a
+be. A `tasks/update` is input to the tool that started the task, so it is audited
+as a call of it and asks `on_approval` when its price does. The record lives in
+this process unless you pass `tasks=`, a
 `mcp_authz.proxy.TaskStore` every instance shares.
 
 A `tools/call` answered `input_required` or `upload_required`, or with any
 `requestState`, goes back to the client with that state sealed to the caller,
-the call's params and any approval already given (HS256, 30 minutes). The retry
-is opened before it is forwarded: a state from another caller, for other
-arguments or written by the client is refused with `400` `-32602`, and the
-upstream gets back only the state it issued. The approver is not asked again on
-a retry. Pass `request_state_key=` (at least 32 characters) so every instance
-opens what another sealed; without one, a key is made at start-up.
+and the call's params (HS256, 30 minutes). The retry is opened before it is
+forwarded: a state from another caller, for other arguments or written by the
+client is refused with `400` `-32602`, and the upstream gets back only the state
+it issued. A priced approval is asked for again on each retry, with the answers
+in `request.input_responses`. Pass `request_state_key=` (at least 32
+characters) so every instance opens what another sealed; without one, a key is made at start-up.
 
 ### Approval
 
@@ -627,8 +633,9 @@ upstream sees it, inside the request, with the call's own arguments. A price
 with `approval: {"when": [...]}` asks only when the arguments meet a condition,
 and asks when a condition cannot read its argument. A no, a timeout
 (`approval_timeout`, 45 seconds by default) or an approver that raises answers
-`403` with `-32003`, and the audit log records the call as `refused`. A yes
-puts the approver in the outcome event's `approved_by`. A policy that prices an
+`403` with `-32003`, its `error.data.reason` one of `approval_refused`,
+`approval_timeout` and `approval_unavailable`, and the audit log records the call
+as `refused`. A yes puts the approver in the outcome event's `approved_by`. A policy that prices an
 approval and a proxy with no `on_approval` fail at construction: asking nobody
 is not approving.
 
