@@ -161,6 +161,12 @@ with `--tests`:
 tool name, `prompt:<name>` and `resource:<name>`. Each value is `allow`,
 `require-approval` or `deny`.
 
+A test may carry `"arguments": { "region": "EU" }`. The decision is then
+settled for that call: a conditional approval the arguments do not meet is
+`allow`, and a [requirement](/mcp-authz/concepts/policies/#a-permission-only-some-arguments-need)
+they meet and the identity lacks is `deny`. Without `arguments`, conditions
+are left unjudged.
+
 ```bash
 npx mcp-authz test policy.json
 ```

@@ -19,6 +19,7 @@ import type {
 import { PARSED_JSON } from 'mcp-contract';
 import type { ParsedJson } from 'mcp-contract';
 import { z } from 'zod';
+import { agentOf } from './policy';
 import type { PermissionCatalog, Policy, Principal } from './policy';
 
 /**
@@ -94,6 +95,10 @@ export type AuditEvent = {
    * own authorization server, and wrong when one server serves them all.
    */
   domain?: string;
+  /** The verified client (agent) the caller came through, when the issuer vouches for one. */
+  client?: string;
+  /** Who acted for the subject, when the token says: its `act.sub` (RFC 8693). With `sub`, the person and the agent. */
+  actor?: string;
   /** Which deployment emitted this, when you named it. */
   emitter?: string;
   kind: AuditedKind;
@@ -271,7 +276,7 @@ export type GuardedCall<A> = {
 };
 
 /** Who reached it. Only who they are: `can` is contravariant in the permission union, and this never asks it anything. */
-type Caller = Pick<Principal, 'issuer' | 'sub' | 'email' | 'domain'>;
+type Caller = Pick<Principal, 'issuer' | 'sub' | 'email' | 'domain' | 'client' | 'actor'>;
 
 /** The fields both events of one call share. */
 type AuditedCall = Omit<
@@ -319,6 +324,7 @@ export function guarding<A>(
       sub: principal.sub,
       email: principal.email,
       domain: principal.domain,
+      ...agentOf(principal),
       kind,
       name,
       permission,

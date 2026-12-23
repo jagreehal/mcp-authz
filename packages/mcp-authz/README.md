@@ -390,6 +390,8 @@ policy produced:
 | `sub`             | Token subject, unique only within its issuer.                  |
 | `email`           | Verified email when the issuer supplies one.                   |
 | `domain`          | Workspace domain, when the AS passes `hd` through.             |
+| `client`          | The OAuth client acting for the caller, with `trustClientId`.  |
+| `actor`           | The token's `act.sub`: the agent acting for `sub` (RFC 8693).  |
 | `roles`           | Names of the roles that matched.                               |
 | `permissions`     | What those roles grant.                                        |
 | `can(permission)` | Honours a `*` grant, so ask this instead of reading the array. |

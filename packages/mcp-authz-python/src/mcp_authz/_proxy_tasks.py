@@ -35,6 +35,8 @@ class TaskOwner:
     issuer: str
     sub: str
     tool: str
+    #: The further permissions the starting call's arguments needed, which its owner must still hold.
+    requires: tuple[str, ...] = ()
 
 
 class TaskStore(Protocol):
@@ -80,6 +82,19 @@ def owns(owner: TaskOwner | None, principal: Principal, server: str) -> bool:
     """Whether this principal started the task on this server."""
 
     return owner is not None and (owner.server, owner.issuer, owner.sub) == (server, principal.issuer, principal.sub)
+
+
+def out_of_reach(owner: TaskOwner, task_id: str, permission: str | None, principal: Principal) -> str | None:
+    """What its owner now lacks to reach a task, or ``None`` when they still hold all of it.
+
+    The tool's own permission, and whatever more the starting call's arguments
+    needed: both are needed for as long as the task is reached.
+    """
+
+    if permission is None or not principal.can(permission):
+        return f"the permission for '{owner.tool}', which started task '{task_id}'"
+    lacked = next((needed for needed in owner.requires if not principal.can(needed)), None)
+    return None if lacked is None else f"the permission '{lacked}', which task '{task_id}' was started with"
 
 
 def tasks_named(method: str, name: str | None, params: Mapping[str, Json]) -> list[str] | None:

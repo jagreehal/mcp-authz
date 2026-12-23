@@ -5,6 +5,8 @@ import type { Policy } from './policy';
 import type { Json } from 'mcp-contract';
 import type { Identity } from './identity';
 import { identityFromAuth } from './verifier';
+import { emitDecision } from './decision';
+import type { AuthorizationDecisionEvent } from './decision';
 
 const caller = (email: string, extra: Partial<Identity> = {}): Identity => ({
   issuer: 'https://issuer.example',
@@ -315,5 +317,32 @@ describe('A policy read from JSON', () => {
   it('reads any document without a list, typed as plain strings', () => {
     expectTypeOf(parsePolicy(document)).toEqualTypeOf<Policy>();
     expect(() => parsePolicy('roles: {}')).toThrow('Policy must be an object.');
+  });
+});
+
+describe('An agent acting for a person', () => {
+  it('names the person and the agent on the principal and on every decision', async ({ task }) => {
+    story.init(task, { tags: ['policy', 'audit'], covers: ['src/policy.ts', 'src/decision.ts'] });
+    story.given('a token for alice that a token exchange issued to the triage agent');
+
+    const policy = definePolicy({
+      roles: { reader: ['cases:read'] },
+      rules: [{ match: { claim: { 'act.sub': 'triage-agent' } }, role: 'reader' }],
+    });
+
+    const principal = policy(
+      caller('alice@acme.com', { client: 'claude', claims: { act: { sub: 'triage-agent' } } }),
+    );
+
+    const events: Array<AuthorizationDecisionEvent> = [];
+
+    story.when('the policy decides, matching the actor like any other claim');
+    await emitDecision((event) => void events.push(event), principal, { decision: 'allow' });
+
+    story.then('the record carries alice as the subject, with the client and the actor beside her');
+    expect(principal).toMatchObject({ client: 'claude', actor: 'triage-agent', roles: ['reader'] });
+    expect(events[0]).toMatchObject({ sub: 'sub-alice@acme.com', client: 'claude', actor: 'triage-agent' });
+    expect(policy(caller('dana@acme.com'))).not.toHaveProperty('actor');
+    expect(policy(caller('dana@acme.com'))).not.toHaveProperty('client');
   });
 });

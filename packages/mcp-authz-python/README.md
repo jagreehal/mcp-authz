@@ -689,15 +689,17 @@ def list_cases() -> list[dict[str, str]]:
     return query_cases(tenant=principal.domain, include_drafts=principal.can("cases:write"))
 ```
 
-| Field             | What it holds                                                  |
-| ----------------- | -------------------------------------------------------------- |
-| `issuer`          | Exact token issuer; key durable identity with `sub`.           |
-| `sub`             | Token subject, unique only within its issuer.                  |
-| `email`           | Verified email when the issuer supplies one.                   |
-| `domain`          | Workspace domain, or the email's domain as a fallback.         |
-| `roles`           | Names of the roles that matched.                               |
-| `permissions`     | What those roles grant.                                        |
-| `can(permission)` | Honours a `*` grant, so ask this instead of reading the tuple. |
+| Field             | What it holds                                                      |
+| ----------------- | ------------------------------------------------------------------ |
+| `issuer`          | Exact token issuer; key durable identity with `sub`.               |
+| `sub`             | Token subject, unique only within its issuer.                      |
+| `email`           | Verified email when the issuer supplies one.                       |
+| `domain`          | Workspace domain, or the email's domain as a fallback.             |
+| `client`          | The OAuth client acting for the caller, when the identity has one. |
+| `actor`           | The token's `act.sub`: the agent acting for `sub` (RFC 8693).      |
+| `roles`           | Names of the roles that matched.                                   |
+| `permissions`     | What those roles grant.                                            |
+| `can(permission)` | Honours a `*` grant, so ask this instead of reading the tuple.     |
 
 The package checks the permission the capability declared. Your handler uses
 the principal to constrain its own domain query, which is the part no proxy can

@@ -1,6 +1,7 @@
 import { err, ok } from 'awaitly';
 import type { AsyncResult } from 'awaitly';
 import { permissionForFlatMap } from './ladder';
+import { agentOf } from './policy';
 import type { Principal } from './policy';
 import type { TrustedMcpRoute } from './routing';
 import type { AuditErrorSink, AuditEvent, AuditSink } from './tools';
@@ -169,6 +170,7 @@ export function auditedCall<P extends string>(
     permission,
     decision: 'allow',
     bundle: context.bundle,
+    ...agentOf(principal),
   };
 
   addPresent(audited, { email: principal.email, domain: principal.domain, emitter: context.options.emitter });

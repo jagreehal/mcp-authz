@@ -14,7 +14,7 @@ import { scopesForCapability } from './scopes';
 import { isCompiled } from './compile';
 import type { CompiledCapability, CompiledServer } from './compile';
 import type { Condition } from './conditions';
-import type { Principal } from './policy';
+import type { Principal, Requirement } from './policy';
 import type { TrustedMcpRoute } from './routing';
 import { credentialFor, deadlineAfter, forwardToUpstream } from './upstream';
 import type { UpstreamCredential } from './upstream';
@@ -29,6 +29,7 @@ import {
   idOf,
   jsonRpcError,
   present,
+  requiredBy,
   validatePermissions,
   validateScopes,
   validateScopeTokens,
@@ -146,7 +147,7 @@ export function prepare<P extends string>(options: McpProxyOptions<P>): ProxyCon
     );
   }
 
-  const { permissions, approvals, closed, resources } = pricesOf(served);
+  const { permissions, approvals, requirements, closed, resources } = pricesOf(served);
 
   validatePermissions(permissions);
   validateScopes(capabilityScopes, permissions);
@@ -162,6 +163,7 @@ export function prepare<P extends string>(options: McpProxyOptions<P>): ProxyCon
     approvals: approvalsOf(approvals, options),
     bundle: options.compiled.provenance.bundleDigest,
     permissions,
+    requirements,
     definitions,
     resources,
     closed,
@@ -202,6 +204,7 @@ function pricesOf<P extends string>(served: CompiledServer<P>) {
   const permissions = new Map<string, P>();
   // Each label that needs a person, and the conditions on its arguments when only some calls do.
   const approvals = new Map<string, ReadonlyArray<Condition> | undefined>();
+  const requirements = new Map<string, ReadonlyArray<Requirement<P>>>();
   const resources: Array<UriEntry & { permission: P }> = [];
   // Resources nobody may read: a URI one of them covers stays refused, whatever else covers it.
   const closed: Array<UriEntry> = [];
@@ -222,6 +225,10 @@ function pricesOf<P extends string>(served: CompiledServer<P>) {
       approvals.set(label, price.when);
     }
 
+    if (price.requires !== undefined) {
+      requirements.set(label, price.requires);
+    }
+
     if (entry !== undefined) {
       resources.push({ ...entry, permission: price.permission });
     } else if (isResource(capability)) {
@@ -229,7 +236,7 @@ function pricesOf<P extends string>(served: CompiledServer<P>) {
     }
   }
 
-  return { permissions, approvals, closed, resources: resourceIndex(resources, unlocated) };
+  return { permissions, approvals, requirements, closed, resources: resourceIndex(resources, unlocated) };
 }
 
 function isResource(capability: CompiledCapability<string>): boolean {
@@ -652,6 +659,12 @@ async function refusalOf<P extends string>(
     labels.push(...priced);
   }
 
+  const lacked = argumentPermission(route, labels, { principal, context });
+
+  if (lacked !== undefined) {
+    return { because: `the permission '${lacked}'` };
+  }
+
   // Priced and permitted, but the definition behind each name has to be the one
   // approved, checked now if it was not checked recently.
   const changed = await context.record.refuse(labels, credential);
@@ -661,6 +674,24 @@ async function refusalOf<P extends string>(
   }
 
   return argumentRefusal(route, reached, context) ?? { invocation: route };
+}
+
+/**
+ * A permission this call's own arguments ask for and the caller lacks. Arguments
+ * a condition cannot read ask for it too: what cannot be judged is not let through.
+ * A completion runs the prompt's handler without being a call of it, so it has
+ * no arguments to judge and is held to every requirement.
+ */
+function argumentPermission<P extends string>(
+  route: TrustedMcpRoute,
+  labels: ReadonlyArray<string>,
+  { principal, context }: { principal: Principal<P>; context: ProxyContext<P> },
+): P | undefined {
+  const call = route.method === 'completion/complete' ? undefined : route;
+
+  return labels
+    .flatMap((label) => requiredBy(context, label, call))
+    .find((permission) => !principal.can(permission));
 }
 
 /** The arguments a tool takes are part of what was approved. */
@@ -708,10 +739,22 @@ async function taskRefusal<P extends string>(
       return { because: `the permission for '${owner.tool}', which started task '${taskId}'` };
     }
 
+    // What the starting call's arguments needed is needed for as long as the task is reached.
+    const gone = owner.requires?.find((needed) => !holds(principal, needed));
+
+    if (gone !== undefined) {
+      return { because: `the permission '${gone}', which task '${taskId}' was started with` };
+    }
+
     startedBy.push(owner.tool);
   }
 
   return { startedBy };
+}
+
+/** Whether a principal holds a permission named by a stored record, which no type vouches for. */
+function holds(principal: Pick<Principal, 'permissions'>, permission: string): boolean {
+  return principal.permissions.includes('*') || principal.permissions.includes(permission);
 }
 
 /** The same answer for someone else's task as for one that never existed. */

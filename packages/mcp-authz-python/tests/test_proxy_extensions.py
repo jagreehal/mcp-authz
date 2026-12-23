@@ -6,6 +6,7 @@ here is scripted as a server that supports each extension would answer.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from collections.abc import Mapping
@@ -294,6 +295,26 @@ class TestTasks:
         response = await _rpc(_proxy(_Upstream(), tasks=store), "tasks/get", {"taskId": "task-1"}, name="task-1")
         assert response.status_code == 403
         assert "which started task 'task-1'" in response.json()["error_description"]
+
+    async def test_keeps_a_task_behind_the_permission_its_starting_arguments_needed(self) -> None:
+        store = tasks_module.MemoryTaskStore()
+        requires: Json = [{"permission": "cases:write", "when": [{"argument": "scope", "equals": "all"}]}]
+        upstream = _Upstream()
+        compiled = _compiled(export_report={"permission": "cases:read", "requires": requires})
+        proxy = _proxy(upstream, compiled=compiled, tasks=store)
+
+        await _rpc(proxy, "tools/call", {"name": "export_report"}, "alice@acme.com", "export_report")
+        owner = await store.get("task-7f3a")
+        assert owner is not None
+        assert owner.requires == ("cases:write",)
+
+        # She no longer holds a permission the task was started with.
+        await store.set("task-7f3a", dataclasses.replace(owner, requires=("cases:approve",)), 60_000)
+        asked = len(upstream.seen)
+        refused = await _rpc(proxy, "tasks/get", {"taskId": "task-7f3a"}, "alice@acme.com", "task-7f3a")
+        assert refused.status_code == 403
+        assert "'cases:approve', which task 'task-7f3a' was started with" in refused.json()["error_description"]
+        assert len(upstream.seen) == asked
 
 
 class TestTheMemoryTaskStore:

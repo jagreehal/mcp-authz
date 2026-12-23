@@ -11,8 +11,20 @@ from .canonical_json import Json
 from .conditions import Condition, parse_condition
 from .identity import Identity
 
-EVALUATOR = "mcp-authz-evaluator/2"
+EVALUATOR = "mcp-authz-evaluator/3"
 """Names how rules are matched. A compiled bundle's digest includes it, so a new evaluator never shares a bundle id."""
+
+
+@dataclass(frozen=True, slots=True)
+class Requirement:
+    """A further permission a call needs when its own arguments meet a condition: EU data needs `data:eu`."""
+
+    permission: str
+    when: tuple[Condition, ...]
+    """Any one holding is enough, and so is one that cannot read its argument."""
+
+    def as_json(self) -> dict[str, Json]:
+        return {"permission": self.permission, "when": [condition.as_json() for condition in self.when]}
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +35,8 @@ class Price:
     approval: bool
     when: tuple[Condition, ...] | None = None
     """With `approval`, only calls whose arguments meet one of these need it."""
+    requires: tuple[Requirement, ...] | None = None
+    """Permissions a call also needs when its arguments meet their conditions."""
 
 
 OFF: Literal["off"] = "off"
@@ -46,6 +60,10 @@ class Principal:
     domain: str | None
     roles: tuple[str, ...]
     permissions: tuple[str, ...]
+    client: str | None = None
+    """The verified client (agent) acting for the caller, when the issuer is trusted to vouch for one."""
+    actor: str | None = None
+    """Who is acting for the subject, when a token exchange recorded one: the `act.sub` claim (RFC 8693)."""
 
     def can(self, permission: str) -> bool:
         return "*" in self.permissions or permission in self.permissions
@@ -146,6 +164,8 @@ class Policy:
             domain=identity.domain,
             roles=held_roles,
             permissions=_within(granted, bounded_by),
+            client=_named(identity.client),
+            actor=_named(_walk(identity.claims, ("act", "sub"))),
         )
         return Explanation(
             principal=principal,
@@ -154,6 +174,12 @@ class Policy:
             granted=granted,
             bounded_by=bounded_by,
         )
+
+
+def _named(value: Json) -> str | None:
+    """An agent's name when the token carries one: an absent one stays absent on every event, never written empty."""
+
+    return value if isinstance(value, str) and value else None
 
 
 def _held(matched: tuple[_Rule, ...], roles: Mapping[str, tuple[str, ...]]) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -311,8 +337,21 @@ def _servers(raw: Json, grantable: set[str], reason: str) -> dict[str, dict[str,
             for field, kind in KINDS
         }
         _reject_resource_conditions(server, servers[server]["resource"])
+        _reject_read_requirements(server, "resource", servers[server]["resource"])
         _reject_skill_approvals(server, servers[server]["skill"])
+        _reject_read_requirements(server, "skill", servers[server]["skill"])
     return servers
+
+
+def _reject_read_requirements(server: str, kind: str, entries: Mapping[str, Entry]) -> None:
+    """A requirement is judged on a call's arguments, and a read has none."""
+
+    required = next((name for name, p in entries.items() if isinstance(p, Price) and p.requires is not None), None)
+    if required is not None:
+        raise ValueError(
+            f"Policy server '{server}' {kind}s '{required}' has 'requires', but a read has no arguments to judge: "
+            "price it with one permission."
+        )
 
 
 def _reject_skill_approvals(server: str, skills: Mapping[str, Entry]) -> None:
@@ -345,37 +384,65 @@ def _entries(raw: Json, at: str, grantable: set[str], reason: str) -> dict[str, 
         if not isinstance(name, str) or not name:
             raise ValueError(f"{at} has a capability with an empty name.")
         price = _price(raw_entry, f"{at} '{name}'")
-        if isinstance(price, Price) and price.permission not in grantable and "*" not in grantable:
-            raise ValueError(f"{at} '{name}' requires '{price.permission}', but {reason}.")
+        ungrantable = next((p for p in _named_permissions(price) if p not in grantable), None)
+        if ungrantable is not None and "*" not in grantable:
+            raise ValueError(f"{at} '{name}' requires '{ungrantable}', but {reason}.")
         entries[name] = price
     return entries
+
+
+def _named_permissions(entry: Entry) -> list[str]:
+    """Every permission a price names: its own, then each one only some arguments need."""
+
+    if not isinstance(entry, Price):
+        return []
+    return [entry.permission, *(requirement.permission for requirement in entry.requires or ())]
 
 
 def _price(raw: Json, at: str) -> Entry:
     if raw is False:
         return OFF
     if isinstance(raw, str) and raw:
-        return _priced(raw, approval=False, at=at)
+        return _priced(Price(raw, approval=False), at)
     if not isinstance(raw, Mapping):
         raise _not_an_entry(at)
     when = _approval_when(raw.get("approval", "always"), at)
     permission = _entry_permission(raw)
     if permission is None:
         raise _not_an_entry(at)
-    return _priced(permission, approval="approval" in raw, at=at, when=when)
+    requires = _requires(raw["requires"], at) if "requires" in raw else None
+    return _priced(Price(permission, "approval" in raw, when, requires), at)
 
 
 def _not_an_entry(at: str) -> ValueError:
     return ValueError(
-        f"{at} must be a permission, false, or {{ permission, approval: 'always' | {{ when: [conditions] }} }}."
+        f"{at} must be a permission, false, or {{ permission, approval: 'always' | {{ when: [conditions] }}, "
+        "requires: [{ permission, when: [conditions] }] }."
     )
 
 
+def _requires(raw: Json, at: str) -> tuple[Requirement, ...]:
+    """The requirements of `requires: [...]`: at least one, each exactly `{ permission, when }`."""
+
+    if not isinstance(raw, list) or not raw:
+        raise _not_an_entry(at)
+    return tuple(_requirement(item, at) for item in raw)
+
+
+def _requirement(raw: Json, at: str) -> Requirement:
+    if not isinstance(raw, Mapping) or set(raw) != {"permission", "when"}:
+        raise _not_an_entry(at)
+    permission = raw["permission"]
+    if not isinstance(permission, str) or not permission:
+        raise _not_an_entry(at)
+    return Requirement(permission, _conditions(raw["when"], at))
+
+
 def _entry_permission(raw: Mapping[str, Json]) -> str | None:
-    """The permission of `{ permission, approval }`, or nothing when it is not that shape."""
+    """The permission of `{ permission, approval, requires }`, or nothing when it is not that shape."""
 
     permission = raw.get("permission")
-    shaped = set(raw) <= {"permission", "approval"}
+    shaped = set(raw) <= {"permission", "approval", "requires"}
     return permission if shaped and isinstance(permission, str) and permission else None
 
 
@@ -398,10 +465,10 @@ def _conditions(raw: Json, at: str) -> tuple[Condition, ...]:
     return conditions
 
 
-def _priced(permission: str, *, approval: bool, at: str, when: tuple[Condition, ...] | None = None) -> Price:
-    if permission == "*":
+def _priced(price: Price, at: str) -> Price:
+    if "*" in _named_permissions(price):
         raise ValueError(f"{at} must name a permission, not '*'.")
-    return Price(permission, approval, when)
+    return price
 
 
 def _document(
@@ -445,10 +512,17 @@ def _entry_json(entry: Entry) -> Json:
     if entry == OFF:
         return False
     assert isinstance(entry, Price)
-    if not entry.approval:
+    if not entry.approval and entry.requires is None:
         return entry.permission
-    approval: Json = "always" if entry.when is None else {"when": [condition.as_json() for condition in entry.when]}
-    return {"permission": entry.permission, "approval": approval}
+    # Each key only when it says something, so a policy without it keeps its digest.
+    shaped: dict[str, Json] = {"permission": entry.permission}
+    if entry.approval:
+        shaped["approval"] = (
+            "always" if entry.when is None else {"when": [condition.as_json() for condition in entry.when]}
+        )
+    if entry.requires is not None:
+        shaped["requires"] = [requirement.as_json() for requirement in entry.requires]
+    return shaped
 
 
 def _known_fields(value: Mapping[str, Any], allowed: set[str], at: str) -> None:

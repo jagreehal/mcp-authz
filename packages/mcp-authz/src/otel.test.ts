@@ -59,6 +59,8 @@ describe('mcp-authz/otel', () => {
       issuer: 'https://auth.example',
       sub: 'user-2',
       email: 'alice@acme.com',
+      client: 'claude',
+      actor: 'bob@acme.com',
       decision: 'allow',
       roles: [],
       permissions: [],
@@ -69,6 +71,22 @@ describe('mcp-authz/otel', () => {
     expect(attributes).not.toHaveProperty('mcp_authz.sub.hash');
     expect(attributes).not.toHaveProperty('mcp_authz.email.hash');
     expect(attributes).not.toHaveProperty('enduser.id');
+    // The client is software, so plain; an actor may be a person, so it needs the key as `sub` does.
+    expect(attributes['mcp_authz.client']).toBe('claude');
+    expect(Object.values(attributes)).not.toContain('bob@acme.com');
+
+    await createOtelDecisionSink({ hashKey: 'test-key' })({
+      type: 'mcp_authz.decision.v1',
+      issuer: 'https://auth.example',
+      sub: 'user-2',
+      actor: 'alice@acme.com',
+      decision: 'allow',
+      roles: [],
+      permissions: [],
+      at: new Date().toISOString(),
+    });
+
+    expect(attributes['mcp_authz.actor.hash']).toBe('6161c1d257155902ecdc1d474288baa8');
   });
 
   it('createOtelAuditSink writes mcp_authz.audit attributes and force-keep', async () => {

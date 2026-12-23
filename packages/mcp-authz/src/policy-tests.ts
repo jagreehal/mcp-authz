@@ -1,4 +1,6 @@
+import { decisionAt } from './compile';
 import type { CompiledPolicy, Decision, Effect } from './compile';
+import type { Arguments } from './conditions';
 import type { Identity } from './identity';
 
 /**
@@ -10,6 +12,8 @@ import type { Identity } from './identity';
 export type PolicyTest = {
   name: string;
   identity: Identity;
+  /** The call's arguments, for a capability whose decision turns on them. Without them, conditions are left unjudged. */
+  arguments?: Arguments;
   /** `server/label` to the effect this identity should get. */
   expect: Readonly<Record<string, Effect>>;
 };
@@ -37,7 +41,8 @@ export function runPolicyTests(
     name: test.name,
     failures: Object.entries(test.expect).flatMap(([capability, expected]) => {
       const [server, label] = splitCapability(capability);
-      const actual = compiled.decide(test.identity, server, label);
+      const decided = compiled.decide(test.identity, server, label);
+      const actual = test.arguments === undefined ? decided : decisionAt(decided, test.arguments);
 
       return actual.effect === expected ? [] : [{ capability, expected, actual }];
     }),

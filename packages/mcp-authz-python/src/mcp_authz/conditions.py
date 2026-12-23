@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Literal
 
 from .canonical_json import Json
@@ -21,6 +23,8 @@ Scalar = str | int | float | bool
 OPS: tuple[Op, ...] = ("above", "below", "equals", "in")
 _ARGUMENT = re.compile(r"^[A-Za-z_][\w-]*$")
 OTHER = "mcp-authz:other"
+#: An argument's value as the proxy read it: JSON, with a fraction or exponent kept exactly as written.
+Argument = Json | Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,8 +76,32 @@ def parse_condition(raw: Json) -> Condition | None:
     return Condition(argument, op, value)
 
 
-def _number_of(value: Json) -> float | None:
-    return float(value) if _is_number(value) and isinstance(value, int | float) else None
+def _number_of(value: Argument) -> float | None:
+    """An argument as the float a condition compares, or nothing when it is not one exactly.
+
+    A number written more precisely than a float holds (``20.000000000000001``,
+    an integer past 2**53) would be judged as the float it rounds to, which is
+    not what the upstream reads.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, int | float | Decimal):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    # Exact when it is the number the float prints as, however it was spelled: 1e23 and 100000000000000000000000 alike.
+    return number if isinstance(value, float) or Decimal(repr(number)) == Decimal(value) else None
+
+
+def _imprecise(value: Argument) -> bool:
+    """A finite number this cannot read exactly: a condition on it cannot be judged, so it holds."""
+
+    if isinstance(value, bool) or not isinstance(value, int | Decimal) or _number_of(value) is not None:
+        return False
+    return isinstance(value, int) or value.is_finite() and abs(value) <= Decimal(sys.float_info.max)
 
 
 def _same(value: Json, expected: Scalar) -> bool:
@@ -84,6 +112,8 @@ def _same(value: Json, expected: Scalar) -> bool:
 
 def condition_holds(condition: Condition, args: Mapping[str, Json] | None) -> bool:
     value = None if args is None else args.get(condition.argument)
+    if _imprecise(value):
+        return True
     if condition.op in ("above", "below"):
         number = _number_of(value)
         threshold = condition.value
@@ -125,14 +155,33 @@ def _points(condition: Condition) -> list[float]:
     return [float(v) for v in values if isinstance(v, int | float) and not isinstance(v, bool)]
 
 
+def _beyond(point: float, direction: Literal[1, -1]) -> float:
+    """A number past `point` in `direction`: one away, unless a float that large cannot tell.
+
+    ``1e20 + 1`` is ``1e20``, and a witness that is not past the threshold
+    would hide every call that is.
+    """
+
+    near = point + direction
+    far = point + direction * abs(point) if near == point else near
+    return max(-sys.float_info.max, min(sys.float_info.max, far))
+
+
+def _midpoint(low: float, high: float) -> float:
+    """The number halfway between two, also when their sum is too large for a float."""
+
+    total = low + high
+    return total / 2 if math.isfinite(total) else low / 2 + high / 2
+
+
 def _numbers_around(points: list[float]) -> list[Json]:
     """One number from each interval the points cut the line into: each point, each midpoint, one past each end."""
 
     if not points:
         return []
     ordered = sorted(set(points))
-    between = [(low + high) / 2 for low, high in zip(ordered, ordered[1:], strict=False)]
-    return [ordered[0] - 1, *ordered, *between, ordered[-1] + 1]
+    between = [_midpoint(low, high) for low, high in zip(ordered, ordered[1:], strict=False)]
+    return [_beyond(ordered[0], -1), *ordered, *between, _beyond(ordered[-1], 1)]
 
 
 def _candidates(conditions: Sequence[Condition]) -> list[Json]:

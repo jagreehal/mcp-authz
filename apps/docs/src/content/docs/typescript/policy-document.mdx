@@ -97,14 +97,15 @@ A subject is only unique within its issuer, so a rule on `sub` should name
 
 ## Prices
 
-Each capability in `servers` takes one of three entries:
+Each capability in `servers` takes one of these entries. `approval` and `requires` can share one:
 
-| Entry                                                           | Means                                                                                                                                                   |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"cases:read"`                                                  | The caller needs that permission                                                                                                                        |
-| `{ "permission": "cases:admin", "approval": "always" }`         | The permission, and a person's approval for each call                                                                                                   |
-| `{ "permission": "pay:refund", "approval": { "when": [ … ] } }` | The permission, and approval for calls whose arguments meet a condition. See [Approval in a policy](/mcp-authz/concepts/approval/#approval-in-a-policy) |
-| `false`                                                         | Disabled: nobody reaches it                                                                                                                             |
+| Entry                                                           | Means                                                                                                                                                                                          |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"cases:read"`                                                  | The caller needs that permission                                                                                                                                                               |
+| `{ "permission": "cases:admin", "approval": "always" }`         | The permission, and a person's approval for each call                                                                                                                                          |
+| `{ "permission": "pay:refund", "approval": { "when": [ … ] } }` | The permission, and approval for calls whose arguments meet a condition. See [Approval in a policy](/mcp-authz/concepts/approval/#approval-in-a-policy)                                        |
+| `{ "permission": "metrics:read", "requires": [ … ] }`           | The permission, and a further one for calls whose arguments meet a condition. See [A permission only some arguments need](/mcp-authz/concepts/policies/#a-permission-only-some-arguments-need) |
+| `false`                                                         | Disabled: nobody reaches it                                                                                                                                                                    |
 
 A capability the recorded contract offers but the policy does not name is
 **unassigned**. Nobody reaches it, the same as `false`, but `check` warns,
@@ -161,8 +162,10 @@ The result is frozen. It holds:
 - `servers`: each server's capabilities, with kind, label, price and recorded
   definition.
 - `decide(identity, server, label)`: `{ effect: 'allow' | 'require-approval', permission }`
-  (with `when` for conditional approval), or
-  `{ effect: 'deny', reason, permission?, rule?, boundary? }`. The reason is
+  (with `when` for conditional approval, and `missing` for the
+  [requirements](/mcp-authz/concepts/policies/#a-permission-only-some-arguments-need)
+  this caller lacks), or `{ effect: 'deny', reason, permission?, rule?, boundary? }`.
+  `decisionAt(decision, args)` settles either for one call's arguments. The reason is
   `unknown-capability`, `unassigned`, `disabled`, `denied-by-rule`,
   `no-permission` or `outside-boundary`.
 - `matrix()`: every role and every capability it reaches, one row each, with
@@ -204,7 +207,7 @@ that will use it is how a staged rollout works.
 | Field             | Holds                                                 |
 | ----------------- | ----------------------------------------------------- |
 | `schemaVersion`   | `1`                                                   |
-| `evaluator`       | The matching semantics, `mcp-authz-evaluator/2`       |
+| `evaluator`       | The matching semantics, `mcp-authz-evaluator/3`       |
 | `policyDigest`    | SHA-256 of the policy document                        |
 | `contractDigests` | SHA-256 of each server's contract                     |
 | `bundleDigest`    | SHA-256 over all of the above, the evaluator included |

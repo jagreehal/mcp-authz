@@ -60,10 +60,16 @@ def _actor_attrs(
         attrs["enduser.id"] = sub
         if event.email:
             attrs["mcp_authz.email.hash"] = hash_value(event.email)
+        # ``act.sub`` names whoever acts, which may be a person: held to the same rule as ``sub``.
+        if event.actor:
+            attrs["mcp_authz.actor.hash"] = hash_value(event.actor)
     if event.domain:
         attrs["mcp_authz.domain"] = event.domain
     if event.emitter:
         attrs["mcp_authz.emitter"] = event.emitter
+    # The OAuth client: software, not a person, so written as it is for a dashboard to group by.
+    if event.client:
+        attrs["mcp_authz.client"] = event.client
     return attrs
 
 

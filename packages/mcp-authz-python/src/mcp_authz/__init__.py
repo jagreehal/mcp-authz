@@ -11,11 +11,11 @@ from .audit import (
     AuthorizationDecisionSink,
 )
 from .canonical_json import canonical_json, digest_of
-from .compile import CompiledPolicy, CompileResult, Decision, Diagnostic, Provenance, compile_policy
+from .compile import CompiledPolicy, CompileResult, Decision, Diagnostic, Provenance, compile_policy, decision_at
 from .diff import AccessChange, AccessDiff, diff_policy, introduces_access
 from .gate import gate
 from .identity import Identity
-from .policy import EVALUATOR, Explanation, MatchedRule, Policy, Price, Principal, define_policy
+from .policy import EVALUATOR, Explanation, MatchedRule, Policy, Price, Principal, Requirement, define_policy
 from .routing import ScopedRoute, classify_scoped_request
 from .scopes import decode_mcp_name_header, scopes_for_capability
 from .server import (
@@ -44,6 +44,7 @@ __all__ = [
     "Diagnostic",
     "Price",
     "Provenance",
+    "Requirement",
     "canonical_json",
     "compile_policy",
     "digest_of",
@@ -68,6 +69,7 @@ __all__ = [
     "ScopedRoute",
     "classify_scoped_request",
     "current_principal",
+    "decision_at",
     "decode_mcp_name_header",
     "define_policy",
     "gate",

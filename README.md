@@ -76,6 +76,7 @@ Bring your existing OAuth authorization server. Define a policy, declare the per
 - **Capability filtering:** each caller sees only the tools, prompts and resources their policy allows.
 - **Type-safe permissions:** TypeScript rejects a misspelled permission name at compile time.
 - **Human approval:** asks a person before a sensitive call runs, decided on its arguments.
+- **Rules on arguments:** a call for EU data needs a permission the same tool's other calls do not.
 - **Servers you did not write:** `gate()` applies a permission map to another package's tools.
 - **Remote proxy:** enforces policies and recorded contracts in front of an upstream MCP server.
 - **OpenAPI:** applies the same policy to an HTTP API, keyed on `operationId`.
@@ -112,6 +113,8 @@ Both run the same [conformance fixtures](conformance/README.md), so a policy dec
 | Apply permissions to tools I did not write       | `mcp-authz`: `gate()`            |
 | Protect an upstream remote MCP server            | `mcp-authz`: `createMcpProxy()`  |
 | Ask a person before a sensitive action runs      | `mcp-authz`: `approval`          |
+| Need a further permission for some arguments     | `mcp-authz`: `requires`          |
+| Replace a hosted MCP gateway                     | `mcp-authz serve`                |
 | Apply the same permissions to MCP and HTTP APIs  | `mcp-authz/openapi`              |
 
 ## From discovery to enforcement

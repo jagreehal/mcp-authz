@@ -41,6 +41,8 @@ def test_audit_sink_writes_attributes() -> None:
                 issuer="https://auth.example",
                 sub="user-1",
                 email="alice@acme.com",
+                client="claude",
+                actor="triage-agent",
                 kind="tool",
                 name="get_case",
                 permission="cases:read",
@@ -56,6 +58,10 @@ def test_audit_sink_writes_attributes() -> None:
     assert attrs["mcp_authz.audit.resource"] == "case:C1234"
     assert attrs["mcp_authz.email.hash"] == "6161c1d257155902ecdc1d474288baa8"
     assert attrs["autotel.sampling.tail.keep"] is True
+    # The client is software, so plain; the actor may be a person, so it is hashed as `sub` is.
+    assert attrs["mcp_authz.client"] == "claude"
+    assert attrs["mcp_authz.actor.hash"] == create_identifier_hasher("test-key")("triage-agent")
+    assert "triage-agent" not in attrs.values()
 
 
 def test_decision_sink_records_deny() -> None:
@@ -65,6 +71,7 @@ def test_decision_sink_records_deny() -> None:
             AuthorizationDecisionEvent(
                 issuer="https://auth.example",
                 sub="user-2",
+                actor="alice@acme.com",
                 decision="deny",
                 roles=(),
                 permissions=(),
@@ -78,6 +85,9 @@ def test_decision_sink_records_deny() -> None:
     assert attrs["security.outcome"] == "failure"
     assert "mcp_authz.sub.hash" not in attrs
     assert "enduser.id" not in attrs
+    assert "mcp_authz.client" not in attrs
+    assert "alice@acme.com" not in attrs.values()
+    assert "mcp_authz.actor.hash" not in attrs
 
 
 def test_audit_sink_noop_without_recording_span() -> None:

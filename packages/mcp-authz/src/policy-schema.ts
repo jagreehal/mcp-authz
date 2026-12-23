@@ -38,7 +38,22 @@ const entry = z
               "A person approves only calls whose arguments meet a condition, e.g. { argument: 'amount', above: 20 }.",
             ),
         ])
-        .describe('When a person must also say yes.'),
+        .describe('When a person must also say yes.')
+        .optional(),
+      requires: z
+        .array(
+          z.strictObject({
+            permission,
+            when: CONDITIONS.describe(
+              'Any one holding is enough, and so is one that cannot read its argument.',
+            ),
+          }),
+        )
+        .min(1)
+        .describe(
+          "Permissions some calls also need, judged on their arguments, e.g. data:eu when { argument: 'region', equals: 'EU' }.",
+        )
+        .optional(),
     }),
   ])
   .describe('What it costs to reach this capability.');

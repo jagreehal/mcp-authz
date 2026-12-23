@@ -32,7 +32,16 @@ from ._proxy_prices import prices_of
 from ._proxy_record import LISTING_FIELDS, ContractRecord, listed_label
 from ._proxy_route import classify, targets
 from ._proxy_state import Resumed, StateSeal, asks_again, retried_state, unsealed
-from ._proxy_tasks import TASK_METHODS, MemoryTaskStore, TaskOwner, TaskStore, owns, started_task, tasks_named
+from ._proxy_tasks import (
+    TASK_METHODS,
+    MemoryTaskStore,
+    TaskOwner,
+    TaskStore,
+    out_of_reach,
+    owns,
+    started_task,
+    tasks_named,
+)
 from ._proxy_wire import (
     DROPPED_ON_FORWARD,
     PROTOCOL_VERSION,
@@ -326,7 +335,7 @@ class McpProxy:
             if method == "tasks/update":
                 return _Authorized((started_by,))
             return _Authorized((), started_by if method == "tasks/get" else None)
-        labels = await self._price(send, principal, targets(method, params))
+        labels = await self._permitted(send, principal, method, params)
         if labels is None or not await self._verify(send, principal, labels):
             return None
         tool = labels[0] if method == "tools/call" else None
@@ -374,9 +383,9 @@ class McpProxy:
             if owner is None or not owns(owner, principal, self._server):
                 await protocol_error(send, 400, -32602, f"Invalid params: no task '{named}'.", request_id)
                 return None
-            permission = self.permissions.get(self._tool_label(owner.tool))
-            if permission is None or not principal.can(permission):
-                await self._refuse(send, principal, f"the permission for '{owner.tool}', which started task '{named}'")
+            because = out_of_reach(owner, named, self.permissions.get(self._tool_label(owner.tool)), principal)
+            if because is not None:
+                await self._refuse(send, principal, because)
                 return None
             owners.append(owner)
         return owners
@@ -539,6 +548,8 @@ class McpProxy:
                 sub=principal.sub,
                 email=principal.email,
                 domain=principal.domain,
+                client=principal.client,
+                actor=principal.actor,
                 emitter=self.emitter,
                 kind=KINDS[method],
                 name=_name_of(label),
@@ -611,6 +622,22 @@ class McpProxy:
                 return None
             labels.extend(label for label, _ in entries)
         return labels
+
+    async def _permitted(self, send: Send, principal: Principal, method: str, params: Result) -> list[str] | None:
+        """The labels a call reaches, by what it names and then by its own arguments; ``None`` once refused.
+
+        Arguments that need a permission the caller lacks end the call here,
+        before the upstream is asked anything.
+        """
+
+        labels = await self._price(send, principal, targets(method, params))
+        if labels is None:
+            return None
+        lacked = self._prices.lacked(method, labels, params.get("arguments"), principal.can)
+        if lacked is None:
+            return labels
+        await self._refuse(send, principal, f"the permission '{lacked}'")
+        return None
 
     async def _refuse(self, send: Send, principal: Principal, because: str) -> None:
         await emit_decision(self.on_decision, principal, "deny", "policy_denied", self.emitter)
@@ -777,7 +804,8 @@ class McpProxy:
         """A tool's answer screened; a task it starts noted as this caller's; a state it asks back with sealed."""
 
         screen = self._record.checked_output(tool)
-        owner = TaskOwner(self._server, principal.issuer, principal.sub, _name_of(tool))
+        requires = self._prices.required("tools/call", [tool], params.get("arguments"))
+        owner = TaskOwner(self._server, principal.issuer, principal.sub, _name_of(tool), requires)
 
         async def rewrite(result: Result) -> Result:
             started = started_task(result)

@@ -32,6 +32,8 @@ is the single most interesting line in the whole log.
   "sub": "auth0|alice",
   "email": "alice@acme.com",
   "domain": "acme.com",
+  "client": "https://claude.ai/oauth/claude-code-client-metadata",
+  "actor": "triage-agent",
   "emitter": "cases-prod",
   "kind": "tool",
   "name": "update_case",
@@ -55,6 +57,25 @@ per-call detail recorded: arguments never appear.
 person](/mcp-authz/concepts/approval/). It is on the `success` or `failure`
 event of an approved call, and on `refused` when the person who said no gave
 their name.
+
+## Who, and through what
+
+`sub` is the person. Two optional fields name what they came through, and both
+are absent when the token proves neither:
+
+- `client` is the OAuth client, from `client_id` or `azp`. It is set only
+  when the verifier has
+  [`trustClientId`](/mcp-authz/concepts/policies/#where-client-comes-from),
+  so the name is one the issuer vouches for.
+- `actor` is the token's `act.sub` claim: the agent a token exchange
+  (RFC 8693) issued this person's token to.
+
+A row with all three answers both questions a service account and a delegated
+token each answer half of: whose request it was, and which agent made it. The
+decision record carries the same two fields. The OpenTelemetry sinks write
+`mcp_authz.client` as it is, since it names software, and the actor as
+`mcp_authz.actor.hash` under the same hash key as `sub`: an `act.sub` may name a
+person, so without a key it stays off the span.
 
 ## Three fields for the reader
 

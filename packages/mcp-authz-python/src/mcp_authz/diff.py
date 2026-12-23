@@ -17,8 +17,8 @@ from itertools import product
 from typing import Literal, NamedTuple
 
 from .canonical_json import Json
-from .compile import CompiledPolicy, Decision
-from .conditions import approval_applies, argument_witness_count, argument_witnesses, unused_string
+from .compile import CompiledPolicy, Decision, decision_at
+from .conditions import Condition, argument_witness_count, argument_witnesses, unused_string
 from .identity import Identity
 from .policy import Facts
 
@@ -99,12 +99,10 @@ def introduces_access(diff: AccessDiff) -> bool:
     return diff.status not in ("unchanged", "restricted")
 
 
-def _at_arguments(decision: Decision, args: Mapping[str, Json]) -> Decision:
-    """A conditional approval the arguments do not meet is an allow."""
+def _conditions_of(decision: Decision) -> list[Condition]:
+    """Every condition a decision turns on: when a person is asked, and when a permission the caller lacks is needed."""
 
-    if decision.effect == "require-approval" and decision.when and not approval_applies(decision.when, args):
-        return Decision("allow", permission=decision.permission)
-    return decision
+    return [*(decision.when or ()), *(condition for requirement in decision.missing for condition in requirement.when)]
 
 
 def _argument_changes(
@@ -112,13 +110,13 @@ def _argument_changes(
 ) -> list[tuple[Decision, Decision, Mapping[str, Json] | None]] | None:
     """Where two decisions differ, trying each argument value their conditions tell apart; None past `limit`."""
 
-    conditions = [*(was.when or ()), *(now.when or ())]
+    conditions = [*_conditions_of(was), *_conditions_of(now)]
     if not conditions:
         return [] if was.effect == now.effect else [(was, now, None)]
     # Counted first: the combinations multiply across arguments, and are only built when few enough.
     if argument_witness_count(conditions) > limit:
         return None
-    moves = ((_at_arguments(was, args), _at_arguments(now, args), args) for args in argument_witnesses(conditions))
+    moves = ((decision_at(was, args), decision_at(now, args), args) for args in argument_witnesses(conditions))
     return [(before, after, args) for before, after, args in moves if before.effect != after.effect]
 
 

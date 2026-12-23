@@ -71,7 +71,9 @@ digest. These are the TypeScript proxy's events, key for key.
 A price with `approval: "always"` asks `on_approval` about each call before the
 upstream sees it, with the call's own arguments. A price with
 `approval: {"when": [...]}` asks only when the arguments meet a condition, and
-asks when a condition cannot read its argument. A no, a timeout
+asks when a condition cannot read its argument. A price with
+`requires` [needs a further permission](/mcp-authz/concepts/policies/#a-permission-only-some-arguments-need)
+for the calls whose arguments meet its conditions, and refuses them without it. A no, a timeout
 (`approval_timeout`, 45 seconds by default) or an approver that raises answers
 `403` with `-32003`, and the audit log records the call as `refused`.
 `error.data.reason` says which: `approval_refused`, `approval_timeout` or

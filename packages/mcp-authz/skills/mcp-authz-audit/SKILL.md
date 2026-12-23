@@ -42,6 +42,9 @@ Set the same `emitter` in every entry point of one deployment.
 - `issuer`, `sub`, `email`: from the verified token.
 - `domain`: the verified Workspace domain (`hd`), when the authorization
   server passes it through. Key an organisation by `(issuer, domain)`.
+- `client`: the OAuth client the caller came through, only when the verifier
+  has `trustClientId`. `actor`: the token's `act.sub` (RFC 8693), the agent
+  acting for `sub`. Both are left out when the token proves neither.
 - `kind`: `tool`, `prompt`, `resource`, or `operation` for
   `createOpenApiFetch`.
 - `resource`: what the capability's `audit` callback returned, such as

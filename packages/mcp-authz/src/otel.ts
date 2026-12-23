@@ -74,7 +74,15 @@ function hasherFor(options: OtelSinkOptions | undefined): Hasher | undefined {
 }
 
 async function actorAttrs(
-  event: { issuer: string; sub: string; email?: string; domain?: string; emitter?: string },
+  event: {
+    issuer: string;
+    sub: string;
+    email?: string;
+    domain?: string;
+    client?: string;
+    actor?: string;
+    emitter?: string;
+  },
   hash: Hasher | undefined,
 ): Promise<Attributes> {
   const attrs: Attributes = { 'mcp_authz.issuer': event.issuer };
@@ -87,6 +95,11 @@ async function actorAttrs(
     if (present(event.email)) {
       attrs['mcp_authz.email.hash'] = await hash(event.email);
     }
+
+    // `act.sub` names whoever acts, which may be a person: held to the same rule as `sub`.
+    if (present(event.actor)) {
+      attrs['mcp_authz.actor.hash'] = await hash(event.actor);
+    }
   }
 
   if (present(event.domain)) {
@@ -95,6 +108,11 @@ async function actorAttrs(
 
   if (present(event.emitter)) {
     attrs['mcp_authz.emitter'] = event.emitter;
+  }
+
+  // The OAuth client: software, not a person, so written as it is for a dashboard to group by.
+  if (present(event.client)) {
+    attrs['mcp_authz.client'] = event.client;
   }
 
   return attrs;

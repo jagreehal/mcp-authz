@@ -22,10 +22,13 @@ from mcp_authz import (
     AuditEvent,
     AuthorizationDecisionEvent,
     AuthorizationMiddleware,
+    Identity,
     Principal,
     define_policy,
     gate,
 )
+from mcp_authz.audit import emit_decision
+from mcp_authz.canonical_json import Json
 
 FIXTURES = Path(__file__).resolve().parents[3] / "conformance" / "v2" / "audit" / "events.json"
 
@@ -84,6 +87,8 @@ class TestTheWireShape:
             sub="user-1",
             email="reader@acme.com",
             domain="acme.com",
+            client="claude",
+            actor="triage-agent",
             emitter="cases",
             kind="tool",
             name="read_case",
@@ -106,6 +111,8 @@ class TestTheWireShape:
             sub="user-1",
             email="reader@acme.com",
             domain="acme.com",
+            client="claude",
+            actor="triage-agent",
             emitter="cases",
             decision="deny",
             roles=["reader"],
@@ -131,8 +138,59 @@ class TestTheWireShape:
         )
         assert "email" not in event.to_dict()
         assert "domain" not in event.to_dict()
+        assert "client" not in event.to_dict()
+        assert "actor" not in event.to_dict()
         assert "emitter" not in event.to_dict()
         assert "durationMs" not in event.to_dict()
+
+
+class TestAnAgentActingForAPerson:
+    """A token for alice that a token exchange issued to the triage agent (RFC 8693)."""
+
+    POLICY = define_policy(
+        {
+            "roles": {"reader": ["cases:read"]},
+            "rules": [{"match": {"claim": {"act.sub": "triage-agent"}}, "role": "reader"}],
+        }
+    )
+
+    def _alice(self) -> Principal:
+        return self.POLICY(
+            Identity(
+                issuer="https://issuer.example",
+                sub="sub-alice",
+                email="alice@acme.com",
+                email_verified=True,
+                client="claude",
+                claims={"act": {"sub": "triage-agent"}},
+            )
+        )
+
+    async def test_names_the_person_and_the_agent_on_the_principal_and_on_every_record(self) -> None:
+        principal = self._alice()
+        decisions: list[AuthorizationDecisionEvent] = []
+        events: list[AuditEvent] = []
+        server = gate(MCPServer("theirs"), principal, {"get_case": "cases:read"}, on_audit=events.append)
+        server.add_tool(lambda: {"id": "C1"}, name="get_case")
+        await server.call_tool("get_case", {})
+        await emit_decision(decisions.append, principal, "allow")
+
+        assert (principal.sub, principal.client, principal.actor, principal.roles) == (
+            "sub-alice",
+            "claude",
+            "triage-agent",
+            ("reader",),
+        )
+        assert events and decisions
+        for written in (*(event.to_dict() for event in events), *(event.to_dict() for event in decisions)):
+            assert (written["sub"], written["client"], written["actor"]) == ("sub-alice", "claude", "triage-agent")
+
+    @pytest.mark.parametrize("claims", [{}, {"act": {"sub": ""}}, {"act": {"sub": 7}}, {"act": "triage-agent"}])
+    def test_leaves_out_an_agent_the_token_does_not_name(self, claims: dict[str, Json]) -> None:
+        policy = define_policy({"roles": {"reader": ["cases:read"]}, "rules": [{"role": "reader"}]})
+        principal = policy(Identity(issuer="https://issuer.example", sub="sub-dana", client="", claims=claims))
+
+        assert (principal.client, principal.actor) == (None, None)
 
 
 class TestTheDeclaredSeam:

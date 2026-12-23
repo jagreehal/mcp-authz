@@ -1,4 +1,5 @@
 import type { AccessDeniedError } from './identity';
+import { agentOf } from './policy';
 import type { Principal } from './policy';
 
 /**
@@ -19,6 +20,10 @@ export type AuthorizationDecisionEvent = {
   email?: string;
   /** See `AuditEvent['domain']`: the nearest thing to an organisation. */
   domain?: string;
+  /** See `AuditEvent['client']`. */
+  client?: string;
+  /** See `AuditEvent['actor']`. */
+  actor?: string;
   /** Which deployment emitted this, when you named it. */
   emitter?: string;
   decision: 'allow' | 'deny';
@@ -54,6 +59,7 @@ export async function emitDecision<P extends string>(
     sub: principal.sub,
     email: principal.email,
     domain: principal.domain,
+    ...agentOf(principal),
     decision,
     roles: principal.roles,
     permissions: principal.permissions,

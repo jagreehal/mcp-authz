@@ -9,6 +9,7 @@ import { answerOf } from './portal-wire';
 import { compileFlat, recordCapabilities } from './testing';
 import type { ApprovalRequest, ApprovalSink, AuditEvent, AuditSink } from './tools';
 import type { CapabilityEntry } from './prices';
+import { memoryTaskStore } from './proxy-tasks';
 import type { TaskStore } from './proxy-tasks';
 import { ISSUER, POLICY, PROXY, rpc, stubJwks, UPSTREAM, useProxyFixture } from './__tests__/proxy-fixture';
 import type { Json } from './__tests__/proxy-fixture';
@@ -299,6 +300,51 @@ describe('skills through the proxy', () => {
 });
 
 describe('tasks through the proxy', () => {
+  it('keeps a task behind the permission its starting arguments needed', async ({ task }) => {
+    story.init(task, {
+      tags: ['proxy', 'tasks', 'security'],
+      covers: ['src/proxy.ts', 'src/proxy-rewrite.ts'],
+    });
+    stubJwks();
+    const tasks = memoryTaskStore();
+
+    const { proxy, scripted } = await payments({
+      tasks,
+      exportReport: {
+        permission: 'cases:read',
+        requires: [{ permission: 'cases:write', when: [{ argument: 'scope', equals: 'all' }] }],
+      },
+    });
+
+    story.given('alice starts export_report as a task, with arguments that also need cases:write');
+
+    const call = rpc(
+      'tools/call',
+      { name: 'export_report' },
+      { name: 'export_report', who: 'alice@acme.com' },
+    );
+
+    await send(proxy, call);
+
+    const owner = await tasks.get('task-7f3a');
+
+    expect(owner?.requires).toEqual(['cases:write']);
+
+    story.when('she no longer holds a permission the task was started with');
+    await tasks.set('task-7f3a', { ...owner!, requires: ['cases:approve'] }, 60_000);
+
+    const asked = scripted.seen.length;
+    const get = rpc('tasks/get', { taskId: 'task-7f3a' }, { name: 'task-7f3a', who: 'alice@acme.com' });
+    const refused = await proxy(await get);
+
+    story.then('the task is out of her reach, and the upstream is never asked');
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).toContain(
+      "the permission 'cases:approve', which task 'task-7f3a' was started with",
+    );
+    expect(scripted.seen).toHaveLength(asked);
+  });
+
   it('answers about a task only to the person who started it', async ({ task }) => {
     story.init(task, {
       tags: ['proxy', 'tasks', 'security'],

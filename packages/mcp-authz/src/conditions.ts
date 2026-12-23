@@ -6,9 +6,9 @@ import { unusedString } from './unused-string';
  * When a call needs a person's approval, judged on its own arguments: a refund
  * above 20, a case closed with `reason: 'fraud'`. Approval is asked when any
  * condition holds. A condition that cannot read its argument holds too: what
- * it cannot judge, a person does. That is a missing argument, or for `above`
- * and `below` one that is not a number; for `equals` and `in`, a value of
- * another type is simply not equal.
+ * it cannot judge, a person does. That is an argument left out or sent as
+ * `null`, or for `above` and `below` one that is not a number; for `equals`
+ * and `in`, a value of another type is simply not equal.
  *
  * Conditions compare one top-level argument with literal values, nothing
  * more, so the analysis can try every value they distinguish and `diff` stays
@@ -82,9 +82,14 @@ function same(value: ParsedJson, expected: string | number | boolean): boolean {
 /** A call's arguments, as the proxy read them. */
 export type Arguments = Readonly<Record<string, ParsedJson>>;
 
+/** The argument a caller sent under this name. `toString` on `{}` is the object's own method, not one. */
+function sent(args: Arguments | undefined, name: string): ParsedJson | undefined {
+  return args !== undefined && Object.hasOwn(args, name) ? args[name] : undefined;
+}
+
 /** Whether this one condition asks for approval of a call with these arguments. */
 export function conditionHolds(condition: Condition, args: Arguments | undefined): boolean {
-  const value = args?.[condition.argument];
+  const value = sent(args, condition.argument);
 
   if (imprecise(value)) {
     return true;
@@ -100,11 +105,14 @@ export function conditionHolds(condition: Condition, args: Arguments | undefined
     return 'above' in condition ? number > condition.above : number < condition.below;
   }
 
-  if ('equals' in condition) {
-    return value === undefined || same(value, condition.equals);
+  // An upstream reads `null` as it reads nothing: its default, which no literal here can vouch for.
+  if (value === undefined || value === null) {
+    return true;
   }
 
-  return value === undefined || condition.in.some((expected) => same(value, expected));
+  return 'equals' in condition
+    ? same(value, condition.equals)
+    : condition.in.some((expected) => same(value, expected));
 }
 
 /** Whether a call with these arguments needs approval under these conditions. */
@@ -118,6 +126,25 @@ export type ArgumentWitness = Record<string, string | number | boolean | null>;
 type Value = string | number | boolean | null;
 
 /**
+ * A number past `point` in `direction`. One away, unless a double that large
+ * cannot tell: `1e20 + 1` is `1e20`, and a witness that is not past the
+ * threshold would hide every call that is.
+ */
+function beyond(point: number, direction: 1 | -1): number {
+  const near = point + direction;
+  const far = near === point ? point + direction * Math.abs(point) : near;
+
+  return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, far));
+}
+
+/** The number halfway between two, also when their sum is too large for a double. */
+function midpoint(lower: number, upper: number): number {
+  const sum = lower + upper;
+
+  return Number.isFinite(sum) ? sum / 2 : lower / 2 + upper / 2;
+}
+
+/**
  * One number from each interval the points cut the line into: each point, the
  * midpoint between each neighbouring pair, and one beyond each end.
  */
@@ -127,9 +154,9 @@ function numbersAround(points: ReadonlyArray<number>): Array<number> {
   }
 
   const sorted = [...new Set(points)].toSorted((a, b) => a - b);
-  const between = sorted.slice(1).map((upper, index) => ((sorted[index] ?? upper) + upper) / 2);
+  const between = sorted.slice(1).map((upper, index) => midpoint(sorted[index] ?? upper, upper));
 
-  return [Math.min(...sorted) - 1, ...sorted, ...between, Math.max(...sorted) + 1];
+  return [beyond(Math.min(...sorted), -1), ...sorted, ...between, beyond(Math.max(...sorted), 1)];
 }
 
 /** The literal values an `equals` or `in` condition names; none for a threshold. */
