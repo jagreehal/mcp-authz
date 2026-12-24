@@ -815,6 +815,178 @@
         "added": ["cases/update_case require-approval -> allow"],
         "removed": []
       }
+    },
+    {
+      "name": "a permission some arguments now need",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write"],
+          "admin": ["*"],
+          "vip": ["cases:vip"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "requires": [
+                  {
+                    "permission": "cases:vip",
+                    "when": [
+                      {
+                        "argument": "id",
+                        "in": ["VIP-1", "VIP-2"]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "restricted",
+        "classes": 32,
+        "added": [],
+        "removed": ["cases/get_case allow -> deny"]
+      }
+    },
+    {
+      "name": "that permission granted to editors",
+      "after": {
+        "version": 1,
+        "roles": {
+          "reader": ["cases:read"],
+          "editor": ["cases:read", "cases:write", "cases:vip"],
+          "admin": ["*"],
+          "vip": ["cases:vip"]
+        },
+        "rules": [
+          {
+            "id": "staff",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "domain": "acme.com"
+            },
+            "role": "reader"
+          },
+          {
+            "id": "alice",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "alice@acme.com"
+            },
+            "role": "editor"
+          },
+          {
+            "id": "leads",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "claim": {
+                "groups": "leads"
+              }
+            },
+            "role": "editor"
+          },
+          {
+            "id": "root",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "sub": "root"
+            },
+            "role": "admin"
+          },
+          {
+            "id": "gone",
+            "match": {
+              "issuer": "https://auth.acme.com",
+              "email": "gone@acme.com"
+            },
+            "deny": true
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "requires": [
+                  {
+                    "permission": "cases:vip",
+                    "when": [
+                      {
+                        "argument": "id",
+                        "in": ["VIP-1", "VIP-2"]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "update_case": {
+                "permission": "cases:write",
+                "approval": "always"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "restricted",
+        "classes": 32,
+        "added": [],
+        "removed": ["cases/get_case allow -> deny"]
+      }
     }
   ]
 }

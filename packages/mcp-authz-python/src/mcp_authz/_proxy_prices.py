@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from mcp import UriTemplate
@@ -11,10 +10,12 @@ from mcp import UriTemplate
 from .canonical_json import Json
 from .compile import Capability, CompiledPolicy, skill_covers
 from .conditions import Condition, approval_applies
-from .definitions import dumps_exact
-from .policy import Price
+from .policy import Price, Requirement
 
 INVOCATION_METHODS = ("tools/call", "prompts/get", "resources/read")
+#: The invocations that carry arguments a requirement can judge.
+ARGUMENT_METHODS = ("tools/call", "prompts/get")
+COMPLETION = "completion/complete"
 RESOURCE_KINDS = ("resource", "resource-template")
 #: What a read is priced by: a resource at its URI or template, or a skill over its folder.
 READ_KINDS = (*RESOURCE_KINDS, "skill")
@@ -51,6 +52,8 @@ class Prices:
     permissions: Mapping[str, str]
     #: Each label that needs a person, and the conditions on its arguments when only some calls do.
     approvals: Mapping[str, tuple[Condition, ...] | None]
+    #: Labels some of whose calls need a further permission, judged on their arguments.
+    requirements: Mapping[str, tuple[Requirement, ...]]
     #: Priced resources with their permissions, exact URIs before templates, so a
     #: resource registered at its own address is never answered by a template
     #: that happens to span it.
@@ -96,15 +99,41 @@ class Prices:
 
         if method not in INVOCATION_METHODS:
             return None
-        # Conditions compare plain JSON numbers, as the TypeScript proxy reads them.
-        plain = json.loads(dumps_exact(arguments)) if isinstance(arguments, Mapping) else None
-        return next((label for label in labels if self._waits(label, plain)), None)
+        given = _object(arguments)
+        return next((label for label in labels if self._waits(label, given)), None)
+
+    def required(self, method: str, labels: Sequence[str], arguments: Json) -> tuple[str, ...]:
+        """The further permissions this call's own arguments ask for.
+
+        Arguments a condition cannot read ask for them too: what cannot be
+        judged is not let through. A completion runs the prompt's handler
+        without being a call of it, so it has no arguments to judge and asks
+        for every one.
+        """
+
+        if method not in (*ARGUMENT_METHODS, COMPLETION):
+            return ()
+        called = method != COMPLETION
+        given = _object(arguments)
+        requirements = (requirement for label in labels for requirement in self.requirements.get(label, ()))
+        return tuple(r.permission for r in requirements if not called or approval_applies(r.when, given))
+
+    def lacked(self, method: str, labels: Sequence[str], arguments: Json, can: Callable[[str], bool]) -> str | None:
+        """A permission this call's own arguments ask for and the caller lacks, if any."""
+
+        return next((p for p in self.required(method, labels, arguments) if not can(p)), None)
 
     def _waits(self, label: str, arguments: Mapping[str, Json] | None) -> bool:
         if label not in self.approvals:
             return False
         conditions = self.approvals[label]
         return conditions is None or approval_applies(conditions, arguments)
+
+
+def _object(arguments: Json) -> Mapping[str, Json] | None:
+    """A call's arguments when they are an object, numbers kept exactly as written."""
+
+    return arguments if isinstance(arguments, Mapping) else None
 
 
 def prices_of(compiled: CompiledPolicy, server: str) -> Prices:
@@ -116,6 +145,7 @@ def prices_of(compiled: CompiledPolicy, server: str) -> Prices:
     return Prices(
         permissions={c.label: price.permission for c, price in priced},
         approvals={c.label: price.when for c, price in priced if price.approval},
+        requirements=_requirements(priced),
         resources=_priced_resources(priced),
         closed=tuple(_entries(c for c in capabilities if not isinstance(c.price, Price))),
     )
@@ -145,6 +175,10 @@ def _require_uris(priced: list[Capability]) -> None:
             + "\n\nTheir recorded definitions carry no uri or uriTemplate. Record the server again with "
             "mcp-contract record."
         )
+
+
+def _requirements(priced: list[tuple[Capability, Price]]) -> dict[str, tuple[Requirement, ...]]:
+    return {c.label: price.requires for c, price in priced if price.requires is not None}
 
 
 def _priced_resources(priced: list[tuple[Capability, Price]]) -> tuple[tuple[ResourceEntry, str], ...]:

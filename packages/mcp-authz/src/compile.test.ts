@@ -124,7 +124,7 @@ describe('compile', () => {
     const two = await compiled(SPEC, CONTRACTS);
 
     expect(two.provenance).toEqual(one.provenance);
-    expect(one.provenance.evaluator).toBe('mcp-authz-evaluator/2');
+    expect(one.provenance.evaluator).toBe('mcp-authz-evaluator/3');
 
     const reworded = await compiled(SPEC, {
       cases: { ...CONTRACT, get_case: { ...CONTRACT.get_case, description: 'Read any case' } },

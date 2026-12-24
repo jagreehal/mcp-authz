@@ -13,9 +13,9 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from .canonical_json import Json, digest_of
-from .conditions import Condition
+from .conditions import Condition, approval_applies
 from .identity import Identity
-from .policy import EVALUATOR, OFF, Entry, Explanation, Policy, Price
+from .policy import EVALUATOR, OFF, Entry, Explanation, Policy, Price, Requirement
 
 INSTRUCTIONS = "server:instructions"
 PACKAGE = "server:package"
@@ -64,6 +64,8 @@ class Decision:
     boundary: str | None = None
     when: tuple[Condition, ...] | None = None
     """For require-approval: only calls whose arguments meet one of these."""
+    missing: tuple[Requirement, ...] = ()
+    """What this caller lacks for some calls: one whose arguments meet a requirement's conditions is denied."""
 
     def as_json(self) -> dict[str, Json]:
         """The wire shape, keys left out when they carry nothing, as TypeScript writes it."""
@@ -78,6 +80,8 @@ class Decision:
         shaped: dict[str, Json] = {key: value for key, value in fields.items() if value is not None}
         if self.when is not None:
             shaped["when"] = [condition.as_json() for condition in self.when]
+        if self.missing:
+            shaped["missing"] = [requirement.as_json() for requirement in self.missing]
         return shaped
 
 
@@ -319,7 +323,8 @@ def _may_overlap(a: str, b: str) -> bool:
 
 def _required_permissions(policy: Policy) -> set[str]:
     entries = [entry for kinds in policy.servers.values() for named in kinds.values() for entry in named.values()]
-    return {entry.permission for entry in entries if isinstance(entry, Price)}
+    priced = [entry for entry in entries if isinstance(entry, Price)]
+    return {entry.permission for entry in priced} | {r.permission for entry in priced for r in entry.requires or ()}
 
 
 def _unused_permissions(policy: Policy) -> list[Diagnostic]:
@@ -406,11 +411,31 @@ def _decision_for(price: Entry | Literal["unassigned"], policy: Policy, identity
     explanation = policy.explain(identity)
     if explanation.denied_by is not None:
         return Decision("deny", reason="denied-by-rule", permission=price.permission, rule=explanation.denied_by.id)
-    if not explanation.principal.can(price.permission):
+    principal = explanation.principal
+    if not principal.can(price.permission):
         return _not_held(price.permission, explanation)
+    missing = tuple(r for r in price.requires or () if not principal.can(r.permission))
     if not price.approval:
-        return Decision("allow", permission=price.permission)
-    return Decision("require-approval", permission=price.permission, when=price.when)
+        return Decision("allow", permission=price.permission, missing=missing)
+    return Decision("require-approval", permission=price.permission, when=price.when, missing=missing)
+
+
+def decision_at(decision: Decision, arguments: Mapping[str, Json] | None) -> Decision:
+    """A decision for one call, with its own arguments.
+
+    Denied when they meet a requirement the caller lacks, and allowed when a
+    conditional approval does not ask about them.
+    """
+
+    if decision.effect == "deny":
+        return decision
+    lacked = next((r for r in decision.missing if approval_applies(r.when, arguments)), None)
+    if lacked is not None:
+        return Decision("deny", reason="no-permission", permission=lacked.permission)
+    unasked = decision.when is not None and not approval_applies(decision.when, arguments)
+    if decision.effect == "allow" or unasked:
+        return Decision("allow", permission=decision.permission)
+    return Decision("require-approval", permission=decision.permission, when=decision.when)
 
 
 def _not_held(permission: str, explanation: Explanation) -> Decision:

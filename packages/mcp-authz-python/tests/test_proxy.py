@@ -1474,6 +1474,60 @@ class TestApproval:
         assert [(request.kind, request.name) for request in asked] == [("resource", "cases")]
 
 
+class TestAPermissionOnlySomeArgumentsNeed:
+    async def test_holds_a_completion_to_every_requirement_of_its_prompt(self) -> None:
+        """A completion runs the prompt's handler with no call to judge."""
+
+        requires: Json = [{"permission": "cases:write", "when": [{"argument": "case", "equals": "VIP-1"}]}]
+        upstream = _Upstream()
+        compiled = _compiled(prompts={"triage": {"permission": "cases:read", "requires": requires}})
+        proxy = _proxy(upstream, compiled=compiled)
+        completion: dict[str, Json] = {"ref": {"type": "ref/prompt", "name": "triage"}}
+
+        assert (await _rpc(proxy, "completion/complete", completion)).status_code == 403
+        assert upstream.requests == []
+        assert (await _rpc(proxy, "completion/complete", completion, token="alice@acme.com")).status_code == 200
+        assert len(upstream.requests) == 1
+
+    async def test_refuses_a_call_whose_arguments_need_a_permission_the_caller_lacks(self) -> None:
+        decisions: list[AuthorizationDecisionEvent] = []
+        vip_needs_write: Json = {
+            "permission": "cases:read",
+            "requires": [{"permission": "cases:write", "when": [{"argument": "id", "in": ["VIP-1"]}]}],
+        }
+        upstream = _Upstream()
+        compiled = _compiled(tools={"get_case": vip_needs_write}, prompts={"triage": vip_needs_write})
+        proxy = _proxy(upstream, compiled=compiled, on_decision=decisions.append)
+
+        plain = await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"id": "C1"}})
+        vip = await _rpc(proxy, "tools/call", {"name": "get_case", "arguments": {"id": "VIP-1"}})
+        # Arguments the condition cannot read are held to the stricter rule, on a prompt as on a tool.
+        unread = await _rpc(proxy, "prompts/get", {"name": "triage"})
+
+        assert plain.status_code == 200, plain.text
+        assert (vip.status_code, unread.status_code) == (403, 403)
+        assert "the permission 'cases:write'" in vip.json()["error_description"]
+        assert len(upstream.requests) == 1
+        assert b"VIP-1" not in upstream.requests[0].content
+        assert [(event.decision, event.reason) for event in decisions] == [
+            ("allow", None),
+            ("deny", "policy_denied"),
+            ("deny", "policy_denied"),
+        ]
+
+        # The tool stays listed: only some of its calls are out of reach.
+        upstream.response = httpx2.Response(200, json=CATALOGUE)
+        listed = await _rpc(proxy, "tools/list")
+        assert [tool["name"] for tool in listed.json()["result"]["tools"]] == ["get_case"]
+
+        upstream.response = httpx2.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+        lead = await _rpc(
+            proxy, "tools/call", {"name": "get_case", "arguments": {"id": "VIP-1"}}, token="alice@acme.com"
+        )
+        assert lead.status_code == 200, lead.text
+        assert b"VIP-1" in upstream.requests[-1].content
+
+
 class TestClosedResources:
     async def test_a_turned_off_resource_closes_every_uri_it_covers(self) -> None:
         contract = {**DEFINITIONS, "resource:secret_case": {"name": "secret_case", "uri": "cases://case/secret"}}

@@ -12,9 +12,10 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { PARSED_OBJECT } from 'mcp-contract';
 import type { Definition } from 'mcp-contract';
 import { z } from 'zod';
-import type { CompiledPolicy, CompileResult } from './compile';
+import type { CompiledPolicy, CompileResult, MatrixRow } from './compile';
 import { diffDeployment } from './config';
 import type { DeploymentChange } from './config';
 import { printDiagnostics } from './diagnostics-report';
@@ -22,7 +23,7 @@ import { diffPolicy, introducesAccess } from './diff';
 import type { AccessDiff } from './diff';
 import { formatDiff } from './diff-report';
 import { runPolicyTests } from './policy-tests';
-import type { PolicyTestResult } from './policy-tests';
+import type { PolicyTest, PolicyTestResult } from './policy-tests';
 import { compileAt, loadConfig, loadPolicy, POLICY_FILE } from './project-files';
 import { serveCommand } from './serve';
 import type { Identity, MatchedRule } from './policy';
@@ -210,6 +211,7 @@ const EXPECTATIONS = z.object({
     z.object({
       name: z.string().min(1),
       identity: z.custom<Definition>((value) => PLAIN_OBJECT.safeParse(value).success),
+      arguments: PARSED_OBJECT.optional(),
       expect: z.record(z.string(), z.enum(['allow', 'require-approval', 'deny'])),
     }),
   ),
@@ -227,16 +229,24 @@ async function testCommand(path: string, flags: Flags): Promise<number> {
   const suite = readJson(
     flags.tests ?? join(dirname(path), 'mcp-authz.tests.json'),
     EXPECTATIONS,
-    'A tests file is {"tests": [{"name", "identity", "expect": {"<server>/<label>": "allow" | "require-approval" | "deny"}}]}.',
+    'A tests file is {"tests": [{"name", "identity", "arguments"?, "expect": {"<server>/<label>": "allow" | "require-approval" | "deny"}}]}.',
   );
 
   const results = runPolicyTests(
     result.value,
-    suite.tests.map((test) => ({
-      name: test.name,
-      identity: identityFrom(test.identity),
-      expect: test.expect,
-    })),
+    suite.tests.map((test) => {
+      const expectation: PolicyTest = {
+        name: test.name,
+        identity: identityFrom(test.identity),
+        expect: test.expect,
+      };
+
+      if (test.arguments !== undefined) {
+        expectation.arguments = test.arguments;
+      }
+
+      return expectation;
+    }),
   );
 
   const failed = results.filter((outcome) => outcome.failures.length > 0).length;
@@ -492,15 +502,7 @@ function check(result: CompileResult, json: boolean): number {
   if (rows.length > 0) {
     process.stdout.write('\nWho reaches what\n');
     process.stdout.write(
-      table(
-        rows.map((row) => [
-          row.role,
-          row.server,
-          row.label,
-          row.permission,
-          row.effect === 'allow' ? '' : 'needs approval',
-        ]),
-      ),
+      table(rows.map((row) => [row.role, row.server, row.label, row.permission, matrixNote(row)])),
     );
   }
 
@@ -518,6 +520,16 @@ function check(result: CompileResult, json: boolean): number {
   return 0;
 }
 
+/** What a matrix row says beyond its permission: a person is asked, or some calls need more. */
+function matrixNote(row: MatrixRow): string {
+  return [
+    row.effect === 'allow' ? '' : 'needs approval',
+    row.missing === undefined ? '' : `some calls also need ${row.missing.join(', ')}`,
+  ]
+    .filter(Boolean)
+    .join('; ');
+}
+
 function explainRole(compiled: CompiledPolicy, role: string): number {
   if (!compiled.policy.roles.has(role)) {
     return refuse(`There is no role '${role}'. Roles: ${[...compiled.policy.roles.keys()].join(', ')}.`);
@@ -529,14 +541,7 @@ function explainRole(compiled: CompiledPolicy, role: string): number {
   process.stdout.write('\nCapabilities\n');
   process.stdout.write(
     rows.length > 0
-      ? table(
-          rows.map((row) => [
-            row.server,
-            row.label,
-            row.permission,
-            row.effect === 'allow' ? '' : 'needs approval',
-          ]),
-        )
+      ? table(rows.map((row) => [row.server, row.label, row.permission, matrixNote(row)]))
       : '  none\n',
   );
 

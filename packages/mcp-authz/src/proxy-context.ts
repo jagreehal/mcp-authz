@@ -1,5 +1,5 @@
 import type { AuthInfo, OAuthMetadata, OAuthTokenVerifier } from '@modelcontextprotocol/server';
-import { PARSED_JSON } from 'mcp-contract';
+import { PARSED_JSON, PARSED_OBJECT } from 'mcp-contract';
 import type { Definition, ParsedJson, SecurityEventSink, SecurityReport } from 'mcp-contract';
 import { z } from 'zod';
 import type { Identity } from './identity';
@@ -7,7 +7,9 @@ import type { AuthorizationDecisionSink } from './ladder';
 import type { UpstreamRecord } from './upstream-record';
 import type { CapabilityScopeMap } from './scopes';
 import type { CompiledPolicy } from './compile';
+import { approvalApplies } from './conditions';
 import type { Condition } from './conditions';
+import type { Requirement } from './prices';
 import { createAuthenticator } from './authenticate';
 import type { Authenticate } from './authenticate';
 import type { Policy } from './policy';
@@ -124,6 +126,8 @@ export type ProxyContext<P extends string> = {
   approvals: Approvals | undefined;
   bundle: string;
   permissions: ReadonlyMap<string, P>;
+  /** Labels some of whose calls need a further permission, judged on their arguments. */
+  requirements: ReadonlyMap<string, ReadonlyArray<Requirement<P>>>;
   definitions: ReadonlyMap<string, Definition>;
   /** Priced resources, exact URIs before templates. */
   resources: ProxyResourceIndex<P>;
@@ -306,6 +310,23 @@ export function argumentsOf(route: TrustedMcpRoute): ParsedJson | undefined {
 }
 
 const INPUT_RESPONSES = z.object({ params: z.object({ inputResponses: PARSED_JSON.optional() }) });
+
+/**
+ * The further permissions a call of `label` needs by its own arguments.
+ * Arguments a condition cannot read need them too. With no call to judge,
+ * every one is needed.
+ */
+export function requiredBy<P extends string>(
+  context: ProxyContext<P>,
+  label: string,
+  call: TrustedMcpRoute | undefined,
+): Array<P> {
+  const args = call === undefined ? undefined : PARSED_OBJECT.safeParse(argumentsOf(call)).data;
+
+  return (context.requirements.get(label) ?? []).flatMap((requirement) =>
+    call === undefined || approvalApplies(requirement.when, args) ? [requirement.permission] : [],
+  );
+}
 
 /** The answers a message gives to what the upstream asked for, as sent. */
 export function inputResponsesOf(route: TrustedMcpRoute): ParsedJson | undefined {

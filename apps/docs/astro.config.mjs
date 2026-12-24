@@ -99,6 +99,7 @@ export default defineConfig({
               label: 'Point your AS at it',
               slug: 'guides/authorization-server',
             },
+            { label: 'Instead of a gateway', slug: 'guides/gateway' },
             { label: 'Troubleshooting', slug: 'guides/troubleshooting' },
             { label: 'Configuration', slug: 'guides/configuration' },
           ],

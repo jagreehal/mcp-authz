@@ -336,6 +336,7 @@ export const CONTROLS: ReadonlyArray<Control> = [
       'asks about an amount written more precisely than a number can hold, and reads 20.0 as 20',
       'does not mistake a subject the policy names for "anyone else"',
       'asks a person about a call on a VIP case, and lets the others through',
+      'judges null as an argument left out, and sees past a threshold too large to step over',
     ],
     mutations: [
       {
@@ -345,8 +346,14 @@ export const CONTROLS: ReadonlyArray<Control> = [
       },
       {
         file: CONDITIONS,
-        find: '...sorted, ...between, Math.max',
-        replace: '...sorted, Math.max',
+        find: '...sorted, ...between, beyond(Math.max',
+        replace: '...sorted, beyond(Math.max',
+      },
+      never(CONDITIONS, 'value === undefined || value === null'),
+      {
+        file: CONDITIONS,
+        find: 'const far = near === point ? point + direction * Math.abs(point) : near;',
+        replace: 'const far = near;',
       },
       {
         file: DIFF,
@@ -487,6 +494,23 @@ export const CONTROLS: ReadonlyArray<Control> = [
     mutations: [
       never(PROXY_REWRITE, 'expected?.digest !== digest'),
       { file: RESOURCE_URIS, find: '!PARENT.test(target)', replace: 'true' },
+    ],
+  }),
+  defineControl({
+    id: 'AUTHZ-026',
+    threat: 'A call reaches data its arguments name without the permission that data needs',
+    guarantee:
+      'A call whose arguments meet a `requires` condition, or that a condition cannot read, is decided `deny` and refused before it is forwarded, unless the caller holds that permission too. A task it starts stays behind that permission',
+    code: '`compile.ts` `decisionAt`, `proxy.ts` `argumentPermission` and `taskRefusal`',
+    stories: [
+      'refuses a call whose arguments need a permission the caller lacks, and lets the rest through',
+      'decides per call, and names what the caller lacks',
+      'keeps a task behind the permission its starting arguments needed',
+    ],
+    mutations: [
+      never(PROXY, 'lacked !== undefined'),
+      never(PROXY, 'gone !== undefined'),
+      never(COMPILE, 'lacked !== undefined'),
     ],
   }),
 ];

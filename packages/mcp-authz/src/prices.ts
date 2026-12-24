@@ -6,6 +6,13 @@ import { anObject, nonEmpty, rejectUnknownFields } from './shapes';
 
 /** What each capability of each upstream server costs, as a document writes it and as it is read. */
 
+/** A further permission a call needs when its own arguments meet a condition: EU data needs `data:eu`. */
+export type Requirement<P extends string = string> = {
+  readonly permission: P;
+  /** Any one holding is enough, and so is one that cannot read its argument. */
+  readonly when: ReadonlyArray<Condition>;
+};
+
 /**
  * What a capability costs: a permission, a permission and a person's approval,
  * or `false` for nobody. A capability with no entry at all is unassigned, and
@@ -18,6 +25,8 @@ export type CapabilityEntry<P extends string = string> =
       readonly permission: P;
       /** Every call, or only calls whose arguments meet a condition (tools and prompts). */
       readonly approval?: 'always' | { readonly when: ReadonlyArray<Condition> };
+      /** Permissions some calls also need, judged on their arguments (tools and prompts). */
+      readonly requires?: ReadonlyArray<Requirement<P>>;
     };
 
 /** Every capability one upstream server offers, by kind and name. */
@@ -37,6 +46,8 @@ export type Price<P extends string = string> =
       approval: boolean;
       /** With `approval`, only calls whose arguments meet one of these need it. */
       when?: ReadonlyArray<Condition>;
+      /** Permissions a call also needs when its arguments meet their conditions. */
+      requires?: ReadonlyArray<Requirement<P>>;
     }
   | 'off';
 
@@ -126,11 +137,23 @@ function rejectReadApprovals(
       `Policy server '${server}' resources '${conditional[0]}' has approval conditions, but a resource read has no arguments: use approval: 'always'.`,
     );
   }
+
+  const required = [...entries].find(([, price]) => price !== 'off' && price.requires !== undefined);
+
+  if ((kind === 'resource' || kind === 'skill') && required !== undefined) {
+    throw new Error(
+      `Policy server '${server}' ${kind}s '${required[0]}' has 'requires', but a read has no arguments to judge: price it with one permission.`,
+    );
+  }
 }
 
 const ENTRY_OBJECT = z.strictObject({
   permission: nonEmpty,
   approval: z.union([z.literal('always'), z.strictObject({ when: CONDITIONS })]).optional(),
+  requires: z
+    .array(z.strictObject({ permission: nonEmpty, when: CONDITIONS }))
+    .min(1)
+    .optional(),
 });
 
 function parseEntries<P extends string>(
@@ -165,13 +188,23 @@ function grantedPrice<P extends string>(price: Price<string>, at: string, granta
     return 'off';
   }
 
-  const { permission } = price;
+  const granted = (permission: string): P => {
+    if (!grantable.prices(permission)) {
+      throw new Error(`${at} requires '${permission}', but ${grantable.from}.`);
+    }
 
-  if (!grantable.prices(permission)) {
-    throw new Error(`${at} requires '${permission}', but ${grantable.from}.`);
-  }
+    return permission;
+  };
 
-  return { ...price, permission };
+  const { requires, ...rest } = price;
+  const base = { ...rest, permission: granted(price.permission) };
+
+  return requires === undefined
+    ? base
+    : {
+        ...base,
+        requires: requires.map(({ permission, when }) => ({ permission: granted(permission), when })),
+      };
 }
 
 function priceOf(entry: CapabilityEntry, at: string): Price<string> {
@@ -193,20 +226,25 @@ function priceOf(entry: CapabilityEntry, at: string): Price<string> {
 
   if (!parsed.success) {
     throw new Error(
-      `${at} must be a permission, false, or { permission, approval: 'always' | { when: [conditions] } }.`,
+      `${at} must be a permission, false, or { permission, approval: 'always' | { when: [conditions] }, requires: [{ permission, when: [conditions] }] }.`,
     );
   }
 
-  const { permission, approval } = parsed.data;
+  const { permission, approval, requires } = parsed.data;
 
-  if (permission === '*') {
+  if ([permission, ...(requires ?? []).map((requirement) => requirement.permission)].includes('*')) {
     throw new Error(`${at} must name a permission, not '*'.`);
   }
 
-  return approval === undefined || approval === 'always'
-    ? { permission, approval: approval === 'always' }
-    : { permission, approval: true, when: approval.when };
+  const price: Price<string> =
+    approval === undefined || approval === 'always'
+      ? { permission, approval: approval === 'always' }
+      : { permission, approval: true, when: approval.when };
+
+  return requires === undefined ? price : { ...price, requires };
 }
+
+type Writable<T> = { -readonly [K in keyof T]: T[K] };
 
 export function entriesOf(
   prices: ReadonlyMap<string, Price<string>> | undefined,
@@ -217,17 +255,22 @@ export function entriesOf(
         return [name, false];
       }
 
-      if (!price.approval) {
+      if (!price.approval && price.requires === undefined) {
         return [name, price.permission];
       }
 
-      return [
-        name,
-        {
-          permission: price.permission,
-          approval: price.when === undefined ? 'always' : { when: [...price.when] },
-        },
-      ];
+      // Each key only when it says something, so a policy without it keeps its digest.
+      const entry: Writable<Exclude<CapabilityEntry, string | false>> = { permission: price.permission };
+
+      if (price.approval) {
+        entry.approval = price.when === undefined ? 'always' : { when: [...price.when] };
+      }
+
+      if (price.requires !== undefined) {
+        entry.requires = price.requires.map(({ permission, when }) => ({ permission, when: [...when] }));
+      }
+
+      return [name, entry];
     }),
   );
 }

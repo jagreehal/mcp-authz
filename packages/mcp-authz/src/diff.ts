@@ -1,7 +1,8 @@
 import { atomKey, emailDomain, projectIdentity } from './atoms';
-import { approvalApplies, argumentWitnessCount, argumentWitnesses } from './conditions';
+import { decisionAt } from './compile';
+import { argumentWitnessCount, argumentWitnesses } from './conditions';
 import { unusedString } from './unused-string';
-import type { ArgumentWitness } from './conditions';
+import type { ArgumentWitness, Condition } from './conditions';
 import type { Atom } from './atoms';
 import type { CompiledPolicy, Decision, Effect } from './compile';
 import type { Identity } from './identity';
@@ -256,14 +257,16 @@ function record(tally: Tally, change: Omit<AccessChange, 'classes'>): void {
   }
 }
 
-/** A decision for one call: a conditional approval the arguments do not meet is an allow. */
-function atArguments(decision: Decision, args: ArgumentWitness | undefined): Decision {
-  return decision.effect === 'require-approval' &&
-    decision.when !== undefined &&
-    args !== undefined &&
-    !approvalApplies(decision.when, args)
-    ? { effect: 'allow', permission: decision.permission }
-    : decision;
+/** Every condition a decision turns on: when a person is asked, and when a permission the caller lacks is needed. */
+function conditionsOf(decision: Decision): Array<Condition> {
+  if (decision.effect === 'deny') {
+    return [];
+  }
+
+  return [
+    ...(decision.effect === 'require-approval' ? (decision.when ?? []) : []),
+    ...(decision.missing ?? []).flatMap((requirement) => requirement.when),
+  ];
 }
 
 /**
@@ -274,9 +277,7 @@ function argumentChanges(
   { was, is }: { was: Decision; is: Decision },
   limit: number,
 ): Array<{ before: Decision; after: Decision; arguments?: ArgumentWitness }> | undefined {
-  const conditions = [was, is].flatMap((decision) =>
-    decision.effect === 'require-approval' ? [...(decision.when ?? [])] : [],
-  );
+  const conditions = [was, is].flatMap((decision) => conditionsOf(decision));
 
   if (conditions.length === 0) {
     return was.effect === is.effect ? [] : [{ before: was, after: is }];
@@ -288,7 +289,7 @@ function argumentChanges(
   }
 
   return argumentWitnesses(conditions).flatMap((args) => {
-    const [before, after] = [atArguments(was, args), atArguments(is, args)];
+    const [before, after] = [decisionAt(was, args), decisionAt(is, args)];
 
     return before.effect === after.effect ? [] : [{ before, after, arguments: args }];
   });

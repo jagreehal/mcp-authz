@@ -145,6 +145,62 @@ registered confidential client. A name a client registered for itself proves
 nothing. Without `trustClientId`, no identity carries a client, and a boundary
 keyed on `client` never matches.
 
+### An agent acting for a person
+
+A token an authorization server issues through token exchange (RFC 8693) names
+the person in `sub` and the agent in `act.sub`. It is a claim like any other,
+so a rule or a boundary matches it by path:
+
+```json
+{ "id": "triage-agent", "match": { "claim": { "act.sub": "triage-agent" } }, "allow": ["cases:read"] }
+```
+
+Both names reach the [audit record](/mcp-authz/concepts/audit/#who-and-through-what):
+`sub` is the person, `actor` is the agent, and `client` is the OAuth client
+when the issuer is trusted for it.
+
+## A permission only some arguments need
+
+Some rules turn on what a call asks for: EU data needs `data:eu`. In a
+[policy document](/mcp-authz/typescript/policy-document/), `requires` says so:
+
+```json
+"tools": {
+  "get_metric": {
+    "permission": "metrics:read",
+    "requires": [{ "permission": "data:eu", "when": [{ "argument": "region", "equals": "EU" }] }]
+  }
+}
+```
+
+Everyone holding `metrics:read` sees `get_metric` and can call it. A call
+whose arguments meet a condition also needs `data:eu`, and is refused before
+it reaches the upstream when the caller lacks it. The conditions are the
+[same four](/mcp-authz/concepts/approval/#approval-in-a-policy) approval uses,
+read the same way: any one holding is enough, and one that cannot read its
+argument holds. A call that leaves `region` out, or sends `null`, needs `data:eu` too,
+since the upstream picks the default.
+
+- The decision is `{ effect: 'allow', permission, missing }`, where `missing`
+  lists the requirements this caller lacks. `decisionAt(decision, args)`
+  settles it for one call.
+- `mcp-authz diff` tries every argument value the conditions tell apart, so
+  dropping a requirement, or granting its permission to another role, is
+  reported as new access.
+- `check` marks the roles it affects: `some calls also need data:eu`.
+- A [policy test](/mcp-authz/typescript/cli/#test) takes `arguments` to pin
+  both sides of the rule.
+- A completion for a prompt runs its handler without being a call of it, so it
+  has no arguments to judge: it needs every permission the prompt's `requires`
+  names.
+- A task keeps the requirements of the call that started it: each later
+  request about the task needs them too.
+- Tools and prompts only. A resource read has no arguments, so `requires` on
+  a resource or a skill is refused when the policy is defined.
+
+In a server you write, the handler already holds the principal, so the same
+rule is `if (region === 'EU' && !principal.can('data:eu'))` beside the query.
+
 ## Names the compiler checks
 
 Written as a literal in TypeScript, permission names become a string-literal

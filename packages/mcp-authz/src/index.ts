@@ -64,6 +64,7 @@ export { identityFromAuth, jwksVerifier, type VerifierOptions } from './verifier
 export {
   compile,
   compileOrThrow,
+  decisionAt,
   isCompiled,
   type CompiledCapability,
   type CompiledPolicy,

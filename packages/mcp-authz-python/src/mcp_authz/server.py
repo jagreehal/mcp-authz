@@ -343,6 +343,8 @@ class AuthorizationMiddleware:
                 sub=principal.sub,
                 email=principal.email,
                 domain=principal.domain,
+                client=principal.client,
+                actor=principal.actor,
                 emitter=self.emitter,
                 kind=_KINDS.get(ctx.method, ctx.method),
                 name=capability,

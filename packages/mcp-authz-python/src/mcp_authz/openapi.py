@@ -366,6 +366,8 @@ class OpenApiAuthorizationMiddleware:
                 sub=principal.sub,
                 email=principal.email,
                 domain=principal.domain,
+                client=principal.client,
+                actor=principal.actor,
                 emitter=self.emitter,
                 kind="operation",
                 name=operation.operation_id,

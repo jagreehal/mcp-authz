@@ -478,7 +478,7 @@ describe('createMcpProxy', () => {
     await expect(
       proxyFrom({ permissions: { search_cases: unchecked.parse('') }, definitions: recorded() }),
     ).rejects.toThrow(
-      "Policy server 'upstream' tools 'search_cases' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] } }.",
+      "Policy server 'upstream' tools 'search_cases' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] }, requires: [{ permission, when: [conditions] }] }.",
     );
   });
 

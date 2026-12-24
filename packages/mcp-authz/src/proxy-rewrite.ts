@@ -18,9 +18,10 @@ import { headersForRewrittenBody, isEventStream, isJsonResponse, readCappedBody 
 import type { UpstreamCredential } from './upstream';
 import type { UpstreamRecord } from './upstream-record';
 import { warn } from './warn';
-import { idOf } from './proxy-context';
+import { idOf, requiredBy } from './proxy-context';
 import type { ProxyContext } from './proxy-context';
 import { STARTED_TASK } from './proxy-tasks';
+import type { TaskOwner } from './proxy-tasks';
 import { coveringResources } from './resource-uris';
 import { ASKS_AGAIN } from './proxy-state';
 
@@ -230,12 +231,18 @@ function taskRecorder<P extends string>(
       const task = STARTED_TASK.safeParse(result).data;
 
       if (task !== undefined) {
-        const owner = {
+        const owner: TaskOwner = {
           server: context.options.server,
           issuer: principal.issuer,
           sub: principal.sub,
           tool: route.name ?? '',
         };
+
+        const requires = requiredBy(context, owner.tool, route);
+
+        if (requires.length > 0) {
+          owner.requires = requires;
+        }
 
         await context.tasks.set(task.taskId, owner, task.ttlMs);
       }

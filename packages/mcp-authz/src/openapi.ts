@@ -10,7 +10,7 @@ import type { Identity } from './identity';
 import { emitDecision, policyDenied, principalLabel } from './decision';
 import type { AuthorizationDecisionSink } from './decision';
 import type { PermissionMapRecord } from './permissions-module';
-import { reconcile } from './policy';
+import { agentOf, reconcile } from './policy';
 import type { Policy, Principal } from './policy';
 import type { AuditErrorSink, AuditEvent, AuditSink } from './tools';
 import { verifierFor } from './verifier';
@@ -501,7 +501,7 @@ function auditBase<P extends string>(
     base.emitter = call.emitter;
   }
 
-  return base;
+  return { ...base, ...agentOf(principal) };
 }
 
 /** Runs the upstream call between an `attempt` event and its terminal one. */

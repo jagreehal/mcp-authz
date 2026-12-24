@@ -41,6 +41,9 @@ class AuditEvent:
 
     ``domain`` is the verified Workspace domain, the nearest thing to an
     organisation this library can prove: key one by ``(issuer, domain)``.
+    ``client`` is the verified agent the caller came through, when the issuer
+    vouches for one, and ``actor`` who acted for the subject when the token says
+    (its ``act.sub``, RFC 8693): with ``sub``, the person and the agent.
     ``emitter`` names the deployment, when you set it. ``bundle`` is the digest of
     the compiled policy that decided, when the call went through one (the proxy).
 
@@ -59,6 +62,8 @@ class AuditEvent:
     at: str
     email: str | None = None
     domain: str | None = None
+    client: str | None = None
+    actor: str | None = None
     emitter: str | None = None
     resource: str | None = None
     approved_by: str | None = None
@@ -85,6 +90,8 @@ class AuditEvent:
         for key, value in (
             ("email", self.email),
             ("domain", self.domain),
+            ("client", self.client),
+            ("actor", self.actor),
             ("emitter", self.emitter),
             ("resource", self.resource),
             ("approvedBy", self.approved_by),
@@ -117,6 +124,8 @@ class AuthorizationDecisionEvent:
     at: str
     email: str | None = None
     domain: str | None = None
+    client: str | None = None
+    actor: str | None = None
     emitter: str | None = None
     reason: str | None = None
     type: str = DECISION_EVENT_TYPE
@@ -134,6 +143,8 @@ class AuthorizationDecisionEvent:
         for key, value in (
             ("email", self.email),
             ("domain", self.domain),
+            ("client", self.client),
+            ("actor", self.actor),
             ("emitter", self.emitter),
             ("reason", self.reason),
         ):
@@ -185,6 +196,8 @@ async def emit_decision(
             sub=principal.sub,
             email=principal.email,
             domain=principal.domain,
+            client=principal.client,
+            actor=principal.actor,
             emitter=emitter,
             decision=decision,
             roles=list(principal.roles),

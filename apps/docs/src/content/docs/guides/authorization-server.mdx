@@ -58,6 +58,20 @@ decides whether any of this works.
 
           </TabItem>
 
+    <TabItem label="Any other">
+
+    Nothing here is tied to a vendor. A provider works when it publishes OIDC
+    discovery and can mint a token whose `aud` is `https://mcp.acme.com/mcp`.
+    Whatever it signs, a rule matches by path: roles nested under
+    `realm_access.roles` are
+    `{ "match": { "claim": { "realm_access.roles": "finance" } }, "role": "finance" }`.
+    Use `login: { provider: 'oidc', issuer: 'https://login.acme.com' }`. Providers
+    that differ from plain OIDC have their own adapter (`google`, `github`,
+    `okta`, `microsoft`, `clerk`), and one that fits none takes a
+    `tokenVerifier` you write.
+
+          </TabItem>
+
     </Tabs>
 
 3.  **Define the scopes.** The baseline is whatever you pass to `requiredScopes`

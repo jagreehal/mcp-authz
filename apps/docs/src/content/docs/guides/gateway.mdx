@@ -1,0 +1,80 @@
+---
+title: Instead of a gateway
+description: The four questions an MCP gateway answers, where each is answered here, and and what you bring.
+---
+
+An MCP gateway sits between every AI client and every tool, and answers four
+questions about each call: who may call this tool, under what conditions, with
+which credentials, and with what audit trail. This page says where each answer
+lives in these two packages, and what you bring.
+
+You run one process, [`mcp-authz serve`](/mcp-authz/typescript/config/), in
+front of the servers you front, or the library inside the servers you write.
+Identity stays in the authorization server you already have.
+
+## The four questions
+
+| Question                 | Here                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who can call this tool?  | A [policy](/mcp-authz/concepts/policies/) maps the roles and groups your identity provider signs into permissions, and each tool costs one. A caller's `tools/list` holds only what they may call                                                                                                                                                   |
+| Under what conditions?   | [`requires`](/mcp-authz/concepts/policies/#a-permission-only-some-arguments-need) asks for a further permission by a call's arguments. [Approval](/mcp-authz/concepts/approval/) asks a person. A [boundary](/mcp-authz/concepts/policies/#boundaries) caps what one agent may do for anyone. [Scopes](/mcp-authz/concepts/scopes/) step a token up |
+| Using which credentials? | The proxy holds each upstream's credential as an `env()` reference and swaps it in, so no agent or laptop holds one. [Token exchange](/mcp-authz/typescript/token-exchange/) forwards each person's own upstream token instead                                                                                                                      |
+| With what audit trail?   | [Two records](/mcp-authz/concepts/audit/): every call, and every refusal, with the person, the agent, the tool and the policy bundle that decided                                                                                                                                                                                                   |
+
+## One endpoint for many servers
+
+[`mcp-authz serve`](/mcp-authz/typescript/config/) reads one policy and one
+deployment config and serves every upstream they name behind one URL, as a
+[portal](/mcp-authz/typescript/portal/). Forty servers share one role table,
+one sign-in and one audit stream.
+
+## The registry is two files
+
+A gateway's registry answers what exists, who reaches it and what was approved.
+Here those are files in a repository:
+
+- The [contracts](/mcp-authz/contract/cli/) directory is what exists: every
+  tool, prompt and resource each server offered when someone approved it.
+- The [policy document](/mcp-authz/typescript/policy-document/) is who reaches
+  it. `mcp-authz check` prints that as a table, role by role.
+
+Approving, promoting and rolling back a server are a pull request, a merge and
+a revert. [`mcp-authz diff --no-new-access`](/mcp-authz/typescript/cli/) fails
+the pull request that widens access, and
+[`mcp-contract check`](/mcp-authz/contract/ci/) fails the build when an
+upstream changes a tool after it was approved. Who may change the policy is
+who may merge to that repository.
+
+## Dashboards
+
+The audit records are JSON with a stable shape, and
+[`mcp-authz/otel`](/mcp-authz/concepts/audit/#opentelemetry) writes them onto
+the request's span. With [autotel](https://www.npmjs.com/package/autotel) that
+is one `init` and three sinks:
+
+```ts
+import { init } from 'autotel';
+import { createOtelAuthzSinks } from 'mcp-authz/otel';
+
+init({ service: 'mcp-portal' });
+
+const { onAudit, onDecision, onSecurityEvent } = createOtelAuthzSinks({
+  hashKey: process.env.AUDIT_HASH_KEY,
+});
+```
+
+Any OpenTelemetry backend then charts calls by `mcp_authz.audit.name`,
+`mcp_authz.audit.decision`, `mcp_authz.client` and `mcp_authz.emitter`, and
+alerts on a refusal or a changed tool definition.
+
+## What you bring
+
+- **An authorization server.** This verifies the tokens your server issues. SAML,
+  SCIM and directory sync belong to the server that signs people in. Any
+  OIDC provider plugs in through the same adapter, with none preferred. Its
+  groups reach the policy as claims.
+- **A place to look.** `mcp-authz check` prints the table, and your
+  observability backend draws the charts.
+- **Service identities for automation.** A scheduled job signs in with a
+  client-credentials token and a rule names its `sub`. For a shared API key, pass a
+  `tokenVerifier` of your own.

@@ -159,6 +159,8 @@ def gate(
                 sub=principal.sub,
                 email=principal.email,
                 domain=principal.domain,
+                client=principal.client,
+                actor=principal.actor,
                 emitter=emitter,
                 kind=kind,
                 name=name,

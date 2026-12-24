@@ -219,7 +219,7 @@
           }
         }
       },
-      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] } }."
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] }, requires: [{ permission, when: [conditions] }] }."
     },
     {
       "name": "a price of every permission",
@@ -319,7 +319,7 @@
           }
         }
       },
-      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] } }."
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] }, requires: [{ permission, when: [conditions] }] }."
     },
     {
       "name": "a boundary allows what nobody can hold",
@@ -1009,6 +1009,103 @@
         }
       },
       "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or"
+    },
+    {
+      "name": "requires on a resource, which has no arguments",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "resources": {
+              "all": {
+                "permission": "cases:read",
+                "requires": [
+                  {
+                    "permission": "cases:read",
+                    "when": [
+                      {
+                        "argument": "id",
+                        "equals": "VIP-1"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' resources 'all' has 'requires', but a read has no arguments to judge: price it with one permission."
+    },
+    {
+      "name": "requires a permission nobody can hold",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "requires": [
+                  {
+                    "permission": "cases:vip",
+                    "when": [
+                      {
+                        "argument": "id",
+                        "equals": "VIP-1"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' requires 'cases:vip', but no role grants it."
+    },
+    {
+      "name": "requires with no conditions",
+      "policy": {
+        "roles": {
+          "reader": ["cases:read"]
+        },
+        "rules": [
+          {
+            "role": "reader"
+          }
+        ],
+        "servers": {
+          "cases": {
+            "tools": {
+              "get_case": {
+                "permission": "cases:read",
+                "requires": [
+                  {
+                    "permission": "cases:read",
+                    "when": []
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "errorIncludes": "Policy server 'cases' tools 'get_case' must be a permission, false, or { permission, approval: 'always' | { when: [conditions] }, requires: [{ permission, when: [conditions] }] }."
     }
   ]
 }

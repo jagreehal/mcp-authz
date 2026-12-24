@@ -18,7 +18,7 @@ export type { Identity } from './identity';
 export type { Atom, Match } from './atoms';
 export type { PolicyDocument } from './document';
 export type { CompiledBoundary, CompiledRule, Evaluated, PolicyAnalysis } from './evaluate';
-export type { CapabilityEntry, CapabilityKind, Price, ServerPrices, ServerSpec } from './prices';
+export type { CapabilityEntry, CapabilityKind, Price, Requirement, ServerPrices, ServerSpec } from './prices';
 
 /**
  * Permissions are the authorization primitive. Roles are only a convenient name
@@ -35,6 +35,10 @@ export type Principal<P extends string = string> = {
   sub: string;
   email?: string;
   domain?: string;
+  /** The verified client (agent) acting for the caller, when the issuer is trusted to vouch for one. */
+  client?: string;
+  /** Who is acting for the subject, when a token exchange recorded one: the `act.sub` claim (RFC 8693). */
+  actor?: string;
   roles: Array<string>;
   permissions: Array<string>;
   /** A method rather than an array check because it honours a `*` grant. */
@@ -492,10 +496,31 @@ export function createPrincipal<P extends string>(
     sub: identity.sub,
     email: identity.email,
     domain: identity.domain,
+    ...agentOf({ client: identity.client, actor: ACTOR.safeParse(identity.claims).data?.act.sub }),
     roles: heldRoles,
     permissions: heldPermissions,
     can: (permission) => wildcard || heldPermissions.includes(permission),
   };
+}
+
+/** The agent a call came through: the vouched-for client, and the actor a token exchange recorded. */
+export type Agent = { client?: string; actor?: string };
+
+const ACTOR = z.object({ act: z.object({ sub: z.string().min(1) }) });
+
+/** The agent fields that carry a value: an absent one is left out of a principal and of every event, never written empty. */
+export function agentOf(agent: { client?: string | undefined; actor?: string | undefined }): Agent {
+  const named: Agent = {};
+
+  if (agent.client !== undefined && agent.client !== '') {
+    named.client = agent.client;
+  }
+
+  if (agent.actor !== undefined && agent.actor !== '') {
+    named.actor = agent.actor;
+  }
+
+  return named;
 }
 
 /** The entries of a permission or role list, deduplicated, after checking each is a non-empty string. */

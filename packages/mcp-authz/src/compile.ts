@@ -3,13 +3,14 @@ import type { Definition, Json } from 'mcp-contract';
 import { UriTemplate } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { digestOf } from './canonical-json';
-import type { Condition } from './conditions';
+import { approvalApplies } from './conditions';
+import type { Arguments, Condition } from './conditions';
 import { deepFreeze } from './document';
 import { EVALUATOR } from './evaluate';
 import type { Evaluated } from './evaluate';
 import type { Identity } from './identity';
 import type { Policy } from './policy';
-import type { CapabilityKind, Price } from './prices';
+import type { CapabilityKind, Price, Requirement } from './prices';
 import { projectIdentity } from './atoms';
 import { uriEntry } from './resource-uris';
 import type { UriEntry } from './resource-uris';
@@ -60,12 +61,19 @@ export type DenyReason =
   'unknown-capability' | 'unassigned' | 'disabled' | 'denied-by-rule' | 'no-permission' | 'outside-boundary';
 
 export type Decision<P extends string = string> =
-  | { effect: 'allow'; permission: P }
+  | {
+      effect: 'allow';
+      permission: P;
+      /** What this caller lacks for some calls: one whose arguments meet a requirement's conditions is denied. */
+      missing?: ReadonlyArray<Requirement<P>>;
+    }
   | {
       effect: 'require-approval';
       permission: P;
       /** Only calls whose arguments meet one of these; absent means every call. */
       when?: ReadonlyArray<Condition>;
+      /** As on an allow. */
+      missing?: ReadonlyArray<Requirement<P>>;
     }
   | { effect: 'deny'; reason: DenyReason; permission?: P; rule?: string; boundary?: string };
 
@@ -78,6 +86,8 @@ export type MatrixRow = {
   label: string;
   permission: string;
   effect: 'allow' | 'require-approval';
+  /** Permissions the role lacks that some calls, by their arguments, also need. */
+  missing?: ReadonlyArray<string>;
 };
 
 export type Severity = 'error' | 'warning' | 'note';
@@ -460,7 +470,11 @@ function checkUnused<P extends string>(policy: Policy<P>, diagnostics: Array<Dia
   const required = new Set<string>(
     [...policy.servers.values()].flatMap((prices) =>
       [...prices.values()].flatMap((named) =>
-        [...named.values()].flatMap((price) => (price === 'off' ? [] : [price.permission])),
+        [...named.values()].flatMap((price) =>
+          price === 'off'
+            ? []
+            : [price.permission, ...(price.requires ?? []).map((requirement) => requirement.permission)],
+        ),
       ),
     ),
   );
@@ -575,11 +589,7 @@ function build<P extends string>(
         for (const capability of server.capabilities.values()) {
           const { price } = capability;
 
-          if (
-            price !== 'unassigned' &&
-            price !== 'off' &&
-            (permissions.includes('*') || permissions.includes(price.permission))
-          ) {
+          if (price !== 'unassigned' && price !== 'off' && holds(permissions, price.permission)) {
             yield { role, server: server.name, capability, price };
           }
         }
@@ -588,13 +598,27 @@ function build<P extends string>(
   };
 
   const matrix = (): Array<MatrixRow> =>
-    [...reachable()].map(({ role, server, capability, price }) => ({
-      role,
-      server,
-      label: capability.label,
-      permission: price.permission,
-      effect: price.approval ? 'require-approval' : 'allow',
-    }));
+    [...reachable()].map(({ role, server, capability, price }) => {
+      const held = policy.roles.get(role) ?? [];
+
+      const missing = (price.requires ?? []).flatMap(({ permission }) =>
+        holds(held, permission) ? [] : [permission],
+      );
+
+      const row: MatrixRow = {
+        role,
+        server,
+        label: capability.label,
+        permission: price.permission,
+        effect: price.approval ? 'require-approval' : 'allow',
+      };
+
+      if (missing.length > 0) {
+        row.missing = [...new Set<string>(missing)];
+      }
+
+      return row;
+    });
 
   const tokens = () => {
     const totals = new Map<string, { role: string; server: string; tools: number; tokens: number }>();
@@ -618,10 +642,15 @@ function build<P extends string>(
   return { policy, provenance, servers, decide, decideTruth, matrix, tokens };
 }
 
+/** Whether a list of permissions grants one: by name, or by `*`. */
+function holds(held: ReadonlyArray<string>, permission: string): boolean {
+  return held.includes('*') || held.includes(permission);
+}
+
 /** Granted by a role, then capped: name the boundary that took it away. Otherwise never granted. */
 function notHeld<P extends string>(permission: P, outcome: Evaluated): Decision<P> {
   const boundary = outcome.boundedBy.find((ceiling) => !ceiling.allow.includes(permission));
-  const granted = outcome.granted.includes('*') || outcome.granted.includes(permission);
+  const granted = holds(outcome.granted, permission);
 
   return granted && boundary !== undefined
     ? { effect: 'deny', reason: 'outside-boundary', permission, boundary: boundary.id }
@@ -644,10 +673,28 @@ function decisionFor<P extends string>(price: Price<P> | 'unassigned', outcome: 
     return { effect: 'deny', reason: 'denied-by-rule', permission, rule: outcome.deniedBy.id };
   }
 
-  if (!outcome.permissions.includes('*') && !outcome.permissions.includes(permission)) {
+  if (!holds(outcome.permissions, permission)) {
     return notHeld(permission, outcome);
   }
 
+  const lacked = (price.requires ?? []).filter(
+    (requirement) => !holds(outcome.permissions, requirement.permission),
+  );
+
+  const decision = asking(price, permission);
+
+  if (lacked.length > 0) {
+    decision.missing = lacked;
+  }
+
+  return decision;
+}
+
+/** A decision for someone who holds the permission: allowed, or allowed once a person agrees. */
+function asking<P extends string>(
+  price: Exclude<Price<P>, 'off'>,
+  permission: P,
+): Exclude<Decision<P>, { effect: 'deny' }> {
   if (!price.approval) {
     return { effect: 'allow', permission };
   }
@@ -655,4 +702,34 @@ function decisionFor<P extends string>(price: Price<P> | 'unassigned', outcome: 
   return price.when === undefined
     ? { effect: 'require-approval', permission }
     : { effect: 'require-approval', permission, when: price.when };
+}
+
+/**
+ * A decision for one call, with its own arguments: denied when they meet a
+ * requirement the caller lacks, and allowed when a conditional approval does
+ * not ask about them.
+ */
+export function decisionAt<P extends string>(
+  decision: Decision<P>,
+  args: Arguments | undefined,
+): Decision<P> {
+  if (decision.effect === 'deny') {
+    return decision;
+  }
+
+  const lacked = decision.missing?.find((requirement) => approvalApplies(requirement.when, args));
+
+  if (lacked !== undefined) {
+    return { effect: 'deny', reason: 'no-permission', permission: lacked.permission };
+  }
+
+  const { permission } = decision;
+
+  if (decision.effect === 'allow' || (decision.when !== undefined && !approvalApplies(decision.when, args))) {
+    return { effect: 'allow', permission };
+  }
+
+  return decision.when === undefined
+    ? { effect: 'require-approval', permission }
+    : { effect: 'require-approval', permission, when: decision.when };
 }

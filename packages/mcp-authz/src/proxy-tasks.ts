@@ -3,7 +3,14 @@ import type { Principal } from './policy';
 import type { RequestBody } from './routing';
 
 /** Who started a task, on which server, through which tool. */
-export type TaskOwner = { server: string; issuer: string; sub: string; tool: string };
+export type TaskOwner = {
+  server: string;
+  issuer: string;
+  sub: string;
+  tool: string;
+  /** The further permissions the starting call's arguments needed, which its owner must still hold. */
+  requires?: ReadonlyArray<string>;
+};
 
 /**
  * Where a proxy keeps who started each task. A task outlives the call that

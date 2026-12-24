@@ -6,7 +6,7 @@ import type { Atom, Match } from './atoms';
  * decide differently for the same document, and hashed into every compiled
  * bundle, so a bundle id always names one set of decisions.
  */
-export const EVALUATOR = 'mcp-authz-evaluator/2';
+export const EVALUATOR = 'mcp-authz-evaluator/3';
 
 /** A rule as validated: its place in the document, the facts it asks and what it grants. */
 export type ParsedRule = { index: number; id: string; match: Match; deny: boolean; roles: Array<string> };

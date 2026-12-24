@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "The two records both packages emit. A log store holds them side by side for years, so the type strings and the JSON keys are an interface: an implementation may add an optional key without moving the version, and may not rename or re-mean one. `domain` and `emitter` are how a reader groups rows by organisation and by deployment; both are absent when there is nothing verified to put in them.",
+  "note": "The two records both packages emit. A log store holds them side by side for years, so the type strings and the JSON keys are an interface: an implementation may add an optional key without moving the version, and may not rename or re-mean one. `domain` and `emitter` are how a reader groups rows by organisation and by deployment; both are absent when there is nothing verified to put in them. `client` is the agent a trusted issuer vouched for, and `actor` the `act.sub` a token exchange recorded (RFC 8693): with `sub`, a row names the person and the agent that acted for them.",
   "audit": {
     "type": "mcp_authz.audit.v1",
     "keys": [
@@ -10,6 +10,8 @@
       "sub",
       "email",
       "domain",
+      "client",
+      "actor",
       "emitter",
       "kind",
       "name",
@@ -36,6 +38,8 @@
       "sub",
       "email",
       "domain",
+      "client",
+      "actor",
       "emitter",
       "decision",
       "roles",

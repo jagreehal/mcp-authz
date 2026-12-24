@@ -95,6 +95,10 @@ A price is one of:
   condition holds, or when one cannot be judged. Conditions: `{ argument, above }`,
   `{ argument, below }`, `{ argument, equals }`, `{ argument, in: [...] }`.
   Resources take only `'always'`. Skills take only a permission or `false`.
+- `{ permission, requires: [{ permission, when: [...] }] }`: a call whose
+  arguments meet a condition also needs that permission, and is refused
+  without it. Same conditions, and one that cannot be judged holds. Tools and
+  prompts only. It combines with `approval`.
 
 Resources are priced by name; the URI or template comes from the record. A
 skill's price covers every file in its folder, including the `SKILL.md`
