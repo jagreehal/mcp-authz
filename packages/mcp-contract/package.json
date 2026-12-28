@@ -72,8 +72,8 @@
     "@typescript/native": "npm:typescript@^7.0.2",
     "ajv": "^8.20.0",
     "autotel": "^9.10.0",
-    "executable-stories-vitest": "9.2.0",
-    "tsdown": "^0.23.10",
+    "executable-stories-vitest": "9.3.0",
+    "tsdown": "^0.23.12",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^5.1.2"
   },
