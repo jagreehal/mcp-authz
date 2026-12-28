@@ -16,14 +16,14 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@modelcontextprotocol/node": "^2.1.2",
-    "@modelcontextprotocol/server": "^2.5.0",
+    "@modelcontextprotocol/node": "^2.1.3",
+    "@modelcontextprotocol/server": "^2.6.0",
     "mcp-authz": "workspace:*",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@ai-sdk/mcp": "^2.0.115",
-    "@modelcontextprotocol/client": "^2.5.0",
+    "@modelcontextprotocol/client": "^2.6.0",
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@^7.0.2",
     "emulate": "^0.15.0",
