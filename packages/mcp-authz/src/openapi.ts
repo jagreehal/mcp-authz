@@ -49,7 +49,7 @@ export type JsonValue = string | number | boolean | null | Array<JsonValue> | Js
 export type JsonObject = { [key: string]: JsonValue | undefined };
 
 /** The methods OpenAPI defines on a path item. Anything else there is not an operation. */
-const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'] as const;
+const METHODS: ReadonlyArray<string> = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
 
 export type OpenApiOperation = {
   /** The document's own `operationId`, which is what the permission map is keyed by. */
@@ -113,11 +113,7 @@ const operationObject = z.union([z.array(z.unknown()), pathItem]);
 const operationIdSchema = z.string().min(1);
 
 /** The id of the operation at `method` on a path item, or undefined when nothing there is an operation. */
-function operationIdOf(
-  methods: z.infer<typeof pathItem>,
-  method: (typeof METHODS)[number],
-  path: string,
-): string | undefined {
+function operationIdOf(methods: z.infer<typeof pathItem>, method: string, path: string): string | undefined {
   const parsed = operationObject.safeParse(methods[method]);
 
   if (!parsed.success) {
@@ -197,7 +193,7 @@ function keptOperations(
   let any = false;
 
   for (const [key, value] of Object.entries(item)) {
-    const isMethod = METHODS.some((candidate) => candidate === key);
+    const isMethod = METHODS.includes(key);
 
     // `parameters`, `summary`, `$ref`, extensions: path-level things that
     // describe whatever operations survive.

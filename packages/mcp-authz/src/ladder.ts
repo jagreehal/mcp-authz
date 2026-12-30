@@ -3,18 +3,15 @@
  * capability it names, then step up its scope.
  *
  * **Every rung here has to say which side's assumptions it encodes.** The two
- * callers are not symmetric, and where they differ is where the security bugs
- * live. `createMcpFetch` has the SDK downstream of it, so it can be lenient
- * with a request it cannot classify and let the SDK refuse it a second way.
+ * callers are not symmetric. `createMcpFetch` has the SDK downstream of it, so
+ * it can be lenient with a request it cannot classify and let the SDK refuse it.
  * `createMcpProxy` has nothing downstream that re-checks anything, and forwards
  * on a service credential that outranks the caller, so the same leniency hands
- * an upstream a call nobody priced. That difference is `strictClassification`,
- * and it was a header-smuggling hole before it was an option.
+ * an upstream a call nobody priced. `strictClassification` sets which applies.
  *
- * The same shape has surfaced twice more: a resource is named by label in a
- * permission map and by URI on the wire, and a listing filter that cannot read
- * a response has to withhold it rather than pass it on. A shared rung that
- * silently picks one caller's default is the risk, not the sharing.
+ * Two more places need the same care: a permission map names a resource by
+ * label where the wire uses its URI, and a listing filter withholds a response
+ * it cannot read.
  */
 import {
   bearerAuthChallengeResponse,

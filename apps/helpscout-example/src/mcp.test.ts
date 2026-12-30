@@ -15,7 +15,7 @@ const META = {
   'io.modelcontextprotocol/clientCapabilities': {},
 };
 
-async function list(fetch: ReturnType<typeof mcpFromEnv>, bearer?: string) {
+async function list(fetch: (request: Request) => Promise<Response>, bearer?: string) {
   const headers = new Headers({
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',

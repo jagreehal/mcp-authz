@@ -33,7 +33,7 @@ neither user ever sees them. The rules are in `demoPolicy` in `src/demo.ts`.
    ```
 
    It runs `opentunnel route add 8500 --name mcp` (safe to repeat) to get a
-   public HTTPS URL from [OpenTunnel](https://github.com/anomalyco/opentunnel),
+   public HTTPS URL from OpenTunnel,
    then prints what to enter in Google Cloud Console and in Claude. Set
    `MCP_PUBLIC_URL` to use another host instead.
 

@@ -1,5 +1,5 @@
 import { discover, StartError } from './wrap-config';
-import type { Discovered } from './wrap-config';
+import type { Discovered, DiscoverOptions } from './wrap-config';
 
 /**
  * Why a server stopped before listing its tools, read from what it wrote to
@@ -58,7 +58,7 @@ export function startHint(command: string, error: StartError): string {
 export async function discoverOrExplain(
   command: string,
   args: ReadonlyArray<string>,
-  where: Parameters<typeof discover>[2] = {},
+  where: DiscoverOptions = {},
 ): Promise<Discovered | undefined> {
   try {
     return await discover(command, args, where);

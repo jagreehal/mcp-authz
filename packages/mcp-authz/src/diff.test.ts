@@ -203,7 +203,7 @@ const changesOf = (result: AccessDiff): Changes => ({
 describe('diffPolicy, by property', () => {
   it('finds nothing between any policy and itself', async () => {
     await fc.assert(
-      fc.asyncProperty(spec, async (any) => {
+      fc.property(spec, async (any) => {
         const policy = await compiled(any, CONTRACTS);
 
         expect(diffPolicy(policy, policy).status).toBe('unchanged');
@@ -214,7 +214,7 @@ describe('diffPolicy, by property', () => {
 
   it('sees what one direction adds as what the other removes', async () => {
     await fc.assert(
-      fc.asyncProperty(spec, spec, async (a, b) => {
+      fc.property(spec, spec, async (a, b) => {
         const [before, after] = [await compiled(a, CONTRACTS), await compiled(b, CONTRACTS)];
         const forward = changesOf(diffPolicy(before, after));
         const backward = changesOf(diffPolicy(after, before));
@@ -231,7 +231,7 @@ describe('diffPolicy, by property', () => {
 
   it('reports a witness for every identity that gains access, and each witness reproduces its change', async () => {
     await fc.assert(
-      fc.asyncProperty(spec, spec, fc.array(identity, { maxLength: 8 }), async (a, b, people) => {
+      fc.property(spec, spec, fc.array(identity, { maxLength: 8 }), async (a, b, people) => {
         const [before, after] = [await compiled(a, CONTRACTS), await compiled(b, CONTRACTS)];
         const { added } = changesOf(diffPolicy(before, after));
 

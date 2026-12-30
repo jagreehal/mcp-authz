@@ -783,8 +783,8 @@ describe('createMcpProxy', () => {
 
     story.then('the original error propagates, with its type and message intact');
     story.note(
-      'A refusal is a considered answer and is returned. A bug is not, and belongs to whatever ' +
-        'runs this process — swallowing it into a 500 would lose the stack that explains it.',
+      'A refusal is a considered answer and is returned. An unexpected error goes to ' +
+        'whatever runs this process, with the stack that explains it.',
     );
     expect(thrown).toBeInstanceOf(TypeError);
     expect(thrown).toHaveProperty('message', 'upstream DNS exploded');

@@ -18,8 +18,13 @@ description: Adopt auto-anti-slop in an existing JavaScript or TypeScript projec
    with the current findings, so `oxlint .` passes. If setup stops on a syntax
    error, fix the error and run the command again. If it stops because a config
    changed while it ran, run it again.
-4. Commit the dependency, config, lint-command changes and
+4. Run `npx auto-anti-slop --doctor` and fix each failed check. It confirms
+   the versions, the config, the agent hooks and the lint script.
+5. Commit the dependency, config, lint-command changes and
    `oxlint-suppressions.json` together, with no code fixes.
+6. Offer the user a CI job for pull requests that runs
+   `npx auto-anti-slop --integrity`, as the README describes. Add it once the
+   adoption is merged, because adoption itself changes the rules.
 
 ## 2. Pay down one rule per commit
 
@@ -34,10 +39,14 @@ description: Adopt auto-anti-slop in an existing JavaScript or TypeScript projec
 3. If the rule fits the project, fix the findings until `oxlint .` passes, run
    the affected tests and type checks, and commit. For cycles and exposed
    fields, show the user a sketch of the modules before and after, then fix
-   related findings together.
+   related findings together. For `no-imported-type-inference`, export the type
+   next to the value it comes from, then update its importers in the same commit.
 4. If it doesn't fit, set the rule to `'off'` in the project config with a
    comment giving the reason, scoped to the files that need it where possible.
    Flag rules the team requires for maintainer review.
+
+If one line needs an exception the user agrees to, put the reason after `--` in
+its `oxlint-disable-next-line` comment.
 
 Never run `oxlint --suppress-all` to make new findings pass. After an upgrade
 of the package, follow the README's Upgrading steps.

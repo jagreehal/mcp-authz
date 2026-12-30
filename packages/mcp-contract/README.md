@@ -24,7 +24,7 @@ entry `record` printed (or pass `--client-out .mcp.json` to have it written):
   "mcpServers": {
     "cases": {
       "command": "npx",
-      "args": ["-y", "mcp-contract@0.1.0", "wrap", "/Users/you/mcp/cases.jsonc"],
+      "args": ["-y", "mcp-contract@0.4.0", "wrap", "/Users/you/mcp/cases.jsonc"],
       "env": { "CASES_API_KEY": "your-api-key" }
     }
   }
@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v5 # pin to a commit SHA
         with:
           persist-credentials: false
-      - uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
+      - uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.4.0
         with:
           fail-on: dangerous
           webhook-url: ${{ secrets.MCP_CONTRACT_WEBHOOK_URL }}

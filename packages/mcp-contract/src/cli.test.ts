@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Ajv } from 'ajv';
 import { main, TOOL_COMMANDS } from './cli';
-import { packageVersion } from './wrap';
+import { packageVersion } from './package-version';
 import { parseJsonc, readWrapConfig, writeWrapConfig } from './wrap-config';
 
 /** The generated JSON Schema, kept whole for Ajv, with the tool list typed for reading. */

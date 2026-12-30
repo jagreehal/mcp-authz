@@ -4,9 +4,8 @@ import { z } from 'zod';
 /**
  * Fetch the authorization server's own metadata instead of hand-copying it.
  *
- * The five endpoints in `oauthMetadata` are published by every AS worth using,
- * and copying them by hand is where a deployment breaks in a way no error
- * explains: a stale token endpoint looks like a client bug for an afternoon.
+ * An AS publishes the five endpoints in `oauthMetadata`, so reading them keeps
+ * the config current when it moves one.
  *
  * This is opt-in and never called for you, because it trades a fetch at boot
  * for the config. An AS that is down now stops your deploy rather than only
