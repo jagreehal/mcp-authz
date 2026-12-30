@@ -9,7 +9,8 @@ import { npmSettings, npmViewFor, npxPackage, resolvePackage } from './package-p
 import type { NpmView, PackagePin } from './package-pin';
 import { doctor, init } from './setup';
 import type { ToolCommands } from './setup';
-import { formatTokens, startTelemetry, wrap } from './wrap';
+import { startTelemetry } from './telemetry';
+import { formatTokens, wrap } from './wrap';
 import type { WrapOptions } from './wrap';
 import { sandboxed } from './sandbox';
 import { discoverOrExplain } from './start-failure';

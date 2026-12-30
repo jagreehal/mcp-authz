@@ -63,7 +63,7 @@ const LISTING_FIELDS = {
   'skills/list': 'skills',
 } as const;
 
-type ListingMethod = keyof typeof LISTING_FIELDS;
+export type ListingMethod = keyof typeof LISTING_FIELDS;
 
 const LISTING_KINDS = {
   tools: 'tool',

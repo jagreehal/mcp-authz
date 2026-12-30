@@ -4,7 +4,7 @@ import { printDiagnostics } from './diagnostics-report';
 import { compileAt, defaultPolicy, findConfig, loadConfig, POLICY_FILE } from './project-files';
 
 /** What answers requests, and the compiled bundle it answers by. */
-type Serving = { handler: Awaited<ReturnType<ReturnType<typeof deploymentFrom>>>; bundle: string };
+type Serving = { handler: (request: Request) => Promise<Response>; bundle: string };
 
 export async function serveCommand(path: string | undefined): Promise<number> {
   const at = findConfig(path);

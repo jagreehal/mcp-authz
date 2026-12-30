@@ -8,8 +8,10 @@ import { story } from 'executable-stories-vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Definition } from './definitions';
-import { NO_AUTOTEL, startTelemetry, wrap } from './wrap';
-import type { TelemetryOptions, WrapOptions } from './wrap';
+import { NO_AUTOTEL, startTelemetry } from './telemetry';
+import type { TelemetryOptions } from './telemetry';
+import { wrap } from './wrap';
+import type { WrapOptions } from './wrap';
 
 /**
  * `wrap` in front of a real stdio server, driven by a real SDK client. The only
@@ -367,7 +369,7 @@ describe('wrap', () => {
   it('says once how to add autotel when an endpoint is set without it, and wraps anyway', async ({
     task,
   }) => {
-    story.init(task, { tags: ['wrap', 'otel', 'dx'], covers: ['src/wrap.ts'] });
+    story.init(task, { tags: ['wrap', 'otel', 'dx'], covers: ['src/wrap.ts', 'src/telemetry.ts'] });
 
     story.given('an OTLP endpoint in the environment and no autotel to load');
     const logged: Array<string> = [];
@@ -396,7 +398,7 @@ describe('wrap', () => {
   });
 
   it('starts and flushes telemetry only when an endpoint is set', async ({ task }) => {
-    story.init(task, { tags: ['wrap', 'otel'], covers: ['src/wrap.ts'] });
+    story.init(task, { tags: ['wrap', 'otel'], covers: ['src/wrap.ts', 'src/telemetry.ts'] });
 
     story.given('a loader that records what it starts and flushes');
     const events: Array<string> = [];
@@ -426,7 +428,7 @@ describe('wrap', () => {
   });
 
   it('tells autotel where each signal goes, as the OTLP variables say', async ({ task }) => {
-    story.init(task, { tags: ['wrap', 'otel'], covers: ['src/wrap.ts'] });
+    story.init(task, { tags: ['wrap', 'otel'], covers: ['src/wrap.ts', 'src/telemetry.ts'] });
 
     story.given('a loader that records the options autotel would be started with');
     const started: Array<TelemetryOptions['destinations']> = [];

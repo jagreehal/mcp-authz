@@ -12,6 +12,7 @@ import {
 import type { Definition, ParsedJson, SecurityReport } from 'mcp-contract';
 import { z } from 'zod';
 import { filterListingResult, isListingMethod, retainListed } from './catalogue';
+import type { ListingMethod } from './catalogue';
 import type { Principal } from './policy';
 import type { TrustedMcpRoute } from './routing';
 import { headersForRewrittenBody, isEventStream, isJsonResponse, readCappedBody } from './upstream';
@@ -453,7 +454,7 @@ async function filterJson(response: Response, rewrite: Rewrite): Promise<Respons
  * of reading the body is to know whether a capability is hiding in it.
  */
 function listingFilter<P extends string>(
-  method: Parameters<typeof filterListingResult>[0],
+  method: ListingMethod,
   { principal, credential }: Answered<P>,
   context: ProxyContext<P>,
 ): Transform {

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createOtelSecuritySink } from './otel';
 import { definitionChanged } from './security-event';
-import { otlpDestinations, otlpExporterPackage, startTelemetry } from './wrap';
+import { otlpDestinations, otlpExporterPackage, startTelemetry } from './telemetry';
 
 /** Starts the real autotel against a local server, exports one security event, and returns what arrived. */
 async function exportOnce(

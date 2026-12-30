@@ -188,8 +188,8 @@ describe('Deciding what a caller may do', () => {
 
     story.and('a repeated permission is tidied rather than fatal');
     story.note(
-      'Everything downstream is a set, so a repeat changes nothing. Failing the boot over ' +
-        "it punishes a policy assembled from JSON, where a duplicate is somebody else's bug.",
+      'Everything downstream is a set, so a repeat changes nothing. A policy ' +
+        'assembled from several JSON files can repeat a permission and still boot.',
     );
 
     const repeated = definePolicy({

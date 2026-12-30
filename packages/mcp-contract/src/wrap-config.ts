@@ -13,7 +13,8 @@ import {
 } from './definitions';
 import type { Definition, Hint, Json as JsonValue } from './definitions';
 import type { Json, JsonObject } from './schema-change';
-import { estimateTokens, formatTokens, packageVersion } from './wrap';
+import { packageVersion } from './package-version';
+import { estimateTokens, formatTokens } from './wrap';
 import type { Client as McpClient } from '@modelcontextprotocol/client';
 import { z } from 'zod';
 import type { WrapOptions } from './wrap';
@@ -102,23 +103,21 @@ export function listingOf({
   return listing;
 }
 
+/** How `discover` starts a server, and the client name it gives. */
+export type DiscoverOptions = {
+  cwd?: string | undefined;
+  env?: Readonly<Record<string, string>> | undefined;
+  /** The name this client gives the server, to see whether it lists differently for another. */
+  client?: string | undefined;
+  /** The config's `server.env`: the only variables, beyond what any process needs, the server gets. */
+  allow?: ReadonlyArray<string> | undefined;
+};
+
 /** Ask a stdio server for its tools, the way a client would. */
 export async function discover(
   command: string,
   args: ReadonlyArray<string>,
-  {
-    cwd,
-    env: extraEnv = {},
-    client: clientName = 'mcp-contract-tools',
-    allow,
-  }: {
-    cwd?: string | undefined;
-    env?: Readonly<Record<string, string>> | undefined;
-    /** The name this client gives the server, to see whether it lists differently for another. */
-    client?: string | undefined;
-    /** The config's `server.env`: the only variables, beyond what any process needs, the server gets. */
-    allow?: ReadonlyArray<string> | undefined;
-  } = {},
+  { cwd, env: extraEnv = {}, client: clientName = 'mcp-contract-tools', allow }: DiscoverOptions = {},
 ): Promise<Discovered> {
   // Imported here so check and explain do not load an MCP client to read JSON.
   const { Client } = await import('@modelcontextprotocol/client');

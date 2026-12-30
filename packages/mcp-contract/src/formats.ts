@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { extname, relative, sep } from 'node:path';
 import { byConcern, report, verdict } from './drift';
 import type { Change, Finding, Severity } from './drift';
-import { packageVersion } from './wrap';
+import { packageVersion } from './package-version';
 
 /**
  * One comparison, in a form every report format reads: a config against its

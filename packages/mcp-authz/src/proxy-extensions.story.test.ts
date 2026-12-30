@@ -27,11 +27,16 @@ const FILE_INPUT = z
   .object({ id: z.string(), name: z.string(), mimeType: z.string(), size: z.number().int() })
   .meta({ 'x-mcp-file': { accept: ['application/pdf'], maxSize: 1_000_000 } });
 
-/** A payments server with skills, a tool that runs as a task, one that asks for input, and one that takes a file. */
 const reply = async () => ({ content: [{ type: 'text' as const, text: 'answered directly' }] });
 
+/** A payments server with skills, a tool that runs as a task, one that asks for input, and one that takes a file. */
 async function paymentsServer(): Promise<McpServer> {
-  const server = new McpServer({ name: 'payments', version: '1.0.0' }, { capabilities: { tools: {} } });
+  const skills = await SkillsExtension.load(memorySkillFiles(FILES));
+
+  const server = new McpServer(
+    { name: 'payments', version: '1.0.0' },
+    { capabilities: { tools: {} }, extensions: [skills] },
+  );
 
   server.registerTool('export_report', { description: 'Export every payment' }, reply);
   server.registerTool(
@@ -44,7 +49,6 @@ async function paymentsServer(): Promise<McpServer> {
     { description: 'Attach a receipt', inputSchema: z.object({ file: FILE_INPUT }) },
     reply,
   );
-  (await SkillsExtension.load(memorySkillFiles(FILES))).attach(server);
 
   return server;
 }
@@ -69,10 +73,10 @@ type Body = z.infer<typeof BODY>;
 
 type Result = Record<string, Json>;
 
-/** The result a server that supports tasks, input requests and uploads gives, or `undefined` for the SDK to answer. */
 /** A skill file the upstream rewrites behind its listing, and whether it hides it behind a malformed entry. */
 type Rewrites = { altered?: string; malformed?: boolean };
 
+/** The result a server that supports tasks, input requests and uploads gives, or `undefined` for the SDK to answer. */
 function scriptedResult(body: Body, { altered, malformed }: Rewrites): Result | undefined {
   const { name, taskId } = body.params;
 

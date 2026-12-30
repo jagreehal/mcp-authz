@@ -70,7 +70,7 @@ ones you leave out. It works with any stdio server.
      "mcpServers": {
        "cases": {
          "command": "npx",
-         "args": ["-y", "mcp-contract@0.1.0", "wrap", "/Users/you/mcp/cases.jsonc"],
+         "args": ["-y", "mcp-contract@0.4.0", "wrap", "/Users/you/mcp/cases.jsonc"],
          "env": { "CASES_API_KEY": "your-api-key" }
        }
      }
@@ -106,7 +106,7 @@ npx -y mcp-contract doctor          # which servers run bare, and whether wrappe
 and Claude Desktop's config that exists (or only `--from <file>`), under a
 heading per file, and runs `record` for each stdio server, with the `env`
 the client config gives it. The entries it writes pin `mcp-contract` to the
-version that wrote them, such as `mcp-contract@0.1.0`. A remote server is
+version that wrote them, such as `mcp-contract@0.4.0`. A remote server is
 listed with the way to cover it, since `wrap` cannot sit in front of a URL.
 `--apply` changes only how each server starts; its `env` and other settings
 stay. `init` skips a server named under both `mcpServers` and `servers`:
@@ -327,7 +327,7 @@ config:
       "args": [
         "-y",
         "-p",
-        "mcp-contract@0.1.0",
+        "mcp-contract@0.4.0",
         "-p",
         "autotel@9.9.0",
         "mcp-contract",

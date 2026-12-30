@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v5 # pin to a commit SHA
         with:
           persist-credentials: false
-      - uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
+      - uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.4.0
         with:
           fail-on: dangerous
           webhook-url: ${{ secrets.MCP_CONTRACT_WEBHOOK_URL }}
@@ -150,7 +150,7 @@ permissions:
 
     steps:
       - id: contract
-        uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
+        uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.4.0
       - uses: github/codeql-action/upload-sarif@v4 # pin to a commit SHA
         if: always()
         with:
@@ -162,7 +162,7 @@ permissions:
 The action is one command. Run it in any CI:
 
 ```bash
-npx -y mcp-contract@0.1.0 check mcp-contract/*.jsonc --fail-on dangerous --report check.sarif --report check.json
+npx -y mcp-contract@0.4.0 check mcp-contract/*.jsonc --fail-on dangerous --report check.sarif --report check.json
 ```
 
 `--format` sets what stdout gets: `text`, `json`, `sarif` or `markdown`. Each
@@ -206,7 +206,7 @@ than passing on the tools alone, and `record` and `approve` save nothing.
 ## Before you upgrade
 
 ```bash
-npx -y mcp-contract@0.1.0 history @acme/cases-mcp --last 5
+npx -y mcp-contract@0.4.0 history @acme/cases-mcp --last 5
 ```
 
 `history` lists the tools of a package's last five releases and what changed
@@ -219,7 +219,7 @@ config, then run `approve`.
 
 ```bash
 git show origin/main:mcp-contract/cases.schema.json > before.schema.json
-npx -y mcp-contract@0.1.0 diff before.schema.json mcp-contract/cases.schema.json
+npx -y mcp-contract@0.4.0 diff before.schema.json mcp-contract/cases.schema.json
 ```
 
 ## Between runs
@@ -237,7 +237,7 @@ A config recorded with `--url` is checked like any other, with the token its
 header names given to the step:
 
 ```yaml
-- uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.1.0
+- uses: jagreehal/mcp-authz/packages/mcp-contract@<commit SHA> # mcp-contract@0.4.0
   with:
     configs: mcp-contract/cases.jsonc
   env:
