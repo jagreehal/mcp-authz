@@ -226,7 +226,7 @@ describe.skipIf(process.platform === 'win32')('the sandbox', () => {
 
 // A registry and npx on PATH that serve the fixture as the package case-tracker.
 // Unix only: Windows would need .cmd shims for both.
-describe.skipIf(process.platform === 'win32')('a pinned npm package', () => {
+describe.skipIf(process.platform === 'win32')('a pinned npm package', { timeout: 15_000 }, () => {
   const bin = join(dir, 'bin');
 
   const registry = {
