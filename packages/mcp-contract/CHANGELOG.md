@@ -1,5 +1,11 @@
 # mcp-contract
 
+## 0.4.1
+
+### Patch Changes
+
+- 87ccf46: Update to MCP SDK 2.6. `mcp-authz` also moves to awaitly 7.9.
+
 ## 0.4.0
 
 ### Minor Changes
